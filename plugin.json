@@ -1,0 +1,19 @@
+{
+    "id": "vorsShell",
+    "name": "VorsShell",
+    "description": "Port of Vorssaint utilities: sound mixer, system monitor, window tools, input tweaks, utilities, capture/media tools, agent usage and a command bar",
+    "version": "0.1.0",
+    "author": "msd",
+    "type": "composite",
+    "capabilities": ["daemon", "dankbar-widget", "launcher"],
+    "icon": "dashboard_customize",
+    "components": {
+        "daemon": "./VorsDaemon.qml",
+        "widget": "./VorsWidget.qml",
+        "launcher": "./VorsLauncher.qml"
+    },
+    "trigger": ">",
+    "settings": "./VorsSettings.qml",
+    "requires_dms": ">=2.2.0",
+    "permissions": ["settings_read", "settings_write"]
+}

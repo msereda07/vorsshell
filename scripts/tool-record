@@ -1,0 +1,36 @@
+#!/bin/sh
+# tool-record <dms> <wf-recorder|gpu-screen-recorder> <full|region> <mic 0|1> <sys 0|1> <outfile>
+# exec's the recorder so SIGINT to this pid finalises the file. wf-recorder takes one audio source (system wins over mic).
+PATH="$PATH:/etc/profiles/per-user/$USER/bin:$HOME/.nix-profile/bin:/nix/profile/bin:/run/current-system/sw/bin:/run/wrappers/bin"
+dms=$1 be=$2 mode=$3 mic=$4 sys=$5 out=$6
+mkdir -p "$(dirname "$out")" || exit 1
+mon=$(niri msg --json focused-output 2>/dev/null | python3 -I -c 'import sys,json;print(json.load(sys.stdin)["name"])' 2>/dev/null)
+geom=
+if [ "$mode" = region ]; then
+    geom=$("$dms" screenshot -g) || exit 1     # "X,Y WxH"
+    [ -n "$geom" ] || exit 1
+fi
+if [ "$be" = wf-recorder ]; then
+    set -- -f "$out"
+    [ -n "$mon" ] && set -- "$@" -o "$mon"
+    [ -n "$geom" ] && set -- "$@" -g "$geom"
+    if [ "$sys" = 1 ]; then
+        sink=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node.name = "\(.*\)"/\1/p' | head -n1)
+        [ -n "$sink" ] && set -- "$@" "--audio=$sink.monitor"
+    elif [ "$mic" = 1 ]; then
+        set -- "$@" --audio
+    fi
+    exec wf-recorder "$@"
+fi
+set -- -f 60 -o "$out"
+if [ -n "$geom" ]; then   # "X,Y WxH" -> WxH+X+Y
+    xy=${geom% *} wh=${geom#* }
+    set -- "$@" -w region -region "${wh}+${xy%,*}+${xy#*,}"
+else
+    set -- "$@" -w "${mon:-screen}"
+fi
+a=
+[ "$sys" = 1 ] && a=default_output
+[ "$mic" = 1 ] && a="${a:+$a|}default_input"
+[ -n "$a" ] && set -- "$@" -a "$a"
+exec gpu-screen-recorder "$@"

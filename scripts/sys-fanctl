@@ -1,0 +1,24 @@
+#!/bin/sh
+# VorsShell fan helper. Run as root: pkexec /bin/sh sys-fanctl run <hwmonN> <N>
+# Reads "pwm <0-255>" lines on stdin and writes hwmonN/pwmN (manual mode). On quit/EOF/signal the
+# fan is returned to automatic mode (pwmN_enable=2). VORS_HWMON overrides the sysfs dir (testing only).
+set -u
+base=${VORS_HWMON:-/sys/class/hwmon}
+[ "${1:-}" = run ] || { echo "usage: $0 run hwmonN N" >&2; exit 2; }
+case ${2:-} in hwmon[0-9]*) ;; *) echo "bad hwmon" >&2; exit 2 ;; esac
+case ${3:-} in ''|*[!0-9]*) echo "bad pwm" >&2; exit 2 ;; esac
+case ${2#hwmon} in ''|*[!0-9]*) echo "bad hwmon" >&2; exit 2 ;; esac
+p="$base/$2/pwm$3"
+[ -w "$p" ] && [ -w "${p}_enable" ] || { echo "not writable: $p" >&2; exit 3; }
+restore() { echo 2 > "${p}_enable" 2>/dev/null || echo 5 > "${p}_enable" 2>/dev/null; }
+trap 'restore; exit 0' EXIT INT TERM HUP
+echo 1 > "${p}_enable" || exit 3
+echo ready
+while read -r cmd v; do
+  case $cmd in
+    pwm) case $v in ''|*[!0-9]*) continue ;; esac
+         [ "$v" -gt 255 ] && v=255
+         echo "$v" > "$p" ;;
+    quit) break ;;
+  esac
+done

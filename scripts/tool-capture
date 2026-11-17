@@ -1,0 +1,22 @@
+#!/bin/sh
+# tool-capture <dms> ocr|qr [image]     region-select (or use image) then print text / decoded QR payload
+# tool-capture <dms> annotate satty|swappy   region-select and open in the annotator
+# The shell's PATH is narrow on NixOS; extend it with the usual profile dirs.
+PATH="$PATH:/etc/profiles/per-user/$USER/bin:$HOME/.nix-profile/bin:/nix/profile/bin:/run/current-system/sw/bin:/run/wrappers/bin"
+dms=$1 mode=$2 arg=$3
+snap() { "$dms" screenshot region --no-clipboard --no-file --no-notify --stdout; }
+case $mode in
+annotate)
+    [ "$arg" = swappy ] && { snap | swappy -f -; exit; }
+    snap | satty --filename - --early-exit --copy-command "$dms cl copy -t image/png" ;;
+ocr|qr)
+    img=$arg
+    if [ -z "$img" ]; then
+        img=$(mktemp --suffix=.png) || exit 1
+        trap 'rm -f "$img"' EXIT
+        snap > "$img" || exit 1
+        [ -s "$img" ] || exit 1
+    fi
+    if [ "$mode" = ocr ]; then tesseract "$img" - 2>/dev/null; else zbarimg -q --raw "$img"; fi ;;
+*) exit 2 ;;
+esac

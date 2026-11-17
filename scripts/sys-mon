@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""VorsShell system sampler. Prints one JSON object per tick on stdout.
+argv[1]=interval seconds. stdin commands: "full 1|0" (processes + GPU), "gpu 1|0" (GPU only), "quit"."""
+import glob, json, os, select, socket, subprocess, sys, time
+
+IV = float(sys.argv[1]) if len(sys.argv) > 1 else 2.0
+full = gpu_on = False
+
+
+def rd(p, d=None):
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError:
+        return d
+
+
+def num(p):
+    v = rd(p)
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def cpu_times():
+    out = []
+    for l in rd("/proc/stat", "").splitlines():
+        if l.startswith("cpu"):
+            a = l.split()
+            v = [int(x) for x in a[1:9]]
+            out.append((a[0], sum(v), v[3] + v[4]))  # total, idle+iowait
+    return out
+
+
+def meminfo():
+    m = {}
+    for l in rd("/proc/meminfo", "").splitlines():
+        k, _, v = l.partition(":")
+        m[k] = int(v.split()[0]) * 1024
+    return m
+
+
+def psi():
+    r = {}
+    for l in rd("/proc/pressure/memory", "").splitlines():
+        a = l.split()
+        if a:
+            r[a[0]] = float(a[1].split("=")[1])
+    return r
+
+
+def net():
+    rx = tx = 0
+    for l in rd("/proc/net/dev", "").splitlines()[2:]:
+        n, _, v = l.partition(":")
+        n = n.strip()
+        if n == "lo" or n.startswith(("veth", "docker", "br-", "virbr")):
+            continue
+        f = v.split()
+        rx += int(f[0])
+        tx += int(f[8])
+    return rx, tx
+
+
+def local_ip():
+    try:  # UDP connect sends nothing; just picks the route's source address
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.0.2.1", 9))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return ""
+
+
+def disks():
+    seen, out = set(), []
+    for l in rd("/proc/mounts", "").splitlines():
+        a = l.split()
+        if len(a) < 3 or a[2] not in ("ext4", "btrfs", "xfs", "f2fs", "vfat", "ntfs3", "exfat") or a[0] in seen:
+            continue
+        seen.add(a[0])
+        try:
+            s = os.statvfs(a[1])
+        except OSError:
+            continue
+        t = s.f_blocks * s.f_frsize
+        if t >= 10e9 or a[1] == "/":
+            out.append({"mount": a[1], "total": t, "free": s.f_bavail * s.f_frsize})
+    return out
+
+
+def hwmon():
+    temps, fans = [], []
+    for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        hid, name = os.path.basename(h), rd(h + "/name", "?")
+        for t in sorted(glob.glob(h + "/temp*_input")):
+            v = num(t)
+            if v is not None:
+                lab = rd(t.replace("_input", "_label"), os.path.basename(t)[:-6])
+                temps.append({"name": name, "label": lab, "c": v / 1000})
+        for f in sorted(glob.glob(h + "/fan*_input")):
+            n = os.path.basename(f)[3:-6]
+            p = h + "/pwm" + n
+            fans.append({"hw": hid, "name": name, "n": n, "rpm": num(f), "pwm": num(p),
+                         "hasPwm": os.path.exists(p) and os.path.exists(p + "_enable")})
+    return temps, fans
+
+
+def battery():
+    for b in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+        g = lambda k: num(b + "/" + k)
+        cap, st = g("capacity"), rd(b + "/status", "")
+        full, design = g("energy_full") or g("charge_full"), g("energy_full_design") or g("charge_full_design")
+        now, rate = g("energy_now") or g("charge_now"), g("power_now") or g("current_now")
+        volt = (g("voltage_now") or 0) / 1e6
+        power = None
+        if g("power_now") is not None:
+            power = g("power_now") / 1e6
+        elif rate is not None:
+            power = rate / 1e6 * volt
+        eta = None
+        if rate and now is not None and full:
+            eta = (full - now if st == "Charging" else now) / rate * 3600
+        return {"pct": cap, "status": st, "power": power, "eta": eta,
+                "health": full / design * 100 if full and design else None, "cycles": g("cycle_count"),
+                "temp": (g("temp") or 0) / 10 if g("temp") is not None else None}
+    return None
+
+
+def gpu():
+    out = []
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+                            "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=3)
+        for l in r.stdout.splitlines():
+            a = [x.strip() for x in l.split(",")]
+            if len(a) == 6:
+                f = lambda x: float(x) if x.replace(".", "", 1).isdigit() else None
+                out.append({"name": a[0], "util": f(a[1]), "memUsed": f(a[2]), "memTotal": f(a[3]), "temp": f(a[4]), "power": f(a[5])})
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for d in sorted(glob.glob("/sys/class/drm/card[0-9]/device")):  # amdgpu
+        u = num(d + "/gpu_busy_percent")
+        if u is not None:
+            hw = glob.glob(d + "/hwmon/hwmon*/temp1_input")
+            out.append({"name": "amdgpu " + os.path.basename(os.path.dirname(d)), "util": u,
+                        "memUsed": (num(d + "/mem_info_vram_used") or 0) / 1048576,
+                        "memTotal": (num(d + "/mem_info_vram_total") or 0) / 1048576,
+                        "temp": (num(hw[0]) or 0) / 1000 if hw else None, "power": None})
+    return out
+
+
+CLK = os.sysconf("SC_CLK_TCK")
+pprev, tprev = {}, 0
+
+
+def procs(dt_ticks):
+    global pprev
+    cur, rows = {}, []
+    page = os.sysconf("SC_PAGE_SIZE")
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        s = rd("/proc/%s/stat" % p)
+        if not s:
+            continue
+        i = s.rfind(")")
+        f = s[i + 2:].split()
+        t = int(f[11]) + int(f[12])
+        cur[p] = t
+        d = t - pprev.get(p, t)
+        rows.append({"pid": int(p), "name": s[s.find("(") + 1:i], "cpu": d / dt_ticks * 100 if dt_ticks else 0,
+                     "mem": int(f[21]) * page})
+    pprev = cur
+    top = sorted(rows, key=lambda r: -r["cpu"])[:6]
+    return top, sorted(rows, key=lambda r: -r["mem"])[:6]
+
+
+c0, (rx0, tx0), last = cpu_times(), net(), time.time()
+rxp, txp, tick, ip = rx0, tx0, 0, ""
+while True:
+    r, _, _ = select.select([sys.stdin], [], [], IV)
+    if r:
+        l = sys.stdin.readline()
+        if not l or l.strip() == "quit":
+            break
+        if l.startswith("full"):
+            full = l.split()[-1] == "1"
+            pprev = {}
+        elif l.startswith("gpu"):
+            gpu_on = l.split()[-1] == "1"
+        continue  # re-wait; keeps interval roughly right
+    now = time.time()
+    dt = max(now - last, 0.001)
+    last = now
+    c1 = cpu_times()
+    cpu = []
+    for a, b in zip(c0, c1):
+        dtot = b[1] - a[1]
+        cpu.append(round(100 * (1 - (b[2] - a[2]) / dtot), 1) if dtot else 0)
+    c0 = c1
+    rx, tx = net()
+    m = meminfo()
+    if tick % 8 == 0:
+        ip = local_ip()
+    tick += 1
+    o = {"cpu": cpu[0] if cpu else 0, "cores": cpu[1:], "load": rd("/proc/loadavg", "").split()[:3],
+         "mem": {"total": m.get("MemTotal", 0), "avail": m.get("MemAvailable", 0),
+                 "swapTotal": m.get("SwapTotal", 0), "swapFree": m.get("SwapFree", 0)},
+         "psi": psi(), "net": {"rx": max(rx - rxp, 0) / dt, "tx": max(tx - txp, 0) / dt, "rxTotal": rx - rx0, "txTotal": tx - tx0, "ip": ip},
+         "disks": disks(), "battery": battery(), "full": full}
+    rxp, txp = rx, tx
+    temps, fans = hwmon()
+    o["temps"], o["fans"] = temps, fans
+    if full or gpu_on:
+        o["gpu"] = gpu()
+    if full:
+        o["topCpu"], o["topMem"] = procs(dt * CLK)
+    print(json.dumps(o, separators=(",", ":")), flush=True)
