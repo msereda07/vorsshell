@@ -223,7 +223,7 @@ PluginSettings {
                 Loader {
                     id: ld
                     width: parent.width
-                    source: Qt.resolvedUrl("settings/" + Features.cap(page.modelData.id) + "Settings.qml") + "?r=" + (PluginService._componentRevisions["vorsShell"] || 0)
+                    source: Qt.resolvedUrl(page.modelData.settings || "settings/" + Features.cap(page.modelData.id) + "Settings.qml") + "?r=" + (PluginService._componentRevisions["vorsShell"] || 0)
                     onLoaded: Qt.callLater(page.loadValue)
                 }
             }

@@ -23,6 +23,21 @@ ln -s ~/src/vorsshell ~/.config/dms/plugins/VorsShell
 
 Reload after editing: `dms ipc call plugins reload vorsShell`. Open a tab: `dms ipc call vors openTab system`.
 
+## Island
+
+With the DMS Dynamic Island enabled (feature "Dynamic Island", on by default), VorsShell adds:
+
+- a **VorsShell chip** with a tiny status summary (mic muted, recording, keep awake). Click it to expand the VorsShell section:
+  **Agents** (plan-limit bars with reset time, today's cost/tokens, live sessions), **Quick** (keep awake, mic mute, next output,
+  clean URL, screenshot, record, color pick, open VorsShell; only enabled features show) and **Status** (CPU, memory, GPU, disk,
+  battery, network).
+- a **running chip** (e.g. "Claude · 2", progress = highest plan-limit use) while agent sessions are live. Click opens the Agents tab.
+- a **"<agent> finished" announcement** when a long agent task ends (threshold in Settings > Agents), with an Open button.
+  Without an island it falls back to `dms notify`; "Also send a notification" sends both.
+
+Settings > Plugins > VorsShell > Island settings: chip side, section order/visibility (`agents,quick,status`), notify both.
+IPC: `dms ipc call vors-island open agents`, `refresh`, `testDone` (fake announcement), `status`.
+
 ## Optional dependencies
 
 Nothing is required beyond DMS and niri. A feature whose binary is missing is disabled and shows "needs <bin>" in Settings.

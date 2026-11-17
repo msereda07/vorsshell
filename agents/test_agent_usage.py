@@ -45,6 +45,8 @@ assert c["claude"]["all"]["cost"] > 0 and c["claude"]["projects"][0]["name"] == 
 assert c["codex"]["all"]["input"] == 60 and c["codex"]["all"]["cacheRead"] == 40
 assert [w["kind"] for w in c["codex"]["windows"]] == ["session", "weekly"] and c["codex"]["plan"] == "Plus"
 assert any(f["src"] == "claude" and f["completed"] for f in d["finished"]), d["finished"]
+# turn tokens = input+cacheWrite+cacheRead+output of both requests in the turn (10+1000+50, 10+1000+100)
+assert any(f["src"] == "claude" and f["tokens"] == 2170 for f in d["finished"]), d["finished"]
 # incremental: same-key rewrite replaces, new line appends, cached result stays equal
 write(cl, [asst(3, "end_turn", 200, rid="r2")], "a")
 d2 = run()

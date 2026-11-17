@@ -21,6 +21,8 @@ Features.js              single catalog: [{id, group, name, description, icon, r
 tabs/<Group>Tab.qml      popout tab content per group
 features/<X>Daemon.qml   background logic + IpcHandler per feature group (target "vors-<group>")
 settings/<Group>Settings.qml
+island/                  DMS Dynamic Island: IslandBridge.qml (created by VorsDaemon, feature "island", IPC "vors-island"),
+                         IslandPanel.qml (expanded section), IslandSettings.qml
 scripts/*                helper scripts (POSIX sh or python3 -I; no extra deps unless listed in `requires`)
 FEATURES.md              every Vorssaint feature -> status (done / via DMS / via niri / N/A + reason)
 ```

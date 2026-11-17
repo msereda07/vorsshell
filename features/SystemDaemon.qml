@@ -17,6 +17,7 @@ Scope {
     readonly property var gv: PluginService.globalVars["vorsShell"] ?? ({})
     readonly property var bins: gv.bins ?? null
     readonly property bool watched: gv.sysWatch === true
+    readonly property bool liteWatched: (gv.sysLite || 0) > 0   // island Status page: sample only, no processes/GPU
     readonly property var readoutNames: ["cpu", "mem", "gpu", "temp", "net", "battery", "fan"]
 
     function cfg(k, d) { return pluginService ? pluginService.loadPluginData("vorsShell", "system." + k, d) : d }
@@ -79,10 +80,10 @@ Scope {
         push(hist.rx, s.net.rx);
         push(hist.tx, s.net.tx);
         push(hist.temp, s.cpuTemp || 0);
-        if (watched) {
+        if (watched || liteWatched)
             PluginService.setGlobalVar("vorsShell", "sysSample", s);
+        if (watched)
             PluginService.setGlobalVar("vorsShell", "sysHist", Object.assign({}, hist));
-        }
         publishReadouts();
         evalAlerts(s);
         evalFan(s);

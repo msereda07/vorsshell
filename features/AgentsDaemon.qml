@@ -6,7 +6,8 @@ import qs.Services
 import "../Features.js" as Features
 
 // Agents daemon: runs scripts/agent-usage.py (incremental, cached) and publishes the result as global var "agents".
-// Notifies when a long agent task finishes. IPC target "vors-agents".
+// Long task finished: global var "agentDone" (island/IslandBridge.qml announces it) when the island can show
+// activities, otherwise (or with agents.notifyBoth) a `dms notify`. IPC target "vors-agents".
 Scope {
     id: root
     property var pluginService: null
@@ -48,8 +49,12 @@ Scope {
             if (!baselined || !wantNotify || !f.completed || f.duration < minSecs) continue;
             const m = Math.round(f.duration / 60);
             const who = f.src === "claude" ? "Claude Code" : f.src === "codex" ? "Codex" : f.src === "opencode" ? "OpenCode" : "Copilot CLI";
-            Quickshell.execDetached(["dms", "notify", "-a", "VorsShell", "-i", "dialog-information",
-                who + " finished", (f.project || "task") + " (" + m + " min)"]);
+            const island = on("island") && IslandActivityService.activitiesAvailable;
+            if (island)
+                PluginService.setGlobalVar("vorsShell", "agentDone", { key: k, who: who, project: f.project || "", session: f.session || "", duration: f.duration, tokens: f.tokens || 0 });
+            if (!island || cfg("notifyBoth", false) === true)
+                Quickshell.execDetached(["dms", "notify", "-a", "VorsShell", "-i", "dialog-information",
+                    who + " finished", (f.project || "task") + " (" + m + " min)"]);
         }
         baselined = true;
     }
@@ -71,6 +76,37 @@ Scope {
         repeat: true
         triggeredOnStart: true
         onTriggered: root.refresh()
+    }
+
+    // Fast path: every 10 s list agent logs written in the last 20 s (one `find`, ~20 ms). The full scan runs when
+    // that set changes: a log becoming active (session start) or going quiet (turn end) is seen within ~30 s instead
+    // of the 60 s poll. ponytail: a tool call quiet for >20 s also flips the set, costing one extra scan (~0.4 s CPU).
+    readonly property bool wantFast: on("liveSessions") || wantNotify
+    readonly property var watchDirs: {
+        const h = Quickshell.env("HOME"), cx = Quickshell.env("CODEX_HOME") || h + "/.codex";
+        const data = Quickshell.env("XDG_DATA_HOME") || h + "/.local/share";
+        return [h + "/.claude/projects", h + "/.config/claude/projects", cx + "/sessions", h + "/.copilot/session-state", data + "/opencode"]
+            .concat(list("claudeHomes").map(d => d.replace(/^~/, h) + "/projects"))
+            .concat(list("codexHomes").map(d => d.replace(/^~/, h) + "/sessions"));
+    }
+    property string recent: ""
+    Process {
+        id: watcher
+        command: ["sh", "-c", 't="${XDG_RUNTIME_DIR:-/tmp}/vorsshell-agents.stamp"; touch -d "@$(($(date +%s) - 20))" "$t" && find "$@" \\( -name "*.jsonl" -o -name "opencode*.db*" \\) -newer "$t" 2>/dev/null | sort', "sh"].concat(root.watchDirs)
+        stdout: StdioCollector {
+            onStreamFinished: {
+                if (text === root.recent)
+                    return;
+                root.recent = text;
+                root.refresh();
+            }
+        }
+    }
+    Timer {
+        interval: 10000
+        running: root.wantFast
+        repeat: true
+        onTriggered: if (!watcher.running) watcher.running = true
     }
 
     IpcHandler {

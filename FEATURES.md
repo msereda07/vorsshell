@@ -81,8 +81,8 @@ niri does not merge device sections across files, so your existing device lines 
 
 | Feature | Status | How to use | Notes |
 |---|---|---|---|
-| Dynamic Island | Via DMS | DMS island | Not reimplemented |
-| AI agents | Ported | Agents tab; `vors-agents refresh` | Claude Code, Codex (extra `CODEX_HOME`s), OpenCode, Copilot CLI: plan limits, tokens, API value at list prices (`resources/agent-prices.json`), live sessions, long-task notification. Reads local logs only. Codex banked resets not available |
+| Dynamic Island | Via DMS + Ported | DMS island; `vors-island open [agents\|quick\|status]`, `refresh`, `testDone`, `status`; Settings > Island | The island itself is DMS. VorsShell adds a chip (source `vorsshell`) that expands into an Agents / Quick / Status section, a "running" chip while agent sessions are live and a "finished" announcement for long agent tasks (source `vorsshell.agents`). See README "Island" |
+| AI agents | Ported | Agents tab; `vors-agents refresh` | Claude Code, Codex (extra `CODEX_HOME`s), OpenCode, Copilot CLI: plan limits, tokens, API value at list prices (`resources/agent-prices.json`), live sessions, long-task notification (island announcement when an island is available, else `dms notify`). Reads local logs only. Codex banked resets not available |
 | Command Bar | Ported | Launcher trigger `>` (see Settings > Launcher) | Apps, windows, files, clipboard, snippets, math, units, emoji, dates, scripts, actions, ports, quit apps, clean URL. No app menu commands (no Wayland equivalent) |
 | Quick panel | Via DMS | `dms ipc call vors openTab utilities`; widget right click | Utilities tab "Quick actions" is the palette |
 | Quick toggles | Ported | Utilities tab; `vors-utilities toggleTheme`, `toggleDnd`, `lockScreen`, `ejectDisks`, `emptyTrash` | No desktop-icon toggle |

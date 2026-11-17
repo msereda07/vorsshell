@@ -532,7 +532,7 @@ def main():
     if dbs:
         srcs["opencode"] = ("OpenCode", ocdir, "opencode", ocdir)
 
-    live, ends, cards, seen_files = [], [], [], set()
+    live, ends, cards, seen_files, by_sess = [], [], [], set(), {}
     for sid, (name, home, kind, root) in srcs.items():
         recs, limits = {}, None
         if kind == "opencode":
@@ -566,6 +566,8 @@ def main():
                 if st.get("open") and now - mt < LIVE_SECS:
                     live.append({"src": sid, "project": st.get("proj", ""), "session": st.get("sess", ""), "last": st.get("last") or mt, "start": st.get("start")})
         rs = [r for r in recs.values() if r[0] >= cutoff]
+        for r in rs:   # (time, tokens) per session, to total each finished turn
+            by_sess.setdefault(r[3], []).append((r[0], r[4] + r[5] + r[6] + r[7]))
         plan, windows = None, []
         if kind == "claude":
             acct, windows = claude_limits(home, now)
@@ -602,7 +604,11 @@ def main():
         if k not in seen:
             seen.add(k)
             uniq.append({"src": x[0], "project": x[1], "session": x[2], "end": x[3], "duration": x[4], "completed": bool(x[5])})
-    json.dump({"generated": now, "pricesUpdated": pr.updated, "cards": cards, "live": live, "finished": uniq[-30:]}, sys.stdout, separators=(",", ":"))
+    uniq = uniq[-30:]
+    for f in uniq:
+        lo = f["end"] - f["duration"] - 1
+        f["tokens"] = sum(tk for t, tk in by_sess.get(f["session"], ()) if lo <= t <= f["end"] + 1)
+    json.dump({"generated": now, "pricesUpdated": pr.updated, "cards": cards, "live": live, "finished": uniq}, sys.stdout, separators=(",", ":"))
 
 
 if __name__ == "__main__":

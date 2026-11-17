@@ -15,8 +15,12 @@ var groups = [
     { id: "agents",    name: "Agents",    icon: "smart_toy" }
 ]
 
-// Hub also lists the launcher group (no tab / daemon for it).
-var allGroups = groups.concat([{ id: "launcher", name: "Launcher", icon: "search" }])
+// Hub also lists the launcher and island groups (no popout tab / features daemon). `settings` overrides
+// the default settings/<Group>Settings.qml page path.
+var allGroups = groups.concat([
+    { id: "launcher", name: "Launcher", icon: "search" },
+    { id: "island", name: "Island", icon: "widgets", settings: "island/IslandSettings.qml" }
+])
 
 function f(id, group, name, description, icon, requires, status, note) {
     return { id: id, group: group, name: name, description: description, icon: icon,
@@ -94,6 +98,8 @@ var features = [
     f("limits", "agents", "Plan limits", "Plan-limit windows and reset times from logs", "hourglass_top", ["python3"]),
     f("liveSessions", "agents", "Live sessions", "Recently active agent sessions", "sensors", ["python3"]),
     f("longTaskNotify", "agents", "Long task finished", "Notify when a long session goes idle", "notifications", ["python3"]),
+    // island (island/IslandBridge.qml, created by VorsDaemon)
+    f("island", "island", "Dynamic Island", "VorsShell section, live agent status and task-finished announcements in the DMS island", "widgets"),
     // launcher
     f("l.apps", "launcher", "Apps", "DMS app search", "apps", [], "dms"),
     f("l.windows", "launcher", "Windows", "niri windows", "select_window", ["niri"]),

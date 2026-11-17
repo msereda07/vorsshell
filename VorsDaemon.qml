@@ -41,6 +41,10 @@ Scope {
             if (!o)
                 console.warn("VorsShell:", g, "daemon failed:", c.errorString());
         }
+        // Island integration toggles itself on feature "island" (it must clean up its island entries when switched off).
+        const ic = Qt.createComponent(Qt.resolvedUrl("island/IslandBridge.qml") + rev);
+        if (ic.status !== Component.Ready || !ic.createObject(root, { pluginService: root.pluginService }))
+            console.warn("VorsShell: island bridge failed:", ic.errorString());
     }
 
     IpcHandler {
