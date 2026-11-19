@@ -1,24 +1,732 @@
-#!/bin/sh
-# VorsShell fan helper. Run as root: pkexec /bin/sh sys-fanctl run <hwmonN> <N>
-# Reads "pwm <0-255>" lines on stdin and writes hwmonN/pwmN (manual mode). On quit/EOF/signal the
-# fan is returned to automatic mode (pwmN_enable=2). VORS_HWMON overrides the sysfs dir (testing only).
-set -u
-base=${VORS_HWMON:-/sys/class/hwmon}
-[ "${1:-}" = run ] || { echo "usage: $0 run hwmonN N" >&2; exit 2; }
-case ${2:-} in hwmon[0-9]*) ;; *) echo "bad hwmon" >&2; exit 2 ;; esac
-case ${3:-} in ''|*[!0-9]*) echo "bad pwm" >&2; exit 2 ;; esac
-case ${2#hwmon} in ''|*[!0-9]*) echo "bad hwmon" >&2; exit 2 ;; esac
-p="$base/$2/pwm$3"
-[ -w "$p" ] && [ -w "${p}_enable" ] || { echo "not writable: $p" >&2; exit 3; }
-restore() { echo 2 > "${p}_enable" 2>/dev/null || echo 5 > "${p}_enable" 2>/dev/null; }
-trap 'restore; exit 0' EXIT INT TERM HUP
-echo 1 > "${p}_enable" || exit 3
-echo ready
-while read -r cmd v; do
-  case $cmd in
-    pwm) case $v in ''|*[!0-9]*) continue ;; esac
-         [ "$v" -gt 255 ] && v=255
-         echo "$v" > "$p" ;;
-    quit) break ;;
-  esac
-done
+#!/usr/bin/env python3
+"""VorsShell fan controller: the only process that writes hwmon pwm files.
+
+Run as the user (`python3 -I sys-fanctl`) when the pwm files are writable (udev rule + group fanctl), or as
+root through pkexec otherwise. It reads temperatures itself, applies the per-channel config sent by QML and
+returns every channel it took to its saved pwmN_enable/pwmN on: config mode auto, `restore`, `quit`, stdin
+EOF, SIGTERM/SIGINT/SIGHUP, parent death, heartbeat loss (>15 s without a stdin line) and normal exit.
+Originals are also kept in a state file so a successor restores them if this process was SIGKILLed.
+
+stdin (JSON lines; any line counts as heartbeat):
+  {"cmd":"config","chans":{"it8655:1":{"mode":"auto|manual|curve","pct":50,"curve":[[40,30],[80,100]],
+     "src":["cpu"],"minPwm":77,"stoppable":false,"fan":"1","startPwm":null}},"crit":{"cpu":85,"gpu":90}}
+  {"cmd":"hb"} {"cmd":"calibrate","id":"it8655:1"} {"cmd":"cancel"} {"cmd":"restore"} {"cmd":"quit"}
+stdout (JSON lines): {"t":"status",...} every tick, {"t":"event","kind":...,"msg":...}, {"t":"cal",...}.
+The started process forks: the parent only forwards signals; the worker restores if that parent dies.
+Options: --hwmon DIR (fake sysfs, testing only), --state FILE (default $XDG_RUNTIME_DIR/vorsshell-fanctl.json).
+"""
+import errno, glob, grp, json, os, pwd, re, select, shutil, signal, subprocess, sys, threading, time
+
+TICK = 1.0
+HEARTBEAT_S = 15.0
+TEMP_FAIL_S = 5.0
+GPU_EVERY = 3.0
+STALL_S = 5.0
+FS_CLEAR_S = 30.0
+CAL_SETTLE = 3.0
+UP_STEP, DOWN_STEP = 10.0, 3.0      # max % change per second
+HYST_C = 2.0
+DEFAULT_FLOOR = 77                  # 30 % for uncalibrated fans
+DRIVER_HINT = "Driver not loaded - run `sudo nixos-rebuild switch` then reboot (or `sudo modprobe it87`)"
+
+
+def rd(p):
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def num(p):
+    try:
+        return float(rd(p))
+    except (TypeError, ValueError):
+        return None
+
+
+def wr(p, v):
+    fd = os.open(p, os.O_WRONLY | os.O_TRUNC)   # O_TRUNC is a no-op on sysfs, needed for the fake test tree
+    try:
+        os.write(fd, str(int(v)).encode())
+    finally:
+        os.close(fd)
+
+
+def valid_temp(c):
+    return c is not None and 1 <= c < 125
+
+
+def interp(points, t):
+    """Piecewise-linear % for temperature t; points [[temp, pct], ...] sorted by temp."""
+    pts = sorted((float(a), float(b)) for a, b in points)
+    if not pts:
+        return 100.0
+    if t <= pts[0][0]:
+        return pts[0][1]
+    for (t0, p0), (t1, p1) in zip(pts, pts[1:]):
+        if t <= t1:
+            return p0 + (p1 - p0) * (t - t0) / (t1 - t0) if t1 > t0 else p1
+    return pts[-1][1]
+
+
+def curve_pct(points, t, prev):
+    """Curve value with hysteresis: when it would drop, hold until the source is HYST_C below (Vorssaint rule)."""
+    req = interp(points, t)
+    if prev is None or req >= prev:
+        return req
+    return min(prev, max(req, interp(points, t + HYST_C)))
+
+
+def ramp(cur, target):
+    if cur is None:
+        return target
+    if target > cur:
+        return min(target, cur + UP_STEP)
+    return max(target, cur - DOWN_STEP)
+
+
+def to_pwm(pct, floor, stoppable):
+    pct = max(0.0, min(100.0, pct))
+    if pct <= 0 and stoppable:
+        return 0
+    return max(int(round(pct * 2.55)), int(floor))
+
+
+def alive_helper(pid):
+    cmd = rd("/proc/%d/cmdline" % pid)
+    return bool(cmd) and "sys-fanctl" in cmd
+
+
+class Chan:
+    def __init__(self, cid, hw, chip, n):
+        self.id, self.hw, self.chip, self.n = cid, hw, chip, n
+        self.pwm_p = os.path.join(hw, "pwm%d" % n)
+        self.en_p = self.pwm_p + "_enable"
+        self.orig = None          # (enable, pwm) saved at takeover
+        self.cur = None           # current output %
+        self.written = None       # last pwm written
+        self.held = None          # curve hysteresis memory (target %)
+        self.err = ""
+        self.cal = None           # calibration generator
+        self.spun = False
+        self.zero_since = None
+        self.temp = None
+        self.cal_due = 0.0
+
+    def writable(self):
+        return os.access(self.pwm_p, os.W_OK) and os.access(self.en_p, os.W_OK)
+
+
+class Ctl:
+    out_closed = False
+
+    def __init__(self, base, state_path, out=None, now=time.monotonic):
+        self.base, self.state_path = base, state_path
+        self.out = out or self._stdout
+        self.now = now
+        self.chans, self.fans, self.temps = {}, {}, {}
+        self.temp_ok = {}            # source id -> (value, monotonic of last valid read)
+        self.cfg, self.crit = {}, {"cpu": 85.0, "gpu": 90.0}
+        self.fs = None               # {"kind","msg"} while failsafe is active
+        self.fs_bad = 0.0
+        self.gpu_val, self.gpu_ts, self.gpu_need = None, 0.0, False
+        self.nvsmi = shutil.which("nvidia-smi") or ("/run/current-system/sw/bin/nvidia-smi" if os.path.exists("/run/current-system/sw/bin/nvidia-smi") else None)
+        self.last_hb = now()
+        self.last_disc = -1e9
+        self.ppid = os.getppid()
+        self.boot0, self.mono0 = self._clocks()
+        self.discover()
+
+    # ---- output ----
+    @staticmethod
+    def _stdout(obj):
+        data = (json.dumps(obj, separators=(",", ":")) + "\n").encode()
+        try:
+            os.write(1, data)                # stdout is non-blocking: a stalled reader drops lines, never blocks us
+        except BlockingIOError:
+            pass
+        except OSError:
+            Ctl.out_closed = True            # reader gone: run() stops, finally restores
+
+    def event(self, kind, msg, **kw):
+        self.out(dict(t="event", kind=kind, msg=msg, **kw))
+
+    # ---- discovery / sensors ----
+    def discover(self):
+        self.last_disc = self.now()
+        chans, names = {}, {}
+        for h in sorted(glob.glob(os.path.join(self.base, "hwmon*")), key=lambda p: int(re.sub(r"\D", "", os.path.basename(p)) or 0)):
+            name = rd(h + "/name") or "?"
+            names[name] = names.get(name, 0) + 1
+            chip = name if names[name] == 1 else "%s.%d" % (name, names[name])
+            for p in glob.glob(h + "/pwm[0-9]*"):
+                m = re.fullmatch(r"pwm(\d+)", os.path.basename(p))
+                if m and os.path.exists(p + "_enable"):
+                    cid = "%s:%s" % (chip, m.group(1))
+                    chans[cid] = self.chans.get(cid) or Chan(cid, h, chip, int(m.group(1)))
+        for cid, ch in self.chans.items():   # never forget a channel we still hold
+            if ch.orig and cid not in chans:
+                chans[cid] = ch
+        self.chans = dict(sorted(chans.items()))
+
+    def read_sensors(self):
+        now = self.now()
+        fans, temps = {}, {}
+        chips = {ch.hw: ch.chip for ch in self.chans.values()}
+        for h in glob.glob(os.path.join(self.base, "hwmon*")):
+            name = rd(h + "/name") or "?"
+            if h in chips:
+                for f in glob.glob(h + "/fan[0-9]*_input"):
+                    n = os.path.basename(f)[3:-6]
+                    fans[chips[h] + ":" + n] = num(f)
+                for t in glob.glob(h + "/temp[0-9]*_input"):
+                    n = os.path.basename(t)[:-6]
+                    v = num(t)
+                    temps[chips[h] + ":" + n] = (v / 1000 if v is not None else None, rd(t[:-6] + "_label") or n)
+            elif name in ("k10temp", "zenpower", "coretemp"):
+                ccd = []
+                for t in glob.glob(h + "/temp[0-9]*_input"):
+                    lab = rd(t[:-6] + "_label") or ""
+                    v = num(t)
+                    v = v / 1000 if v is not None else None
+                    if lab in ("Tctl", "Tdie", "Package id 0") and "cpu" not in temps:
+                        temps["cpu"] = (v, "CPU " + lab)
+                    elif lab.startswith("Tccd"):
+                        ccd.append(v)
+                if ccd:
+                    temps["ccd"] = (max(ccd) if all(c is not None for c in ccd) else None, "CPU Tccd (max)")
+        if self.nvsmi:
+            temps["gpu"] = (self.gpu_val if now - self.gpu_ts <= GPU_EVERY + TEMP_FAIL_S else None, "GPU")
+        for k, (v, _) in temps.items():
+            if valid_temp(v):
+                self.temp_ok[k] = (v, now)
+        self.fans, self.temps = fans, temps
+
+    def temp(self, src):
+        """Last valid reading of a source, or None if it has been failing for longer than TEMP_FAIL_S."""
+        v = self.temp_ok.get(src)
+        lim = TEMP_FAIL_S + (GPU_EVERY if src == "gpu" else 0)
+        return v[0] if v and self.now() - v[1] <= lim else None
+
+    def gpu_loop(self):
+        while True:
+            if self.gpu_need and self.nvsmi:
+                try:
+                    r = subprocess.run([self.nvsmi, "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
+                                       capture_output=True, text=True, timeout=3)
+                    self.gpu_val = max(float(x) for x in r.stdout.split())
+                    self.gpu_ts = self.now()
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
+            time.sleep(GPU_EVERY)
+
+    # ---- state file ----
+    def save_state(self):
+        held = {ch.pwm_p: list(ch.orig) for ch in self.chans.values() if ch.orig}
+        if not held:
+            try:
+                os.unlink(self.state_path)
+            except FileNotFoundError:
+                pass
+            return
+        tmp = "%s.%d.tmp" % (self.state_path, os.getpid())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        try:
+            os.write(fd, json.dumps({"pid": os.getpid(), "chans": held}).encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, self.state_path)
+
+    def recover(self, wait=3.0):
+        """Restore channels left by a dead predecessor. Returns False if another live helper owns them."""
+        try:
+            with open(self.state_path) as f:
+                st = json.load(f)
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError):
+            st = {"pid": 0, "chans": {}}
+        pid = int(st.get("pid") or 0)
+        end = time.monotonic() + wait
+        while pid and pid != os.getpid() and alive_helper(pid):
+            if time.monotonic() > end:
+                return False
+            time.sleep(0.1)
+        try:   # the predecessor may have finished its own restore while we waited
+            with open(self.state_path) as f:
+                st = json.load(f)
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError):
+            pass
+        bad = []
+        for p, (en, pw) in (st.get("chans") or {}).items():
+            if not self.restore_paths(p, p + "_enable", en, pw):
+                bad.append(p)
+        try:
+            os.unlink(self.state_path)
+        except FileNotFoundError:
+            pass
+        self.event("recovered", "Restored fan control left by a stopped helper" + (" (failed: %s)" % ", ".join(bad) if bad else ""))
+        return True
+
+    # ---- writes ----
+    @staticmethod
+    def restore_paths(pwm_p, en_p, en, pw):
+        try:
+            if int(en) == 1:
+                wr(pwm_p, pw)
+                wr(en_p, 1)
+            else:
+                wr(en_p, en)
+            return True
+        except (OSError, ValueError, TypeError):
+            for fb in (2, 0):      # chip auto, then full speed: never leave a fan stuck at a low manual value
+                try:
+                    wr(en_p, fb)
+                    return True
+                except OSError:
+                    pass
+        return False
+
+    def take(self, ch):
+        if ch.orig:
+            return True
+        en, pw = num(ch.en_p), num(ch.pwm_p)
+        if en is None or pw is None:
+            ch.err = "cannot read pwm state"
+            return False
+        ch.orig = (int(en), int(pw))
+        self.save_state()
+        try:
+            wr(ch.en_p, 1)
+        except OSError as e:
+            ch.err = "manual mode rejected (%s)" % errno.errorcode.get(e.errno, e.errno)
+            self.release(ch)
+            return False
+        ch.cur, ch.written, ch.held, ch.spun, ch.zero_since, ch.err = pw / 2.55, None, None, False, None, ""
+        return True
+
+    def release(self, ch):
+        if not ch.orig:
+            return True
+        ok = self.restore_paths(ch.pwm_p, ch.en_p, *ch.orig)
+        if not ok:
+            ch.err = "restore failed"
+        ch.orig, ch.cur, ch.written, ch.held = None, None, None, None
+        self.save_state()
+        return ok
+
+    def release_all(self):
+        ok = True
+        for ch in self.chans.values():
+            if ch.cal:
+                ch.cal.close()
+                ch.cal = None
+            ok = self.release(ch) and ok
+        return ok
+
+    def set_pwm(self, ch, pwm, force=False):
+        pwm = max(0, min(255, int(pwm)))
+        if pwm == ch.written and not force:
+            return True
+        try:
+            wr(ch.pwm_p, pwm)
+            ch.written = pwm
+            return True
+        except OSError as e:
+            ch.err = "pwm write failed (%s)" % errno.errorcode.get(e.errno, e.errno)
+            return False
+
+    def fan_of(self, ch):
+        f = (self.cfg.get(ch.id) or {}).get("fan")
+        if f is None:                                # uncalibrated: guess pwmN -> fanN; "" = calibrated, no tach
+            f = str(ch.n)
+        k = "%s:%s" % (ch.chip, f)
+        return k if k in self.fans else None
+
+    # ---- control ----
+    def want(self, ch):
+        """(mode, pct) the config asks for, or None for auto."""
+        c = self.cfg.get(ch.id) or {}
+        mode = c.get("mode", "auto")
+        if mode == "manual":
+            return "manual", float(c.get("pct", 50))
+        if mode == "curve":
+            srcs = c.get("src") or ["cpu"]
+            vals = [self.temp(s) for s in srcs]
+            if any(v is None for v in vals):
+                return "curve", None          # source failed -> failsafe decides
+            ch.temp = max(vals)
+            ch.held = curve_pct(c.get("curve") or [[40, 30], [85, 100]], ch.temp, ch.held)
+            return "curve", ch.held
+        return None
+
+    def failsafe_check(self):
+        held = [ch for ch in self.chans.values() if ch.orig]
+        if not held:
+            self.fs = None
+            return
+        now = self.now()
+        trip, hot_clear = None, True
+        used = set()                                  # sources a running curve depends on
+        for ch in held:
+            c = self.cfg.get(ch.id) or {}
+            if c.get("mode") == "curve" and not ch.cal:
+                used.update(c.get("src") or ["cpu"])
+        srcs = set(used) | ({"cpu"} if "cpu" in self.temps else set()) | ({"gpu"} if "gpu" in self.temps else set())
+        for s in sorted(srcs):
+            v = self.temp(s)
+            lim = self.crit["gpu" if s == "gpu" else "cpu"]
+            if v is None:
+                if s != "gpu" or s in used:           # nvidia-smi hiccups only matter if a curve needs the GPU
+                    trip = trip or ("temp", "Temperature %s unreadable for >%d s" % (s, TEMP_FAIL_S))
+            elif v >= lim:
+                trip = trip or ("crit", "%s at %.0f °C (limit %.0f °C)" % (s, v, lim))
+            if v is not None and v >= lim - 5:
+                hot_clear = False
+        for ch in held:
+            k = self.fan_of(ch)
+            if not k or ch.cal:
+                continue
+            rpm = self.fans.get(k)
+            if rpm and rpm > 0:
+                ch.spun, ch.zero_since = True, None
+                continue
+            c = self.cfg.get(ch.id) or {}
+            start = c.get("startPwm") if c.get("startPwm") is not None else c.get("minPwm", DEFAULT_FLOOR)
+            if ch.spun and rpm == 0 and ch.written is not None and ch.written >= max(1, start):
+                ch.zero_since = ch.zero_since or now
+                if now - ch.zero_since >= STALL_S:
+                    trip = trip or ("stall", "%s stopped (0 rpm at %d%% PWM)" % (c.get("name") or ch.id, round((ch.written or 0) / 2.55)))
+            else:
+                ch.zero_since = None
+        if trip:
+            self.fs_bad = now
+            if not self.fs:
+                self.fs = {"kind": trip[0], "msg": trip[1]}
+                self.event("failsafe", "Fan failsafe: " + trip[1] + " - fans at 100%")
+                for ch in self.chans.values():
+                    if ch.cal:
+                        ch.cal.close()
+                        ch.cal = None
+                        self.out({"t": "cal", "id": ch.id, "error": "aborted: " + trip[1]})
+        elif self.fs and self.fs["kind"] != "stall" and hot_clear and now - self.fs_bad >= FS_CLEAR_S:
+            self.fs = None
+            self.event("failsafe-clear", "Fan failsafe cleared, profile resumed")
+
+    def control(self):
+        now = self.now()
+        for ch in self.chans.values():
+            if ch.cal:
+                continue
+            w = self.want(ch)
+            if w is None:
+                self.release(ch)
+                continue
+            if w[1] is None and not ch.orig:
+                continue                              # curve source not readable yet: leave the chip in charge
+            if not ch.writable() and os.geteuid() != 0:
+                ch.err = "no write permission"
+                continue
+            if not self.take(ch):
+                continue
+            if num(ch.en_p) not in (1.0, None):      # chip/BIOS took it back (resume, other tool): retake
+                try:
+                    wr(ch.en_p, 1)
+                    ch.written = None
+                except OSError:
+                    pass
+            if self.fs:
+                if not self.set_pwm(ch, 255):
+                    self.release(ch)
+                ch.cur = 100.0
+                continue
+            mode, pct = w
+            if pct is None:
+                continue                              # failsafe_check trips after TEMP_FAIL_S
+            c = self.cfg.get(ch.id) or {}
+            floor = c.get("minPwm", DEFAULT_FLOOR)
+            stop = bool(c.get("stoppable"))
+            tgt = 0.0 if (pct <= 0 and stop) else max(pct, floor / 2.55)
+            ch.cur = ramp(ch.cur, tgt)
+            if not self.set_pwm(ch, to_pwm(ch.cur, floor, stop)):
+                self.release(ch)
+
+    # ---- calibration ----
+    def calibrate(self, ch):
+        """Generator: yields seconds to wait between steps. Measures fan mapping, max rpm, stop/start pwm."""
+        def snap():
+            return {k: v for k, v in self.fans.items() if k.startswith(ch.chip + ":")}
+
+        def msg(text, step):
+            self.out({"t": "cal", "id": ch.id, "step": step, "msg": text})
+
+        res = {"t": "cal", "id": ch.id, "done": True}
+        try:
+            if not self.take(ch):
+                res["error"] = ch.err or "cannot take control"
+                return
+            msg("100% - waiting for fans to settle", 1)
+            self.set_pwm(ch, 255, True)
+            yield CAL_SETTLE * 2
+            hi = snap()
+            msg("30% - watching which fan slows down", 2)
+            self.set_pwm(ch, 77, True)
+            yield CAL_SETTLE * 2
+            lo = snap()
+            drops = sorted(((hi[k] or 0) - (lo.get(k) or 0), k) for k in hi)
+            if not drops or drops[-1][0] < max(150, 0.15 * (hi[drops[-1][1]] or 0)):
+                res.update(fan=None, error="No fan speed changed: nothing connected to this header, or it is not PWM controlled")
+                return
+            k = drops[-1][1]
+            res.update(fan=k.split(":", 1)[1], maxRpm=hi[k])
+            pwm, stop = 77, None
+            while pwm > 0:
+                pwm = max(0, pwm - 8)
+                msg("Lowering to %d%% to find the stop point" % round(pwm / 2.55), 3)
+                self.set_pwm(ch, pwm, True)
+                yield CAL_SETTLE
+                if not self.fans.get(k):
+                    stop = pwm
+                    break
+                res["minRpm"] = self.fans.get(k)
+            start = None
+            if stop is not None:
+                while pwm < 255:
+                    pwm = min(255, pwm + 8)
+                    msg("Raising to %d%% to find the start point" % round(pwm / 2.55), 4)
+                    self.set_pwm(ch, pwm, True)
+                    yield CAL_SETTLE
+                    if self.fans.get(k):
+                        start = pwm
+                        break
+            res.update(stopPwm=stop, startPwm=start if stop is not None else 0, stoppable=stop is not None and start is not None)
+        except GeneratorExit:                         # cancelled / aborted: caller reports it
+            res = None
+            raise
+        finally:
+            ch.cal = None
+            self.release(ch)                          # control loop retakes it next tick if configured
+            if res:
+                self.out(res)
+
+    def step_cal(self, now):
+        for ch in self.chans.values():
+            if ch.cal and now >= ch.cal_due:
+                try:
+                    ch.cal_due = now + next(ch.cal)
+                except StopIteration:
+                    ch.cal = None
+
+    # ---- commands / loop ----
+    def command(self, line):
+        self.last_hb = self.now()
+        line = line.strip()
+        if not line:
+            return True
+        try:
+            m = json.loads(line) if line.startswith("{") else {"cmd": line.split()[0]}
+        except ValueError:
+            return True
+        cmd = m.get("cmd")
+        if cmd == "quit":
+            return False
+        if cmd == "config":
+            self.cfg = m.get("chans") or {}
+            self.crit.update({k: float(v) for k, v in (m.get("crit") or {}).items()})
+            if self.fs and self.fs["kind"] == "stall":
+                self.fs = None
+            for ch in self.chans.values():
+                ch.held = None
+        elif cmd == "restore":
+            self.cfg = {}
+            self.fs = None
+            self.release_all()
+        elif cmd == "calibrate":
+            ch = self.chans.get(m.get("id"))
+            if not ch:
+                self.out({"t": "cal", "id": m.get("id"), "error": "unknown channel"})
+            elif any(c.cal for c in self.chans.values()):   # one at a time: another moving fan would be misattributed
+                self.out({"t": "cal", "id": ch.id, "error": "another calibration is running"})
+            else:
+                ch.cal = self.calibrate(ch)
+                ch.cal_due = self.now()
+        elif cmd == "cancel":
+            for ch in self.chans.values():
+                if ch.cal:
+                    ch.cal.close()
+                    ch.cal = None
+                    self.release(ch)
+                    self.out({"t": "cal", "id": ch.id, "error": "cancelled"})
+        return True
+
+    def perm(self):
+        chans = list(self.chans.values())
+        if not chans:
+            return "none", DRIVER_HINT
+        if os.geteuid() == 0 or all(ch.writable() for ch in chans):
+            return "ok", ""
+        try:
+            g = grp.getgrnam("fanctl")
+        except KeyError:
+            return "denied", "No write permission - the fanctl group and udev rule are not set up (see README), or allow the pkexec fallback"
+        user = pwd.getpwuid(os.getuid()).pw_name
+        if g.gr_gid in os.getgroups():
+            return "denied", "No write permission - you are in group fanctl but the pwm files are not group-writable; the udev rule did not run (reboot)"
+        if user in g.gr_mem:
+            return "denied", "No write permission - not in group fanctl yet (re-login)"
+        return "denied", "No write permission - user %s is not in group fanctl (see README)" % user
+
+    def status(self):
+        perm, reason = self.perm()
+        rows = []
+        for ch in self.chans.values():
+            c = self.cfg.get(ch.id) or {}
+            en, pw = num(ch.en_p), num(ch.pwm_p)
+            k = self.fan_of(ch)
+            if ch.cal:
+                st = "calibrating"
+            elif ch.orig:
+                st = "failsafe" if self.fs else c.get("mode", "auto")
+            elif ch.err:
+                st = "error"
+            else:
+                st = {0: "full", 1: "manual-ext", 2: "auto"}.get(int(en) if en is not None else -1, "auto")
+            rows.append({"id": ch.id, "chip": ch.chip, "n": ch.n, "hw": os.path.basename(ch.hw), "enable": en, "pwm": pw,
+                         "pct": round(pw / 2.55) if pw is not None else None, "fan": k.split(":", 1)[1] if k else None,
+                         "rpm": self.fans.get(k) if k else None, "state": st, "err": ch.err, "writable": ch.writable(),
+                         "target": round(ch.cur) if ch.orig and ch.cur is not None else None,
+                         "temp": round(ch.temp, 1) if c.get("mode") == "curve" and ch.temp is not None else None})
+        temps = [{"id": k, "label": lab, "c": round(v, 1) if valid_temp(v) else None} for k, (v, lab) in sorted(self.temps.items())]
+        fans = [{"id": k, "rpm": v} for k, v in sorted(self.fans.items())]
+        return {"t": "status", "perm": perm, "reason": reason, "root": os.geteuid() == 0, "chans": rows, "fans": fans,
+                "temps": temps, "failsafe": self.fs["msg"] if self.fs else None}
+
+    @staticmethod
+    def _clocks():
+        return time.clock_gettime(time.CLOCK_BOOTTIME), time.monotonic()
+
+    def tick(self):
+        boot, mono = self._clocks()
+        if (boot - self.boot0) - (mono - self.mono0) > 3:
+            self.event("resume", "Resumed from sleep - re-taking fan control")
+            for ch in self.chans.values():
+                ch.written = None
+                if ch.orig:
+                    try:
+                        wr(ch.en_p, 1)
+                    except OSError:
+                        pass
+        self.boot0, self.mono0 = boot, mono
+        if not any(ch.orig for ch in self.chans.values()) and self.now() - self.last_disc > 5:
+            self.discover()
+        self.gpu_need = any(ch.orig for ch in self.chans.values()) or any("gpu" in (c.get("src") or []) for c in self.cfg.values())
+        self.read_sensors()
+        self.failsafe_check()
+        self.control()
+        self.step_cal(self.now())
+        self.out(self.status())
+
+    def should_stop(self):
+        if Ctl.out_closed:
+            return "stdout closed"
+        if os.getppid() != self.ppid:
+            return "parent died"
+        if self.now() - self.last_hb > HEARTBEAT_S:
+            return "heartbeat lost"
+        return None
+
+    def run(self, fin=sys.stdin):
+        buf = b""
+        fd = fin.fileno()
+        next_tick = self.now()
+        while True:
+            r, _, _ = select.select([fd], [], [], max(0.0, next_tick - self.now()))
+            if r:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    return "stdin closed"
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if not self.command(line.decode(errors="replace")):
+                        return "quit"
+            why = self.should_stop()
+            if why:
+                return why
+            if self.now() >= next_tick:
+                next_tick = self.now() + TICK
+                self.tick()
+
+
+class Stop(BaseException):
+    pass
+
+
+def main(argv):
+    base, state = "/sys/class/hwmon", None
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--hwmon" and i + 1 < len(argv):
+            base, i = argv[i + 1], i + 2
+        elif argv[i] == "--state" and i + 1 < len(argv):
+            state, i = argv[i + 1], i + 2
+        else:
+            print("usage: sys-fanctl [--hwmon DIR] [--state FILE]", file=sys.stderr)
+            return 2
+    state = state or os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "vorsshell-fanctl.json")
+    # The process the shell starts is only a shim: if the shell SIGKILLs it, the worker sees its parent change
+    # (or stdin EOF) and restores. Catchable signals are forwarded.
+    worker = os.fork()
+    if worker:
+        def fwd(sig, _f):
+            try:
+                os.kill(worker, sig)
+            except OSError:
+                pass
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(s, fwd)
+        ppid, told = os.getppid(), False
+        while True:
+            pid, st = os.waitpid(worker, os.WNOHANG)
+            if pid:
+                return os.waitstatus_to_exitcode(st)
+            if os.getppid() != ppid and not told:     # the shell died: tell the worker to restore
+                fwd(signal.SIGTERM, None)
+                told = True
+            time.sleep(0.25)
+    os.set_blocking(1, False)
+
+    def on_sig(sig, _f):
+        raise Stop(signal.Signals(sig).name)
+
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, on_sig)
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)   # a closed stdout must not kill us before restoring
+    ctl = None
+    why = "exit"
+    try:
+        ctl = Ctl(base, state)
+        if not ctl.recover():
+            ctl.event("error", "Another fan helper is running")
+            return 4
+        threading.Thread(target=ctl.gpu_loop, daemon=True).start()
+        why = ctl.run()
+    except Stop as e:
+        why = str(e)
+    finally:
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(s, signal.SIG_IGN)
+        if ctl is not None:
+            held = [ch.id for ch in ctl.chans.values() if ch.orig]
+            ok = ctl.release_all()
+            if held:
+                ctl.event("restored", "Fan control returned to its original mode (%s)%s" % (why, "" if ok else " - some channels failed"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

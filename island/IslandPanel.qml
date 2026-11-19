@@ -5,7 +5,7 @@ import qs.Services
 import qs.DCommon.Widgets
 import "../Features.js" as Features
 
-// Expanded island face of the "vorsshell" hub: tab row + Agents / Quick / Status pages.
+// Expanded island face of the "vorsshell" hub: tab row + Agents / Quick / Status / Shelf pages.
 // bridge = IslandBridge (state, formatting, tab); face.host = the island's LiveActivityFace Loader (close()).
 Item {
     id: root
@@ -16,8 +16,11 @@ Item {
     readonly property var gv: PluginService.globalVars["vorsShell"] ?? ({})
     readonly property real pad: Theme.spacingL
     readonly property real maxBody: 440
-    readonly property var labels: ({ agents: "Agents", quick: "Quick", status: "Status" })
-    readonly property var popoutTab: ({ agents: "agents", quick: "utilities", status: "system" })
+    readonly property var labels: ({ agents: "Agents", quick: "Quick", status: "Status", shelf: "Shelf" })
+    readonly property var popoutTab: ({ agents: "agents", quick: "utilities", status: "system", shelf: "utilities" })
+    readonly property var shelf: gv.shelf ?? null
+    // While a shelf tile is dragged out the island shrinks to its header, uncovering the drop destination.
+    readonly property bool stepAside: bridge?.currentTab === "shelf" && (shelf?.stepAside ?? false)
     function on(id) { return bridge ? bridge.on(id) : false }
     function ipc(args) { Quickshell.execDetached(["dms", "ipc", "call"].concat(args)) }
     function close() { host?.close(); }
@@ -28,7 +31,7 @@ Item {
     }
 
     implicitWidth: 480
-    implicitHeight: pad * 2 + header.height + Theme.spacingM + Math.min(maxBody, page.item ? page.item.implicitHeight : 0)
+    implicitHeight: pad * 2 + header.height + (stepAside ? 0 : Theme.spacingM + Math.min(maxBody, page.item ? page.item.implicitHeight : 0))
 
     // Status page: ask SystemDaemon for live samples while visible (counter; the System tab uses sysWatch).
     property bool watching: false
@@ -90,7 +93,8 @@ Item {
                 id: closeBtn
                 iconName: "close"
                 tooltipText: "Close"
-                onClicked: root.close()
+                // On the Shelf tab this is the shelf's close button ("clear when closed").
+                onClicked: root.bridge?.currentTab === "shelf" && root.shelf ? root.shelf.close(true) : root.close()
             }
         }
     }
@@ -100,7 +104,7 @@ Item {
         x: root.pad
         y: header.y + header.height + Theme.spacingM
         width: root.width - 2 * root.pad
-        height: Math.min(root.maxBody, contentHeight)
+        height: root.stepAside ? 0 : Math.min(root.maxBody, contentHeight)
         clip: true
         contentWidth: width
         contentHeight: page.item ? page.item.implicitHeight : 0
@@ -109,7 +113,7 @@ Item {
         Loader {
             id: page
             width: flick.width
-            sourceComponent: root.bridge?.currentTab === "quick" ? quickPage : root.bridge?.currentTab === "status" ? statusPage : agentsPage
+            sourceComponent: root.bridge?.currentTab === "quick" ? quickPage : root.bridge?.currentTab === "status" ? statusPage : root.bridge?.currentTab === "shelf" ? shelfPage : agentsPage
         }
     }
 
@@ -323,6 +327,24 @@ Item {
         }
     }
 
+    // ---- Shelf (shared card: shelf/ShelfOverlay.qml) ----
+    Component {
+        id: shelfPage
+        Loader {
+            id: sl
+            height: item ? item.implicitHeight : 0
+            property var counted: null
+            Component.onCompleted: {
+                if (!root.shelf)
+                    return;
+                counted = root.shelf;
+                counted.islandViews++;
+                setSource(Qt.resolvedUrl("../shelf/ShelfOverlay.qml") + root.bridge.rev, { svc: root.shelf, mode: "island" });
+            }
+            Component.onDestruction: if (counted) counted.islandViews = Math.max(0, counted.islandViews - 1)
+        }
+    }
+
     // ---- Status ----
     Component {
         id: statusPage
@@ -368,6 +390,43 @@ Item {
                 visible: !!sp.s
                 lt: "Network"
                 rt: sp.s ? "↓ " + sp.bytes(sp.s.net.rx) + "/s   ↑ " + sp.bytes(sp.s.net.tx) + "/s" + (sp.s.net.ip ? "  ·  " + sp.s.net.ip : "") : ""
+            }
+            // Fans (SystemDaemon's fan helper, sysInfo.fan): rpm per visible channel + profile switch.
+            Column {
+                readonly property var fan: root.gv.sysInfo?.fan ?? null
+                readonly property var chans: (fan?.chans ?? []).filter(c => !c.hidden)
+                readonly property var profiles: [["auto", "Auto"], ["silent", "Silent"], ["balanced", "Bal."], ["performance", "Perf"], ["full", "Full"], ["custom", "Custom"]]
+                visible: root.on("fanControl") && !!fan && fan.state !== "off"
+                width: sp.width
+                spacing: Theme.spacingXS
+                topPadding: Theme.spacingXS
+                Pair {
+                    lt: "Fans"
+                    ltColor: parent.fan?.failsafe ? Theme.error : Theme.surfaceText
+                    rt: !parent.fan ? "" : parent.fan.failsafe ? "FAILSAFE · 100%" : parent.chans.length ? "Profile: " + parent.fan.profile.charAt(0).toUpperCase() + parent.fan.profile.slice(1) : ""
+                }
+                Repeater {
+                    model: parent.chans
+                    Pair {
+                        required property var modelData
+                        lt: "   " + modelData.name
+                        ltColor: Theme.surfaceVariantText
+                        rt: (modelData.rpm !== null ? Math.round(modelData.rpm) + " rpm" : "no tach") + "  ·  " + (modelData.pct ?? "-") + "%" + (modelData.state === "curve" && modelData.temp !== null ? "  ·  " + Math.round(modelData.temp) + "°C" : "")
+                    }
+                }
+                Caption {
+                    visible: !!parent.fan && (parent.fan.state === "driver" || parent.fan.state === "denied" || parent.fan.state === "failsafe")
+                    wrapMode: Text.WordWrap
+                    elide: Text.ElideNone
+                    text: parent.fan?.reason ?? ""
+                }
+                DButtonGroup {
+                    visible: parent.chans.length > 0
+                    size: "small"
+                    model: parent.profiles.map(p => p[1])
+                    currentIndex: Math.max(0, parent.profiles.findIndex(p => p[0] === (parent.fan?.profile ?? "auto")))
+                    onSelectionChanged: (i, sel) => { if (sel) root.ipc(["vors-system", "setFanProfile", parent.profiles[i][0]]) }
+                }
             }
         }
     }

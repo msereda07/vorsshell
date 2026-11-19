@@ -40,7 +40,7 @@ Column {
             actions = [];
         }
         Qt.callLater(loadBinds);
-    })
+    }, 0, 30000, root)   // owner: skip the callback when the page is gone (plugin reload)
 
     component Heading: StyledText {
         font.pixelSize: Theme.fontSizeMedium

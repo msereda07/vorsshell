@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""VorsShell shelf helper (run with `python3 -I`). Prints JSON. Never deletes outside the shelf store.
+  restore STORE THUMBS PATH...     create private dirs (0700), report [exists, isDir] per path
+  import STORE PATH...             reference files; copy transient ones (tmp, runtime, cache) into STORE/<id>/<name>
+  clip STORE                       newest clipboard entry -> files / stored image / text
+  zip STORE DEST PATH...           one ZIP per input into DEST ("" = beside the input, or ~/Downloads for stored files)
+  xfer copy|move DEST PATH...      copy or move into DEST with unique names
+  rm STORE PATH...                 delete shelf-owned payloads
+  sweep STORE CUTOFF_MS KEEP...    delete unreferenced payloads written before CUTOFF
+  thumb CACHE PATH                 video frame thumbnail (ffmpeg)
+  reveal PATH...                   show in the file manager (FileManager1, else open the folder)
+  selftest"""
+import base64, hashlib, json, os, shutil, subprocess, sys, tempfile, time, uuid, zipfile
+from urllib.parse import quote, unquote
+
+HOME = os.path.expanduser("~")
+os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", ""), f"/etc/profiles/per-user/{os.environ.get('USER', '')}/bin",
+                                      HOME + "/.nix-profile/bin", "/run/current-system/sw/bin", "/usr/bin"])
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "")
+CACHE = os.environ.get("XDG_CACHE_HOME", HOME + "/.cache")
+TRANSIENT = [p for p in ("/tmp", "/var/tmp", "/dev/shm", RUNTIME, CACHE) if p]
+
+
+def out(x):
+    print(json.dumps(x))
+
+
+def private_dir(p):
+    os.makedirs(p, mode=0o700, exist_ok=True)
+    os.chmod(p, 0o700)
+
+
+def inside(path, root):
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root + os.sep)
+
+
+def unmounted(path):
+    """Paths on removable/network mounts whose mount root is absent are kept, not dropped."""
+    parts = path.split("/")
+    for pre in (["", "run", "media"], ["", "media"], ["", "mnt"]):
+        n = len(pre)
+        if parts[:n] == pre and len(parts) > n + (1 if pre[1] == "run" else 0):
+            root = "/".join(parts[:n + (2 if pre[1] == "run" else 1)])
+            return not os.path.ismount(root)
+    return False
+
+
+def unique(dest_dir, name):
+    stem, ext = os.path.splitext(name)
+    if name.startswith(".") and not ext:
+        stem, ext = name, ""
+    cand, n = os.path.join(dest_dir, name), 2
+    while os.path.lexists(cand):
+        cand = os.path.join(dest_dir, f"{stem} ({n}){ext}")
+        n += 1
+    return cand
+
+
+def store_copy(store, src):
+    d = os.path.join(store, uuid.uuid4().hex[:16])
+    private_dir(d)
+    dst = os.path.join(d, os.path.basename(src.rstrip("/")) or "item")
+    if os.path.isdir(src):
+        shutil.copytree(src, dst, symlinks=True)
+    else:
+        shutil.copy2(src, dst)
+        os.chmod(dst, 0o600)
+    return dst
+
+
+def cmd_restore(store, thumbs, *paths):
+    private_dir(store)
+    private_dir(thumbs)
+    out({p: [os.path.exists(p) or unmounted(p), os.path.isdir(p)] for p in paths})
+
+
+def cmd_import(store, *paths):
+    res = []
+    for p in paths:
+        try:
+            if not os.path.lexists(p):
+                res.append({"src": p, "ok": False})
+                continue
+            owned = False
+            if any(inside(p, t) for t in TRANSIENT) and not inside(p, store):
+                p, owned = store_copy(store, p), True
+            res.append({"src": p, "path": p, "ok": True, "owned": owned, "isDir": os.path.isdir(p)})
+        except OSError as e:
+            res.append({"src": p, "ok": False, "error": str(e)})
+    out(res)
+
+
+def dms_cl(*args):
+    return subprocess.run(["dms", "cl", *args], capture_output=True, text=True, timeout=10).stdout
+
+
+def cmd_clip(store):
+    try:
+        hist = json.loads(dms_cl("history", "--json") or "[]")
+    except ValueError:
+        hist = []
+    if not hist:
+        return out({"error": "clipboard is empty"})
+    e = max(hist, key=lambda x: int(x.get("id", 0)))
+    raw = base64.b64decode(dms_cl("get", str(e["id"])).strip() or b"")  # `dms cl get` prints base64
+    data = raw.decode("utf-8", "replace")
+    mime = e.get("mimeType", "")
+    if e.get("isImage") or mime.startswith("image/"):
+        ext = {"image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/bmp": "bmp"}.get(mime, "png")
+        private_dir(store)
+        dst = os.path.join(store, uuid.uuid4().hex[:16] + "." + ext)
+        with open(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+            f.write(raw)
+        return out({"kind": "image", "path": dst})
+    if mime == "text/uri-list":
+        paths = [unquote(l.strip()[7:]) for l in data.splitlines() if l.startswith("file://")]
+        if paths:
+            return out({"kind": "files", "paths": paths})
+    out({"kind": "text", "text": data})
+
+
+def zip_one(src, dst):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst), suffix=".part")
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            if os.path.isdir(src):
+                parent = os.path.dirname(src.rstrip("/"))
+                for root, dirs, files in os.walk(src):
+                    for n in dirs + files:
+                        full = os.path.join(root, n)
+                        if os.path.isdir(full) and not os.path.islink(full):
+                            continue
+                        z.write(full, os.path.relpath(full, parent))
+            else:
+                z.write(src, os.path.basename(src))
+        mask = os.umask(0)
+        os.umask(mask)
+        os.chmod(tmp, 0o666 & ~mask)  # mkstemp made it 0600; give the archive normal permissions
+        os.link(tmp, dst)  # never replaces an existing file
+    finally:
+        os.unlink(tmp)
+
+
+def downloads():
+    try:
+        d = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True, timeout=3).stdout.strip()
+    except Exception:
+        d = ""
+    return d if d and d != HOME and os.path.isdir(d) else os.path.join(HOME, "Downloads")
+
+
+def cmd_zip(store, dest, *paths):
+    outs, err = [], ""
+    for p in paths:
+        try:
+            d = dest or os.path.dirname(p.rstrip("/"))
+            if not dest and (inside(p, store) or not os.access(d, os.W_OK)):
+                d = downloads()
+            os.makedirs(d, exist_ok=True)
+            if os.path.isdir(p) and inside(d, p):
+                raise OSError("destination is inside " + p)
+            dst = unique(d, os.path.basename(p.rstrip("/")) + ".zip")
+            zip_one(p, dst)
+            outs.append(dst)
+        except OSError as e:
+            err = f"{os.path.basename(p)}: {e}"
+            break
+    out({"outputs": outs, "error": err})
+
+
+def cmd_xfer(mode, dest, *paths):
+    done, err = [], ""
+    for p in paths:
+        try:
+            if not os.path.isdir(dest):
+                raise OSError("not a folder: " + dest)
+            if os.path.isdir(p) and inside(dest, p):
+                raise OSError("destination is inside " + p)
+            if os.path.dirname(os.path.realpath(p)) == os.path.realpath(dest):
+                done.append([p, p])
+                continue
+            dst = unique(dest, os.path.basename(p.rstrip("/")))
+            if mode == "move":
+                shutil.move(p, dst)
+            elif os.path.isdir(p):
+                shutil.copytree(p, dst, symlinks=True)
+            else:
+                shutil.copy2(p, dst)
+            done.append([p, dst])
+        except OSError as e:
+            err = f"{os.path.basename(p)}: {e}"
+            break
+    out({"done": done, "error": err})
+
+
+def remove_owned(store, p):
+    if not inside(p, store) or os.path.realpath(p) == os.path.realpath(store):
+        return False
+    if os.path.isdir(p) and not os.path.islink(p):
+        shutil.rmtree(p, ignore_errors=True)
+    elif os.path.lexists(p):
+        os.unlink(p)
+    parent = os.path.dirname(p)
+    if os.path.realpath(os.path.dirname(parent)) == os.path.realpath(store) and os.path.isdir(parent) and not os.listdir(parent):
+        os.rmdir(parent)
+    return True
+
+
+def cmd_rm(store, *paths):
+    out([p for p in paths if remove_owned(store, p)])
+
+
+def cmd_sweep(store, cutoff, *keep):
+    cutoff = float(cutoff) / 1000
+    keep = [os.path.realpath(k) for k in keep]
+    gone = []
+    for n in os.listdir(store) if os.path.isdir(store) else []:
+        p = os.path.join(store, n)
+        rp = os.path.realpath(p)
+        if any(k == rp or k.startswith(rp + os.sep) for k in keep):
+            continue
+        try:
+            if os.lstat(p).st_mtime >= cutoff:
+                continue
+        except OSError:
+            continue
+        if remove_owned(store, p):
+            gone.append(p)
+    out(gone)
+
+
+def cmd_thumb(cache, path):
+    st = os.stat(path)
+    dst = os.path.join(cache, hashlib.sha1(f"{path}:{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest() + ".jpg")
+    if not os.path.exists(dst):
+        private_dir(cache)
+        for ss in ("1", "0"):
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", ss, "-i", path, "-frames:v", "1",
+                            "-vf", "scale=320:-2", dst], capture_output=True, timeout=30)
+            if os.path.exists(dst) and os.path.getsize(dst):
+                break
+    out({"thumb": dst if os.path.exists(dst) else ""})
+
+
+def cmd_reveal(*paths):
+    uris = [f"file://{quote(p)}" for p in paths]
+    r = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path",
+                        "/org/freedesktop/FileManager1", "--method", "org.freedesktop.FileManager1.ShowItems",
+                        "[" + ",".join(json.dumps(u) for u in uris) + "]", ""], capture_output=True, timeout=10)
+    if r.returncode != 0:
+        subprocess.Popen(["xdg-open", os.path.dirname(paths[0])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    out({"ok": True, "via": "FileManager1" if r.returncode == 0 else "xdg-open"})
+
+
+def selftest():
+    with tempfile.TemporaryDirectory() as t:
+        store = os.path.join(t, "store")
+        private_dir(store)
+        assert oct(os.stat(store).st_mode & 0o777) == "0o700"
+        open(os.path.join(t, "a.txt"), "w").write("x")
+        assert unique(t, "a.txt").endswith("a (2).txt")
+        os.makedirs(os.path.join(t, "d", "e"))
+        open(os.path.join(t, "d", "e", "f"), "w").write("y")
+        zip_one(os.path.join(t, "d"), os.path.join(t, "d.zip"))
+        assert zipfile.ZipFile(os.path.join(t, "d.zip")).namelist() == ["d/e/f"]
+        owned = store_copy(store, os.path.join(t, "a.txt"))
+        assert inside(owned, store) and oct(os.stat(owned).st_mode & 0o777) == "0o600"
+        assert not remove_owned(store, os.path.join(t, "a.txt")) and os.path.exists(os.path.join(t, "a.txt"))
+        assert remove_owned(store, owned) and not os.listdir(store)
+    print("shelf-tool: ok")
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    cmds = {"restore": cmd_restore, "import": cmd_import, "clip": cmd_clip, "zip": cmd_zip, "xfer": cmd_xfer, "rm": cmd_rm,
+            "sweep": cmd_sweep, "thumb": cmd_thumb, "reveal": cmd_reveal, "selftest": selftest}
+    if not a or a[0] not in cmds:
+        sys.exit(__doc__)
+    try:
+        cmds[a[0]](*a[1:])
+    except Exception as e:  # report instead of a traceback the QML side can't parse
+        out({"error": f"{type(e).__name__}: {e}"})

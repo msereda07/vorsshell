@@ -228,39 +228,10 @@ Scope {
         }
     }
 
-    // ---- shelf ---------------------------------------------------------------------------------------------
-    function shelf() {
-        const s = cfg("shelf", []);
-        return Array.isArray(s) ? s : [];
-    }
-    function shelfAdd(v) {
-        const s = String(v).trim();
-        if (!s)
-            return;
-        const kind = s.startsWith("file://") || s.startsWith("/") ? "file" : /^https?:\/\//i.test(s) ? "url" : "text";
-        const value = s.startsWith("file://") ? decodeURIComponent(s.slice(7)) : s;
-        put("shelf", shelf().filter(i => i.value !== value).concat([{
-                    kind: kind,
-                    value: value,
-                    ts: Date.now()
-                }]).slice(-100));
-    }
-    function shelfRemove(i) {
-        const s = shelf();
-        if (i >= 0 && i < s.length) {
-            s.splice(i, 1);
-            put("shelf", s);
-        }
-    }
-    function shelfCopy(i) {
-        const it = shelf()[i];
-        if (it)
-            copyText(it.value);
-    }
-    function shelfOpen(i) {
-        const it = shelf()[i];
-        if (it && it.kind !== "text")
-            Quickshell.execDetached(["xdg-open", it.value]);
+    // ---- shelf (shelf/ShelfService.qml; the old index-based IPC below maps onto top-level items) ----
+    readonly property var shelfSvc: PluginService.globalVars["vorsShell"]?.shelf ?? null
+    function shelfId(i) {
+        return shelfSvc?.items[i]?.id ?? "";
     }
 
     // ---- quick toggles ---------------------------------------------------------------------------------------
@@ -621,7 +592,7 @@ Scope {
                 reason: root.kaReason,
                 cleaning: root.cleaning,
                 dim: root.dim,
-                shelf: root.shelf().length,
+                shelf: root.shelfSvc?.count ?? 0,
                 bluetoothOffByUs: root.btWeTurnedOff
             });
         }
@@ -659,29 +630,24 @@ Scope {
             }, 0, 3000);
             return "ok";
         }
-        // shelf
+        // shelf (legacy names; see target vors-shelf for everything)
         function shelfAdd(textOrPath: string): string {
-            root.shelfAdd(textOrPath);
-            return "ok";
+            return root.shelfSvc ? root.shelfSvc.add(textOrPath, "") : "shelf unavailable";
         }
         function shelfRemove(index: int): string {
-            root.shelfRemove(index);
-            return "ok";
+            return root.shelfSvc ? "removed " + root.shelfSvc.remove([root.shelfId(index)]) : "shelf unavailable";
         }
         function shelfCopy(index: int): string {
-            root.shelfCopy(index);
-            return "ok";
+            return root.shelfSvc ? root.shelfSvc.copy([root.shelfId(index)]) : "shelf unavailable";
         }
         function shelfOpen(index: int): string {
-            root.shelfOpen(index);
-            return "ok";
+            return root.shelfSvc ? root.shelfSvc.open(root.shelfId(index)) : "shelf unavailable";
         }
         function shelfClear(): string {
-            root.put("shelf", []);
-            return "ok";
+            return root.shelfSvc ? "removed " + root.shelfSvc.clearAll() : "shelf unavailable";
         }
         function shelfList(): string {
-            return JSON.stringify(root.shelf());
+            return root.shelfSvc ? JSON.stringify(root.shelfSvc.items.map(root.shelfSvc.itemJson)) : "[]";
         }
         // toggles
         function toggleTheme(): string {

@@ -20,7 +20,7 @@ Scope {
     readonly property string rev: "?r=" + (PluginService._componentRevisions["vorsShell"] || 0)
     readonly property string src: "vorsshell"
     readonly property string agentSrc: "vorsshell.agents"
-    readonly property var allSections: ["agents", "quick", "status"]
+    readonly property var allSections: ["agents", "quick", "status", "shelf"]
 
     readonly property var gv: PluginService.globalVars["vorsShell"] ?? ({})
     readonly property var bins: gv.bins ?? null
@@ -35,10 +35,14 @@ Scope {
     readonly property bool available: IslandActivityService.activitiesAvailable
     readonly property string position: cfg("island.position", "right") === "left" ? "left" : "right"
     // Comma-separated order; unknown names dropped, empty means all.
+    // The Shelf tab follows feature "shelf" + shelf.islandTab (appended when not listed).
+    readonly property bool shelfTab: on("shelf") && cfg("shelf.islandTab", true) !== false && !!gv.shelf
     readonly property var sections: {
         const s = String(cfg("island.sections", "agents,quick,status")).split(",").map(x => x.trim().toLowerCase()).filter(x => allSections.indexOf(x) >= 0);
-        return s.length ? s.filter((x, i) => s.indexOf(x) === i) : allSections;
+        const u = (s.length ? s : allSections.slice(0, 3)).filter((x, i, a) => a.indexOf(x) === i && (x !== "shelf" || shelfTab));
+        return shelfTab && u.indexOf("shelf") < 0 ? u.concat(["shelf"]) : u;
     }
+    readonly property bool hasShelf: sections.indexOf("shelf") >= 0
     property string tab: ""
     readonly property string currentTab: sections.indexOf(tab) >= 0 ? tab : sections[0]
 
@@ -66,11 +70,12 @@ Scope {
     readonly property bool keepAwake: on("keepAwake") && gv.util?.keepAwake === true
     readonly property bool recording: on("recording") && gv.recording === true
     readonly property bool micMuted: on("micTools") && gv.micMuted === true
+    readonly property int shelfCount: on("shelf") ? (gv.shelf?.count ?? 0) : 0
 
     // ---- payloads ----
     readonly property var hubPayload: ({
             title: "VorsShell",
-            subtitle: "Agents, quick actions and status",
+            subtitle: "Agents, quick actions, status and shelf",
             icon: "widgets",
             persistent: true,
             duration: 0,   // stable chip, no announcement
@@ -157,9 +162,14 @@ Scope {
         lastDone = gv.agentDone?.key ?? "";   // never replay an announcement from before a reload
         gen = (gv.islandGen || 0) + 1;
         PluginService.setGlobalVar("vorsShell", "islandGen", gen);
+        PluginService.setGlobalVar("vorsShell", "islandApi", root);   // used by the shelf drop strip
         sync();
     }
-    Component.onDestruction: teardown()
+    Component.onDestruction: {
+        if (PluginService.getGlobalVar("vorsShell", "islandApi", null) === root)
+            PluginService.setGlobalVar("vorsShell", "islandApi", null);
+        teardown();
+    }
 
     Connections {
         target: root.pluginService
@@ -243,6 +253,8 @@ Scope {
                     m.push({ icon: "mic_off", text: "", alert: true });
                 if (root.keepAwake)
                     m.push({ icon: "coffee", text: "", alert: false });
+                if (root.shelfCount > 0)
+                    m.push({ icon: "inventory_2", text: String(root.shelfCount), alert: false });
                 return m;
             }
             implicitWidth: row.implicitWidth + 2 * Theme.spacingM
@@ -304,7 +316,7 @@ Scope {
     IpcHandler {
         target: "vors-island"
 
-        // Expand the VorsShell island section on a tab (agents|quick|status; empty = last one).
+        // Expand the VorsShell island section on a tab (agents|quick|status|shelf; empty = last one).
         function open(tab: string): string {
             if (tab && root.allSections.indexOf(tab) < 0)
                 return "unknown tab: " + tab + " (" + root.allSections.join(", ") + ")";

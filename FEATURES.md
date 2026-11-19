@@ -24,7 +24,7 @@ Every feature has an on/off toggle in Settings > Plugins > VorsShell > Features;
 | Feature | Status | How to use | Notes |
 |---|---|---|---|
 | System monitor | Ported | System tab; `vors-system status` | CPU (per core), GPU (nvidia-smi / amdgpu), memory + PSI, hwmon temps, battery, disks, history graphs, top processes. Samples only while the tab is open or readouts/alerts need it |
-| Fan Control (beta) | Ported | System tab; `vors-system setFanMode auto\|manual\|curve`, `setFanPercent <pct>` | Writes hwmon PWM through `pkexec`; can overheat hardware. Auto is restored on disable. Needs a writable `pwm*` |
+| Fan Control (beta) | Ported | System tab Fans; island Status; `vors-system setFanProfile/setFanMode/setFanPercent/fanStatus/fanRestoreAuto/fanCalibrate` | Profiles (auto/silent/balanced/performance/full/custom), per-fan manual/curve, calibration, failsafes; helper writes pwm as the user (group fanctl + udev, see README) or via pkexec, restores on every exit path. GPU fan N/A (NVIDIA on Wayland) |
 | Menu bar readouts | Ported | System tab chips; `vors-system toggleReadout cpu\|mem\|gpu\|temp\|net\|battery\|fan` | Shown in the bar pill; optional usage bars |
 | Network | Ported | System tab; `vors-system publicIp`, `speedTest` | Live up/down, session totals, local IP. Speed test needs `speedtest-cli` |
 | Alerts | Ported | Settings > System | Sustained CPU, temperature, memory pressure, low disk, low battery; cooldown |
@@ -72,7 +72,7 @@ niri does not merge device sections across files, so your existing device lines 
 | Clipboard history | Via DMS | Utilities tab "History"; `vors-utilities clipboardHistory`; `dms ipc call clipboard toggle` | Plugin adds pinned favourites (`pinLatestClipboard`) |
 | Auto clear clipboard | Ported | Settings > Utilities; `vors-utilities clearClipboard` | After N seconds and on lock/sleep; history is kept |
 | Paste as plain text | Ported | `vors-utilities pastePlain`; Utilities tab | Needs a paste helper (DMS `cl send-paste`) |
-| Shelf | Ported | Utilities tab; `vors-utilities shelfAdd/shelfList/shelfCopy/shelfOpen/shelfRemove/shelfClear` | Drop zone in the tab; no cursor-following shelf during drags |
+| Shelf | Ported | Drop strip (top edge by default) opens the island Shelf tab and/or an overlay card while dragging; Utilities tab; island Shelf tab; `vors-shelf toggle/add/addClipboard/...` (README "Shelf"); Settings > Shelf | Files, images, links, text and piles; pins survive restarts; select/range/select all; drag out (single or selection) as a real Wayland drag; open/open with/copy/share (KDE Connect, email)/reveal/ZIP/move or copy to folder/media tools; clear on close; captures to the shelf; per-app exceptions by focused window. N/A: shake to open and Finder-selection shortcut (no global pointer or file-manager selection API on Wayland), file promises (X11-only XDS; transient tmp files are copied instead), bookmark-based "follow moved files" (only moves done by the shelf are followed), Quick Look-style system kind strings (extension-based kinds instead) |
 | Finder shortcuts | N/A | - | Use your file manager (nemo/nautilus) |
 | Clean URL | Ported | `vors-utilities cleanUrl`; Settings > Utilities (automatic mode); Command Bar | Strips tracking parameters from the clipboard URL |
 | Disk image installer | N/A | - | macOS .dmg |
@@ -81,7 +81,7 @@ niri does not merge device sections across files, so your existing device lines 
 
 | Feature | Status | How to use | Notes |
 |---|---|---|---|
-| Dynamic Island | Via DMS + Ported | DMS island; `vors-island open [agents\|quick\|status]`, `refresh`, `testDone`, `status`; Settings > Island | The island itself is DMS. VorsShell adds a chip (source `vorsshell`) that expands into an Agents / Quick / Status section, a "running" chip while agent sessions are live and a "finished" announcement for long agent tasks (source `vorsshell.agents`). See README "Island" |
+| Dynamic Island | Via DMS + Ported | DMS island; `vors-island open [agents\|quick\|status\|shelf]`, `refresh`, `testDone`, `status`; Settings > Island | The island itself is DMS. VorsShell adds a chip (source `vorsshell`) that expands into an Agents / Quick / Status / Shelf section (shelf count on the chip), a "running" chip while agent sessions are live and a "finished" announcement for long agent tasks (source `vorsshell.agents`). See README "Island" |
 | AI agents | Ported | Agents tab; `vors-agents refresh` | Claude Code, Codex (extra `CODEX_HOME`s), OpenCode, Copilot CLI: plan limits, tokens, API value at list prices (`resources/agent-prices.json`), live sessions, long-task notification (island announcement when an island is available, else `dms notify`). Reads local logs only. Codex banked resets not available |
 | Command Bar | Ported | Launcher trigger `>` (see Settings > Launcher) | Apps, windows, files, clipboard, snippets, math, units, emoji, dates, scripts, actions, ports, quit apps, clean URL. No app menu commands (no Wayland equivalent) |
 | Quick panel | Via DMS | `dms ipc call vors openTab utilities`; widget right click | Utilities tab "Quick actions" is the palette |

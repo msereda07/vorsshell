@@ -180,8 +180,18 @@ Scope {
     function screenshot(mode) {
         if (!["region", "window", "full", "all", "scroll", "last"].includes(mode))
             return "mode: region|window|full|all|scroll|last";
-        Quickshell.execDetached([dms, "screenshot", mode]);
-        return "ok";
+        const shelf = PluginService.globalVars["vorsShell"]?.shelf;
+        if (!shelf || pluginService?.loadPluginData(pluginId, "shelf.addCaptures", false) !== true) {
+            Quickshell.execDetached([dms, "screenshot", mode]);
+            return "ok";
+        }
+        // Screenshots to the shelf: same capture, plus its saved file goes on the shelf.
+        Proc.runCommand("vt.shot", [dms, "screenshot", mode, "--json"], (out, code) => {
+            try {
+                PluginService.globalVars["vorsShell"]?.shelf?.addCapture(JSON.parse(out).path || "");
+            } catch (e) {}
+        }, 0, Proc.noTimeout);
+        return "ok (to shelf)";
     }
     function annotate() {
         const a = cfg("annotator", "") || (have("satty") ? "satty" : have("swappy") ? "swappy" : "");
@@ -195,6 +205,7 @@ Scope {
         Proc.runCommand("vt.pin", [dms, "screenshot", "region", "-d", dir, "--filename", "pin-" + stamp() + ".png", "--no-clipboard", "--no-notify", "--json"], (out, code) => {
             try {
                 const p = JSON.parse(out).path;
+                PluginService.globalVars["vorsShell"]?.shelf?.addCapture(p);
                 const c = Qt.createComponent(Qt.resolvedUrl("../tools/PinWindow.qml") + rev);
                 if (c.status === Component.Ready)
                     c.createObject(root, {

@@ -8,6 +8,7 @@ Per group `<g>` in sound, system, windows, input, utilities, tools, agents (`<G>
 - system also owns scripts/sysmon, scripts/fanctl; agents owns scripts/agent-usage.py + resources/agent-prices.json.
 - input/windows share `scripts/gen-niri-binds` (fill `input_section` / `binds_section` hooks; keep sections separate).
 - launcher agent owns `launcher/*.js` (register in launcher/Providers.js only).
+- shelf lives in `shelf/` (ShelfService created by VorsDaemon; card/tiles/strip/settings; `shelf-tool` helper; `node shelf/test_model.js`).
 - Frozen: plugin.json, Features.js, Vors{Daemon,Widget,Launcher,Settings}.qml. Ask before changing.
 
 ## Conventions

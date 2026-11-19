@@ -5,8 +5,8 @@ import qs.Common
 import qs.Services
 import "../Features.js" as Features
 
-// System daemon: one python sampler (scripts/sys-mon) feeds readouts, alerts, fan curve and the System tab
-// via global vars sysSample/sysHist/sysInfo. Exposes IpcHandler "vors-system".
+// System daemon: one python sampler (scripts/sys-mon) feeds readouts, alerts and the System tab; the fan helper (scripts/sys-fanctl)
+// owns fan control. Global vars sysSample/sysHist/sysInfo (sysInfo.fan = fan view). Exposes IpcHandler "vors-system".
 Scope {
     id: root
     property var pluginService: null
@@ -35,7 +35,7 @@ Scope {
     }
 
     // ---- sampler ----
-    readonly property bool wantSampler: on("monitor") || on("barReadouts") || on("alerts") || on("network") || on("fanControl")
+    readonly property bool wantSampler: on("monitor") || on("barReadouts") || on("alerts") || on("network")
     readonly property bool wantGpu: wantSampler && (cfg("readouts", []).indexOf("gpu") >= 0)
 
     Process {
@@ -86,7 +86,6 @@ Scope {
             PluginService.setGlobalVar("vorsShell", "sysHist", Object.assign({}, hist));
         publishReadouts();
         evalAlerts(s);
-        evalFan(s);
     }
 
     // ---- readouts ----
@@ -107,7 +106,7 @@ Scope {
         case "temp": return s.cpuTemp !== null ? Math.round(s.cpuTemp) + "°C" : "";
         case "net": return "↓" + rate(s.net.rx) + " ↑" + rate(s.net.tx);
         case "battery": return s.battery ? "BAT " + Math.round(s.battery.pct) + "%" + (s.battery.eta ? " " + dur(s.battery.eta) : "") : "";
-        case "fan": return s.fans.length && s.fans[0].rpm !== null ? Math.round(s.fans[0].rpm) + " rpm" : "";
+        case "fan": return fanReadout(s);
         }
         return "";
     }
@@ -116,6 +115,8 @@ Scope {
         const sel = on("barReadouts") ? cfg("readouts", []) : [];
         const bars = cfg("readoutBars", false);
         const out = sample ? sel.map(n => readout(n, sample, bars)).filter(x => x) : [];
+        if (info.fan?.failsafe && sel.indexOf("fan") < 0)
+            out.push("FAN FAILSAFE");
         if (JSON.stringify(out) !== JSON.stringify(gv.readouts))
             PluginService.setGlobalVar("vorsShell", "readouts", out);
     }
@@ -154,79 +155,229 @@ Scope {
             alert("battery", "Low battery", "Battery at " + Math.round(s.battery.pct) + "%");
     }
 
-    // ---- fan control (beta): one pkexec'd helper holds manual mode; closing it restores automatic ----
-    property string fanKey: ""
-    property string fanTry: ""
-    property real fanLastPwm: -1
+    // ---- fan control: scripts/sys-fanctl owns every pwm write, the control loop and all failsafes/restores.
+    // QML resolves the profile into per-channel config, sends it with a heartbeat and publishes status (sysInfo.fan).
+    readonly property var fanProfiles: ["auto", "silent", "balanced", "performance", "full", "custom"]
+    readonly property var fanPresets: ({
+            silent: [[40, 25], [60, 35], [75, 60], [85, 100]],
+            balanced: [[40, 35], [60, 50], [75, 80], [85, 100]],
+            performance: [[35, 50], [55, 75], [70, 100]]
+        })
+    readonly property var fanDefaultCurve: [[40, 30], [60, 50], [75, 80], [85, 100]]
+    // ASUS PRIME B450-PLUS (ITE IT8655E) header guesses until the user renames or calibrates.
+    readonly property var fanHeaderGuess: ({ "it8655:1": "CPU_FAN", "it8655:2": "CHA_FAN1", "it8655:3": "CHA_FAN2" })
+    readonly property bool fanOn: on("fanControl")
+    property var fan: null              // last status line from the helper
+    property bool fanRoot: false        // helper runs through pkexec (pwm files not writable as the user)
+    property bool fanRootRefused: false // pkexec cancelled: don't ask again until the user changes something
+    property string fanSent: ""
+    property string fanPython: "python3"
+    property var fanCal: ({})           // id -> {msg} while calibrating, {error} / {done} after
+    property int fanFails: 0
+    property bool fanQuitting: false
 
-    function fanTarget(s) {
-        const want = cfg("fan.target", "");
-        const f = s.fans.filter(x => x.hasPwm);
-        return f.filter(x => x.hw + ":" + x.n === want)[0] || f[0] || null;
+    function fanChan(id) {
+        return Object.assign({ name: "", hidden: false, mode: "curve", pct: 50, curve: fanDefaultCurve, src: ["cpu"], follow: true },
+            cfg("fan.channels", {})[id] || {});
+    }
+    function fanName(id) { return fanChan(id).name || fanHeaderGuess[id] || id }
+    function fanSetChan(id, patch) {
+        const all = Object.assign({}, cfg("fan.channels", {}));
+        all[id] = Object.assign({}, all[id] || {}, patch);
+        set("fan.channels", all);
+        fanRootRefused = false;
+    }
+    // Per-channel config for the helper: profile presets apply to channels that follow profiles.
+    function fanResolve(id) {
+        const c = fanChan(id), p = cfg("fan.profile", "auto");
+        let mode = c.mode, pct = c.pct, curve = c.curve;
+        if (p === "auto") mode = "auto";
+        else if (p === "full" && c.follow) { mode = "manual"; pct = 100; }
+        else if (fanPresets[p] && c.follow) { mode = "curve"; curve = fanPresets[p]; }
+        const cal = c.startPwm !== undefined && c.startPwm !== null;
+        return { name: fanName(id), mode: mode, pct: pct, curve: curve, src: c.src && c.src.length ? c.src : ["cpu"],
+            fan: c.fan ?? null, startPwm: cal ? c.startPwm : null,
+            minPwm: cal ? Math.min(255, c.startPwm + 10) : 77, stoppable: cal && c.canStop === true && c.stoppable === true };
+    }
+    function fanWantsControl() { return !!fan && fan.chans.some(c => fanResolve(c.id).mode !== "auto") }
+
+    function fanCmd() {
+        const args = ["-I", dir + "scripts/sys-fanctl", "--state", (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/vorsshell-fanctl.json"];
+        const dev = cfg("fan.devHwmon", "");   // dev-only: fake sysfs tree for testing, never used under pkexec
+        return fanRoot ? ["pkexec", fanPython].concat(args) : ["python3"].concat(args, dev ? ["--hwmon", dev] : []);
+    }
+    function fanStart() {
+        if (fanProc.running || !fanOn)
+            return;
+        fanSent = "";
+        fanQuitting = false;
+        fanProc.command = fanCmd();
+        fanProc.running = true;
+    }
+    function fanStop() {
+        if (!fanProc.running)
+            return;
+        fanQuitting = true;
+        fanProc.write('{"cmd":"quit"}\n');
+        fanKill.restart();
+    }
+    function fanPush() {
+        if (!fanProc.running || !fan)
+            return;
+        const chans = {};
+        fan.chans.forEach(c => chans[c.id] = fanResolve(c.id));
+        const msg = JSON.stringify({ cmd: "config", chans: chans, crit: { cpu: cfg("fan.critCpu", 85), gpu: cfg("fan.critGpu", 90) } });
+        if (msg !== fanSent) {
+            fanSent = msg;
+            fanProc.write(msg + "\n");
+        }
+    }
+    function fanNotify(title, body) {
+        Quickshell.execDetached(["dms", "notify", "-a", "VorsShell", "-i", "dialog-warning", title, body]);
     }
 
-    function curvePct(t) {
-        const pts = String(cfg("fan.curve", "50:0,70:100")).split(",").map(p => p.split(":").map(Number))
-            .filter(p => p.length === 2 && isFinite(p[0]) && isFinite(p[1])).sort((a, b) => a[0] - b[0]);
-        if (!pts.length) return 100;
-        if (t <= pts[0][0]) return pts[0][1];
-        for (let i = 1; i < pts.length; i++)
-            if (t <= pts[i][0]) return pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * (t - pts[i - 1][0]) / (pts[i][0] - pts[i - 1][0]);
-        return pts[pts.length - 1][1];
+    function onFanLine(l) {
+        let m;
+        try { m = JSON.parse(l); } catch (e) { return; }
+        if (m.t === "status") {
+            fan = m;
+            fanFails = 0;
+            fanPush();
+            if (m.perm === "denied" && !fanRoot && !fanRootRefused && fanWantsControl() && cfg("fan.allowPkexec", true) && bins?.pkexec) {
+                console.info("VorsShell fan: pwm not writable as user, restarting helper through pkexec");
+                fanRoot = true;
+                fanStop();
+            }
+            fanPublish();
+        } else if (m.t === "event") {
+            if (m.kind === "failsafe")
+                fanNotify("Fan failsafe", m.msg);
+            else if (m.kind === "restored" && /failed/.test(m.msg))
+                fanNotify("Fan control", m.msg);
+            console.info("VorsShell fan:", m.kind, m.msg);
+        } else if (m.t === "cal") {
+            const c = Object.assign({}, fanCal);
+            if (m.done && !m.error) {
+                fanSetChan(m.id, { fan: m.fan, maxRpm: m.maxRpm, minRpm: m.minRpm ?? null, startPwm: m.startPwm, stopPwm: m.stopPwm, canStop: !!m.stoppable, calibrated: Date.now() });
+                c[m.id] = { done: true, msg: "Calibrated: fan" + m.fan + ", max " + Math.round(m.maxRpm) + " rpm, " + (m.stoppable ? "stops below " + Math.round(m.stopPwm / 2.55) + "%, restarts at " + Math.round(m.startPwm / 2.55) + "%" : "never stops") };
+            } else if (m.error) {
+                if (m.done && m.fan === null)   // header drives no tach ("" = none, not guessed): drop any older mapping/floor
+                    fanSetChan(m.id, { fan: "", maxRpm: null, minRpm: null, startPwm: null, stopPwm: null, canStop: false, stoppable: false, calibrated: null });
+                c[m.id] = { error: m.error };
+            } else {
+                c[m.id] = { busy: true, msg: m.msg };
+            }
+            fanCal = c;
+            fanPublish();
+        }
+    }
+
+    // Published view (global var sysInfo.fan) for the System tab, island and readouts.
+    function fanPublish() {
+        const f = fan, profile = cfg("fan.profile", "auto");
+        let state = "ok", reason = "";
+        if (!fanOn) state = "off";
+        else if (!f) state = fanRootRefused ? "denied" : "starting";
+        else if (f.perm === "none") { state = "driver"; reason = f.reason; }
+        else if (f.perm === "denied" && !f.root) { state = "denied"; reason = f.reason; }
+        else if (f.failsafe) { state = "failsafe"; reason = f.failsafe; }
+        if (fanRootRefused) reason = (reason ? reason + ". " : "") + "pkexec authorization was cancelled";
+        const names = cfg("fan.tempNames", {});
+        const chans = (f?.chans ?? []).map(c => {
+            const cc = fanChan(c.id), r = fanResolve(c.id);
+            return Object.assign({}, c, { name: fanName(c.id), guess: !cc.name, hidden: cc.hidden, mode: r.mode, follow: cc.follow,
+                calibrated: cc.calibrated ?? null, cal: fanCal[c.id] ?? null, floor: Math.round(r.minPwm / 2.55), canStop: cc.canStop === true });
+        });
+        const temps = (f?.temps ?? []).map(t => Object.assign({}, t, { name: names[t.id] || t.label }));
+        pushInfo({ fan: { state: state, reason: reason, profile: profile, root: f?.root ?? false, failsafe: f?.failsafe ?? null, chans: chans, temps: temps } });
+        publishReadouts();
+    }
+
+    function fanReadout(s) {
+        const f = info.fan;
+        if (f && f.chans && f.chans.length) {
+            const rpm = f.chans.filter(c => !c.hidden && c.rpm !== null).map(c => Math.round(c.rpm));
+            const tag = f.failsafe ? "FAILSAFE " : f.profile !== "auto" ? f.profile.charAt(0).toUpperCase() + " " : "";
+            return rpm.length || tag ? "FAN " + tag + rpm.join("/") : "";
+        }
+        return s.fans.length && s.fans[0].rpm !== null ? Math.round(s.fans[0].rpm) + " rpm" : "";
+    }
+
+    function fanFind(ch) {
+        const ids = (fan?.chans ?? []).map(c => c.id), q = String(ch).toLowerCase();
+        if (q === "all") return ids;
+        const hit = ids.filter(id => id.toLowerCase() === q || fanName(id).toLowerCase() === q || id.split(":")[1] === q);
+        return hit.length ? [hit[0]] : [];
+    }
+    function fanSetProfile(name) {
+        if (fanProfiles.indexOf(name) < 0) return "profiles: " + fanProfiles.join(", ");
+        set("fan.profile", name);
+        fanRootRefused = false;
+        fanPublish();
+        return name;
     }
 
     Process {
         id: fanProc
         stdinEnabled: true
         stdout: SplitParser {
-            onRead: l => { if (l === "ready") root.pushInfo({ fan: Object.assign({}, root.info.fan, { state: "active", error: "" }) }) }
+            onRead: l => root.onFanLine(l)
         }
         stderr: StdioCollector {
             id: fanErr
         }
         onExited: code => {
-            root.fanLastPwm = -1;
-            root.pushInfo({ fan: Object.assign({}, root.info.fan, { state: code === 0 ? "off" : "error", error: code === 0 ? "" : (fanErr.text.trim() || "helper failed (" + code + "), auth cancelled?") }) });
-        }
-    }
-
-    function fanStop() {
-        if (fanProc.running) { fanProc.write("quit\n"); }
-    }
-
-    function evalFan(s) {
-        const mode = cfg("fan.mode", "auto"), tgt = fanTarget(s);
-        const support = tgt ? "ok" : (s.fans.length ? "Fan readable, but no pwm/pwm_enable exposed (not controllable)" : "No fan sensors found");
-        const wanted = on("fanControl") && mode !== "auto" && tgt && bins && bins.pkexec;
-        const key = wanted ? mode + "|" + tgt.hw + ":" + tgt.n : "";
-        if (!wanted) {
-            fanStop();
-            fanTry = "";
-        } else if (key !== fanTry) {   // one auth prompt per (mode,target) change; no retry loops on failure
-            fanTry = key;
-            fanStop();
-            fanProc.command = ["pkexec", "/bin/sh", root.dir + "scripts/sys-fanctl", "run", tgt.hw, tgt.n];
-            fanProc.running = true;
-            root.pushInfo({ fan: { state: "starting", error: "" } });
-        }
-        if (fanProc.running && wanted && key === fanTry && info.fan.state === "active") {
-            const pct = Math.max(20, Math.min(100, mode === "manual" ? cfg("fan.pct", 50) : curvePct(s.cpuTemp ?? 60)));
-            const pwm = Math.round(pct * 2.55);
-            if (Math.abs(pwm - fanLastPwm) >= 5) {   // hysteresis
-                fanLastPwm = pwm;
-                fanProc.write("pwm " + pwm + "\n");
+            fanKill.stop();
+            root.fan = null;
+            if (root.fanRoot && (code === 126 || code === 127)) {   // pkexec: dismissed / not authorized
+                root.fanRoot = false;
+                root.fanRootRefused = true;
+            } else if (code !== 0 && !root.fanQuitting) {
+                root.fanFails++;
+                console.warn("VorsShell fan: helper exited", code, fanErr.text.trim().split("\n").slice(-1)[0] || "");
+            }
+            root.fanPublish();
+            if (root.fanOn) {
+                fanRestart.interval = root.fanQuitting ? 300 : Math.min(30000, 1000 * Math.pow(2, root.fanFails));
+                fanRestart.restart();
             }
         }
-        const f = info.fan;
-        if (f.support !== support || f.mode !== mode || f.target !== (tgt ? tgt.hw + ":" + tgt.n : ""))
-            root.pushInfo({ fan: Object.assign({}, f, { support: support, mode: mode, target: tgt ? tgt.hw + ":" + tgt.n : "" }) });
+    }
+    Timer {
+        id: fanRestart
+        onTriggered: root.fanStart()
+    }
+    Timer {   // helper ignored "quit": stop it (SIGTERM; the helper restores on that too)
+        id: fanKill
+        interval: 4000
+        onTriggered: fanProc.running = false
+    }
+    Timer {   // heartbeat: the helper restores everything if this stops for 15 s
+        interval: 5000
+        repeat: true
+        running: fanProc.running
+        onTriggered: fanProc.write('{"cmd":"hb"}\n')
+    }
+    onFanOnChanged: {
+        if (fanOn) fanStart(); else fanStop();
+        fanPublish();
     }
 
     Connections {
         target: root.pluginService
         function onPluginDataChanged(id) {
-            if (id === "vorsShell" && root.sample) { root.publishReadouts(); root.evalFan(root.sample); }
+            if (id !== "vorsShell") return;
+            if (root.sample) root.publishReadouts();
+            root.fanPush();
+            if (root.fan) root.fanPublish();
         }
+    }
+    Component.onCompleted: {
+        Proc.runCommand("vors.system.python", ["sh", "-c", 'readlink -f "$(command -v python3)"'], (out, code) => {
+            if (code === 0 && out.trim()) root.fanPython = out.trim();
+        });
+        if (fanOn) fanStart();
+        fanPublish();
     }
     Component.onDestruction: fanStop()
 
@@ -267,13 +418,57 @@ Scope {
             root.set("readouts", a);
             return a.join(",") || "(none)";
         }
-        // Fan mode: auto | manual | curve (manual/curve ask for polkit auth once).
-        function setFanMode(mode: string): string {
+        // Fan profile: auto (chip control) | silent | balanced | performance | full | custom.
+        function setFanProfile(name: string): string { return root.fanSetProfile(name) }
+        // Fan mode for one channel (id like it8655:1, its name, its number, or "all"): auto | manual | curve. Switches to the custom profile.
+        function setFanMode(channel: string, mode: string): string {
             if (["auto", "manual", "curve"].indexOf(mode) < 0) return "auto|manual|curve";
-            root.set("fan.mode", mode);
-            return mode;
+            const ids = root.fanFind(channel);
+            if (!ids.length) return "unknown channel (" + (root.fan?.chans ?? []).map(c => c.id + "=" + root.fanName(c.id)).join(", ") + ")";
+            ids.forEach(id => root.fanSetChan(id, { mode: mode }));
+            root.fanSetProfile("custom");
+            return ids.join(",") + " " + mode;
         }
-        function setFanPercent(pct: int): string { root.set("fan.pct", Math.max(20, Math.min(100, pct))); return "ok" }
+        // Manual speed in % for a channel (or "all"); sets that channel to manual and the profile to custom.
+        function setFanPercent(channel: string, pct: int): string {
+            const ids = root.fanFind(channel);
+            if (!ids.length) return "unknown channel";
+            ids.forEach(id => root.fanSetChan(id, { mode: "manual", pct: Math.max(0, Math.min(100, pct)) }));
+            root.fanSetProfile("custom");
+            return ids.join(",") + " " + Math.max(0, Math.min(100, pct)) + "%";
+        }
+        // Fan state, profile and per-channel rpm / pwm.
+        function fanStatus(): string {
+            const f = root.info.fan;
+            if (!f) return "fan control off";
+            return [f.state + (f.reason ? " (" + f.reason + ")" : "") + " profile=" + f.profile].concat((f.chans ?? []).map(c =>
+                c.id + " " + c.name + ": " + c.state + " " + (c.rpm ?? "-") + " rpm pwm " + (c.pct ?? "-") + "%" + (c.temp !== null && c.temp !== undefined ? " @" + c.temp + "°C" : "") + (c.err ? " err=" + c.err : ""))).join("\n");
+        }
+        // Return every fan to the chip's automatic control (profile auto).
+        function fanRestoreAuto(): string {
+            root.fanSetProfile("auto");
+            if (fanProc.running) fanProc.write('{"cmd":"restore"}\n');
+            return "auto";
+        }
+        // Calibrate a channel: find its fan header, max rpm and start/stop PWM (about a minute; restores afterwards).
+        function fanCalibrate(channel: string): string {
+            const ids = root.fanFind(channel);
+            if (ids.length !== 1) return "name one channel";
+            if (!fanProc.running) return "fan helper not running";
+            fanProc.write(JSON.stringify({ cmd: "calibrate", id: ids[0] }) + "\n");
+            return "calibrating " + ids[0];
+        }
+        // Dev only: run the helper against a fake hwmon tree (a directory of hwmonN dirs); "" = real /sys. Ignored under pkexec.
+        function fanDevHwmon(dir: string): string {
+            root.set("fan.devHwmon", dir);
+            root.fanStop();
+            return dir || "/sys/class/hwmon";
+        }
+        function fanCancelCalibration(): string { if (fanProc.running) fanProc.write('{"cmd":"cancel"}\n'); return "ok" }
+        function fanSilent(): string { return root.fanSetProfile("silent") }
+        function fanBalanced(): string { return root.fanSetProfile("balanced") }
+        function fanPerformance(): string { return root.fanSetProfile("performance") }
+        function fanFullSpeed(): string { return root.fanSetProfile("full") }
         // One-line summary of the latest sample.
         function status(): string {
             const s = root.sample;

@@ -19,7 +19,8 @@ var groups = [
 // the default settings/<Group>Settings.qml page path.
 var allGroups = groups.concat([
     { id: "launcher", name: "Launcher", icon: "search" },
-    { id: "island", name: "Island", icon: "widgets", settings: "island/IslandSettings.qml" }
+    { id: "island", name: "Island", icon: "widgets", settings: "island/IslandSettings.qml" },
+    { id: "shelf", name: "Shelf", icon: "inventory_2", settings: "shelf/ShelfSettings.qml" }
 ])
 
 function f(id, group, name, description, icon, requires, status, note) {
@@ -36,7 +37,7 @@ var features = [
     f("musicBlocker", "sound", "Music app blocker", "macOS Music.app auto-launch blocker", "music_off", [], "na", "macOS only"),
     // system
     f("monitor", "system", "System monitor", "CPU, GPU, memory, temps, battery, history graphs, top processes", "monitor_heart"),
-    f("fanControl", "system", "Fan control (beta)", "Read RPM; manual or curve PWM control. Risky", "mode_fan", ["pkexec"]),
+    f("fanControl", "system", "Fan control (beta)", "Per-fan profiles, curves, calibration, failsafe (it87 + fanctl group; pkexec fallback)", "mode_fan", ["python3"]),
     f("barReadouts", "system", "Bar readouts", "Selected readings shown in the bar pill", "speed"),
     f("network", "system", "Network", "Live up/down, totals, IPs, speed test", "network_check"),
     f("alerts", "system", "Alerts", "Notify on sustained CPU, temp, memory pressure, low disk/battery", "notifications_active"),
@@ -64,7 +65,6 @@ var features = [
     f("clipboard", "utilities", "Clipboard history", "DMS clipboard plus pinned favourites", "content_paste", [], "dms"),
     f("autoClear", "utilities", "Auto-clear clipboard", "Clear after N seconds and on lock/sleep", "content_paste_off", ["dms"]),
     f("pastePlain", "utilities", "Paste as plain text", "Re-copy clipboard as text/plain and paste", "text_fields", ["dms"]),
-    f("shelf", "utilities", "Shelf", "Drop files/text/URLs to stash and drag out", "inventory_2"),
     f("cleanUrl", "utilities", "Clean URL", "Strip tracking params, manual or automatic", "link"),
     f("quickToggles", "utilities", "Quick toggles", "Dark mode, DND, lock, eject, empty trash, keep awake", "toggle_on", ["dms"]),
     f("quitApps", "utilities", "Quit apps", "Quit one / all / all but focused", "close", ["niri"]),
@@ -100,6 +100,9 @@ var features = [
     f("longTaskNotify", "agents", "Long task finished", "Notify when a long session goes idle", "notifications", ["python3"]),
     // island (island/IslandBridge.qml, created by VorsDaemon)
     f("island", "island", "Dynamic Island", "VorsShell section, live agent status and task-finished announcements in the DMS island", "widgets"),
+    // shelf (shelf/ShelfService.qml, created by VorsDaemon)
+    f("shelf", "shelf", "Shelf", "Stash files, images, links and text; drop strip, island tab, piles, pins, drag out, share, ZIP", "inventory_2", ["python3"], "port",
+      "Shake-to-open and Finder selection have no Wayland equivalent; the drop strip and IPC toggle replace them"),
     // launcher
     f("l.apps", "launcher", "Apps", "DMS app search", "apps", [], "dms"),
     f("l.windows", "launcher", "Windows", "niri windows", "select_window", ["niri"]),
@@ -143,7 +146,8 @@ function isEnabled(pluginService, id, bins) {
 
 // Tabs/daemons are shown when at least one non-"na" feature of the group is enabled.
 function groupActive(pluginService, group, bins) {
-    return byGroup(group).some(x => isEnabled(pluginService, x.id, bins))
+    // The shelf has its own settings group but lives in the Utilities tab.
+    return byGroup(group).some(x => isEnabled(pluginService, x.id, bins)) || (group === "utilities" && isEnabled(pluginService, "shelf", bins))
 }
 
 // All binary names referenced anywhere (for the startup `which` check).

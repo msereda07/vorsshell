@@ -41,6 +41,10 @@ Scope {
             if (!o)
                 console.warn("VorsShell:", g, "daemon failed:", c.errorString());
         }
+        // Shelf service (shelf/): gates itself on feature "shelf"; views reach it through global var "shelf".
+        const sc = Qt.createComponent(Qt.resolvedUrl("shelf/ShelfService.qml") + rev);
+        if (sc.status !== Component.Ready || !sc.createObject(root, { pluginService: root.pluginService }))
+            console.warn("VorsShell: shelf service failed:", sc.errorString());
         // Island integration toggles itself on feature "island" (it must clean up its island entries when switched off).
         const ic = Qt.createComponent(Qt.resolvedUrl("island/IslandBridge.qml") + rev);
         if (ic.status !== Component.Ready || !ic.createObject(root, { pluginService: root.pluginService }))

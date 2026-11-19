@@ -54,7 +54,7 @@ wf-recorder/gpu-screen-recorder, tesseract, zbarimg, wtype, playerctl, flatpak.
 
 ### system (tabs/SystemTab.qml, features/SystemDaemon.qml, scripts/sysmon)
 - System monitor: CPU (total + per core), GPU (nvidia-smi / amdgpu sysfs), memory + pressure (/proc/pressure/memory), temps (hwmon /sys/class/hwmon), battery health/power (/sys/class/power_supply), history graphs (ring buffer, Canvas), top energy/CPU processes.
-- Fan control (beta): read RPM (hwmon fan*_input); manual PWM / temperature curve writes pwm* via `pkexec scripts/fanctl` (document risk; restore auto on disable).
+- Fan control (beta): one long-running helper `scripts/sys-fanctl` (user when pwm is group-writable, else pkexec) owns all pwm writes, the curve loop, failsafes and restores; QML resolves profiles/per-fan config and sends it with a 5 s heartbeat. Tests: `scripts/test_fanctl.py`.
 - Menu bar readouts: user picks readings (cpu, mem, gpu, temp, net up/down, battery time, fan rpm) shown in bar pill, optional usage bars.
 - Network: live up/down (/proc/net/dev), session totals, local IP, public IP on demand, speed test (speedtest-cli --json).
 - Alerts: sustained CPU > X% for N s, temp > X °C, memory pressure, disk free < X%, battery < X% → notify, with cooldown.
@@ -81,7 +81,7 @@ All via generated `~/.config/niri/vorsshell.kdl`:
 - Clipboard history: via DMS clipboard (button opens `dms ipc call clipboard toggle`); pinned favourites list in plugin.
 - Auto clear clipboard: after N s of last copy (`dms cl watch`), and on lock/sleep (logind via `gdbus monitor --system` or DMS SessionService) → `wl-copy --clear` if present else `dms cl copy ""`. History kept.
 - Paste as plain text: IPC `pastePlain` → read current clipboard text, copy as text/plain, `dms cl send-paste`.
-- Shelf: popout section with DropArea (files/text/urls), items listed, drag out (Drag.mimeData), open/copy/remove, persisted.
+- Shelf: own subdir `shelf/` (see README "Shelf"): drop strip, overlay card, island tab, popout section; piles, pins, drag out, share, ZIP.
 - Clean URL: strip utm_*, fbclid, gclid, mc_eid, igshid, si, etc.; manual (IPC `cleanUrl`) and automatic (on clipboard change if text is URL).
 - Quick toggles: dark/light (DMS Theme), DND (NotificationService), lock (`dms ipc call lock lock`), eject disks (`udisksctl unmount/power-off`, gated), empty trash (`dms trash empty`), keep awake toggle, hide desktop widgets N/A.
 - Quit apps: list running apps (niri windows grouped by app_id+pid), quit one / all / all but focused (`niri msg action close-window --id`, fallback kill).

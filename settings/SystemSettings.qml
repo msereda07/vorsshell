@@ -21,17 +21,14 @@ Column {
     SliderSetting { settingKey: "system.alert.batteryPct"; label: "Battery threshold"; defaultValue: 15; minimum: 5; maximum: 50; unit: "%" }
     SliderSetting { settingKey: "system.alert.cooldown"; label: "Alert cooldown"; description: "Minimum time between repeats of the same alert"; defaultValue: 15; minimum: 1; maximum: 120; unit: " min" }
 
-    StringSetting {
-        settingKey: "system.fan.curve"
-        label: "Fan curve (beta)"
-        description: "temp:percent points, e.g. 50:20,70:60,85:100. Applies in curve mode (min 20%). Fan control writes PWM through pkexec; a wrong curve can overheat hardware."
-        placeholder: "50:0,70:100"
-        defaultValue: "50:0,70:100"
+    StyledText {
+        width: parent.width
+        wrapMode: Text.WordWrap
+        font.pixelSize: Theme.fontSizeSmall
+        color: Theme.surfaceVariantText
+        text: "Fan control: profiles, per-fan modes, curves and calibration live in the System tab. The helper writes PWM as you when the pwm files are writable (group fanctl + udev rule, see README); otherwise it can run through pkexec."
     }
-    StringSetting {
-        settingKey: "system.fan.target"
-        label: "Fan target"
-        description: "hwmonN:N (e.g. hwmon3:1). Empty = first fan with writable pwm."
-        placeholder: "hwmon3:1"
-    }
+    SliderSetting { settingKey: "system.fan.critCpu"; label: "Fan failsafe: CPU / board limit"; description: "Above this (CPU Tctl or any curve source) every controlled fan goes to 100%"; defaultValue: 85; minimum: 70; maximum: 100; unit: " °C" }
+    SliderSetting { settingKey: "system.fan.critGpu"; label: "Fan failsafe: GPU limit"; description: "GPU temperature from nvidia-smi"; defaultValue: 90; minimum: 70; maximum: 100; unit: " °C" }
+    ToggleSetting { settingKey: "system.fan.allowPkexec"; label: "Fan control: pkexec fallback"; description: "When the pwm files are not writable for your user, run the helper as root through pkexec (asks for your password)"; defaultValue: true }
 }

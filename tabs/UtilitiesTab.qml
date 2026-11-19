@@ -20,7 +20,6 @@ Column {
     readonly property var bins: gv.bins ?? null
     readonly property var u: gv.util ?? ({})
     property int ver: 0                         // bumped when plugin data changes
-    readonly property var shelf: { ver; return pluginService ? pluginService.loadPluginData("vorsShell", "utilities.shelf", []) : [] }
     readonly property var dim: { ver; return pluginService ? pluginService.loadPluginData("vorsShell", "utilities.dim", {}) : ({}) }
     readonly property var apps: { NiriService.windows; return Array.from(new Set((NiriService.windows || []).map(w => w.app_id || "?"))).sort() }
     function on(id) { ver; return Features.isEnabled(pluginService, id, bins) }
@@ -131,69 +130,15 @@ Column {
     }
 
     Section {
-        visible: root.on("shelf")
-        title: "Shelf"
-        Rectangle {
+        visible: root.on("shelf") && !!root.gv.shelf
+        // The shelf card (shelf/ShelfOverlay.qml) is shared with the island tab and the drop-strip card.
+        Loader {
             width: parent.width
-            height: 56
-            radius: Theme.cornerRadius
-            color: drop.containsDrag ? Theme.primaryContainer : Theme.surfaceContainerHigh
-            border.color: Theme.outline
-            StyledText { anchors.centerIn: parent; text: "Drop files, links or text here"; color: Theme.surfaceVariantText }
-            DropArea {
-                id: drop
-                anchors.fill: parent
-                onDropped: d => {
-                    if (d.urls.length)
-                        d.urls.forEach(url => root.ipc("shelfAdd", String(url)));
-                    else if (d.hasText)
-                        root.ipc("shelfAdd", d.text);
-                }
-            }
+            height: item ? item.implicitHeight : 0
+            readonly property var svc: root.gv.shelf ?? null
+            onSvcChanged: if (svc) setSource(Qt.resolvedUrl("../shelf/ShelfOverlay.qml") + "?r=" + (PluginService._componentRevisions["vorsShell"] || 0), { svc: svc, mode: "tab" })
+            Component.onCompleted: if (svc) setSource(Qt.resolvedUrl("../shelf/ShelfOverlay.qml") + "?r=" + (PluginService._componentRevisions["vorsShell"] || 0), { svc: svc, mode: "tab" })
         }
-        Repeater {
-            model: root.shelf
-            Rectangle {
-                id: row
-                required property var modelData
-                required property int index
-                width: parent.width
-                height: 36
-                radius: Theme.cornerRadius
-                color: ra.containsMouse ? Theme.surfaceContainerHigh : "transparent"
-                DIcon { id: ic; x: Theme.spacingS; anchors.verticalCenter: parent.verticalCenter; size: 18; color: Theme.surfaceVariantText; name: modelData.kind === "file" ? "draft" : modelData.kind === "url" ? "link" : "notes" }
-                StyledText {
-                    anchors.left: ic.right
-                    anchors.leftMargin: Theme.spacingS
-                    anchors.right: btns.left
-                    anchors.verticalCenter: parent.verticalCenter
-                    elide: Text.ElideMiddle
-                    color: Theme.surfaceText
-                    text: modelData.kind === "file" ? modelData.value.split("/").pop() : modelData.value
-                }
-                // drag the row out into another app
-                Item {
-                    id: handle
-                    width: row.width
-                    height: row.height
-                    Drag.active: ra.drag.active
-                    Drag.dragType: Drag.Automatic
-                    Drag.supportedActions: Qt.CopyAction
-                    Drag.mimeData: row.modelData.kind === "file" ? { "text/uri-list": "file://" + encodeURI(row.modelData.value) + "\r\n", "text/plain": row.modelData.value } : row.modelData.kind === "url" ? { "text/uri-list": row.modelData.value + "\r\n", "text/plain": row.modelData.value } : { "text/plain": row.modelData.value }
-                    Drag.onActiveChanged: if (!Drag.active) { x = 0; y = 0 }
-                }
-                MouseArea { id: ra; anchors.fill: parent; anchors.rightMargin: 100; hoverEnabled: true; drag.target: handle; onDoubleClicked: root.ipc("shelfOpen", row.index) }
-                Row {
-                    id: btns
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    DIconButton { iconName: "content_copy"; onClicked: root.ipc("shelfCopy", row.index) }
-                    DIconButton { visible: row.modelData.kind !== "text"; iconName: "open_in_new"; onClicked: root.ipc("shelfOpen", row.index) }
-                    DIconButton { iconName: "close"; onClicked: root.ipc("shelfRemove", row.index) }
-                }
-            }
-        }
-        DButton { visible: root.shelf.length > 0; text: "Clear shelf"; variant: "tonal"; onClicked: root.ipc("shelfClear") }
     }
 
     Section {

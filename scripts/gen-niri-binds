@@ -193,7 +193,8 @@ def binds_section(s):
 def list_actions():
     """[{target, fn, args}] from every IpcHandler in the plugin QML (no-arg functions are bindable)."""
     res = []
-    for f in sorted(glob.glob(os.path.join(ROOT, "*.qml")) + glob.glob(os.path.join(ROOT, "features", "*.qml"))):
+    for f in sorted(glob.glob(os.path.join(ROOT, "*.qml")) + glob.glob(os.path.join(ROOT, "features", "*.qml"))
+                    + glob.glob(os.path.join(ROOT, "shelf", "*.qml"))):
         with open(f) as fh:
             text = fh.read()
         for blk in re.split(r"\bIpcHandler\s*\{", text)[1:]:
