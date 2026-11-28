@@ -375,12 +375,67 @@ Scope {
     Component.onCompleted: {
         Proc.runCommand("vors.system.python", ["sh", "-c", 'readlink -f "$(command -v python3)"'], (out, code) => {
             if (code === 0 && out.trim()) root.fanPython = out.trim();
+            root.gpuRefresh(true);   // after fanPython: a login re-apply goes through pkexec
         });
         if (fanOn) fanStart();
         fanPublish();
     }
     Component.onDestruction: fanStop()
 
+    // ---- Control Center: GPU tuning (NVML) + DDC/CI monitor controls via scripts/sys-gcc; views in sysInfo.gpuctl / sysInfo.ddc.
+    // Wanted GPU values live in settings system.gpu.{power,core,mem,fan} (power 0 = driver default, fan -1 = auto).
+    function gcc(tag, args, cb, asRoot) {
+        const cmd = (asRoot ? ["pkexec", fanPython] : ["python3"]).concat(["-I", dir + "scripts/sys-gcc"], args);
+        Proc.runCommand("vors.system.gcc." + tag, cmd, (out, code) => {
+            let j = null;
+            try { j = JSON.parse(out.trim().split("\n").pop()); } catch (e) {}
+            cb(j, code);
+        }, 0, 30000);
+    }
+    function gpuWanted() { return { power: cfg("gpu.power", 0), core: cfg("gpu.core", 0), mem: cfg("gpu.mem", 0), fan: cfg("gpu.fan", -1) } }
+    function gpuMatches(g, w) {
+        if (!g || !g.power) return true;
+        return Math.round(g.power.cur) === Math.round(w.power || g.power.def) && g.core.cur === w.core && g.mem.cur === w.mem
+            && g.fans.every(f => w.fan < 0 ? !f.manual : f.manual && f.target === w.fan);
+    }
+    function gpuRefresh(reapply) {
+        gcc("gpu", ["gpu"], j => {
+            const g = j ?? { error: "GPU helper failed" };
+            pushInfo({ gpuctl: Object.assign(g, { pending: !gpuMatches(g, gpuWanted()) }) });
+            if (reapply && g.pending && cfg("gpu.applyAtLogin", false)) gpuApply();
+        });
+    }
+    function gpuApply() {
+        const w = gpuWanted();
+        pushInfo({ gpuctl: Object.assign({}, info.gpuctl, { busy: true, error: "" }) });
+        gcc("gpuset", ["gpu-set", "power=" + w.power, "core=" + w.core, "mem=" + w.mem, "fan=" + w.fan], (j, code) => {
+            const g = j && j.power ? j : Object.assign({}, info.gpuctl, { error: code === 126 || code === 127 ? "pkexec authorization was cancelled" : (j?.error || "apply failed (" + code + ")") });
+            pushInfo({ gpuctl: Object.assign(g, { busy: false, pending: !gpuMatches(g, gpuWanted()) }) });
+        }, true);
+        return "applying";
+    }
+    function gpuReset() {
+        set("gpu.power", 0); set("gpu.core", 0); set("gpu.mem", 0); set("gpu.fan", -1);
+        return gpuApply();
+    }
+    function ddcRefresh() {
+        pushInfo({ ddc: Object.assign({}, info.ddc, { busy: true }) });
+        gcc("ddc", ["ddc"], j => pushInfo({ ddc: j ?? { error: "DDC helper failed", displays: [] } }));
+        return "ok";
+    }
+    // Optimistic: patch the published value, then write; re-read on failure. Same tag per display+code, so drags coalesce.
+    function ddcSet(display, code, value) {
+        const dd = JSON.parse(JSON.stringify(info.ddc ?? { displays: [] }));
+        (dd.displays ?? []).filter(d => d.display === display).forEach(d => d.sliders.concat(d.choices).filter(c => c.code === code).forEach(c => c.cur = value));
+        pushInfo({ ddc: dd });
+        gcc("ddcset." + display + "." + code, ["ddc-set", display, code, String(value)], j => {
+            if (!j || !j.ok) {
+                console.warn("VorsShell ddc: setvcp", display, code, value, "failed:", j?.error ?? "");
+                ddcRefresh();
+            }
+        });
+        return "ok";
+    }
     // ---- network on demand ----
     function runPublicIp() {
         Proc.runCommand("vors.system.pubip", ["curl", "-fsS", "-m", "8", "https://api.ipify.org"], (out, code) => {
@@ -469,6 +524,23 @@ Scope {
         function fanBalanced(): string { return root.fanSetProfile("balanced") }
         function fanPerformance(): string { return root.fanSetProfile("performance") }
         function fanFullSpeed(): string { return root.fanSetProfile("full") }
+        // GPU tuning: apply the saved power limit / clock offsets / fan setting (asks via pkexec), or reset them to driver defaults.
+        function gpuApply(): string { return root.gpuApply() }
+        function gpuReset(): string { return root.gpuReset() }
+        function gpuRefresh(): string { root.gpuRefresh(false); return "ok" }
+        function gpuStatus(): string { return JSON.stringify(root.info.gpuctl ?? null) }
+        // Monitor (DDC/CI via ddcutil): re-read displays, or set a VCP code (hex, e.g. 10 brightness, 60 input) on display N.
+        function ddcRefresh(): string { return root.ddcRefresh() }
+        function ddcSet(display: string, code: string, value: int): string { return root.ddcSet(display, code.toLowerCase(), value) }
+        // Switch the input of every DDC monitor that lists one whose name contains `name` (e.g. HDMI-1, DisplayPort): KVM-style.
+        function monitorInput(name: string): string {
+            const hits = [];
+            (root.info.ddc?.displays ?? []).forEach(d => d.choices.filter(c => c.code === "60").forEach(c => {
+                const v = c.values.find(x => x.name.toLowerCase().indexOf(name.toLowerCase()) >= 0);
+                if (v) { root.ddcSet(d.display, "60", v.v); hits.push(d.model + " -> " + v.name); }
+            }));
+            return hits.join("\n") || "no matching input (run ddcRefresh first)";
+        }
         // One-line summary of the latest sample.
         function status(): string {
             const s = root.sample;

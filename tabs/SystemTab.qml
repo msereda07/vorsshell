@@ -25,7 +25,7 @@ Column {
     readonly property var picked: { gv; pluginService ? pluginService.loadPluginData("vorsShell", "system.readouts", []) : [] }
     readonly property var gpu: s && s.gpu && s.gpu[0] ? s.gpu[0] : null
     function on(id) { return Features.isEnabled(pluginService, id, bins) }
-    function ipc(fn, arg) { Quickshell.execDetached(["dms", "ipc", "call", "vors-system", fn].concat(arg === undefined ? [] : [String(arg)])) }
+    function ipc(fn, arg) { Quickshell.execDetached(["dms", "ipc", "call", "vors-system", fn].concat(arg === undefined ? [] : [].concat(arg).map(String))) }
     function save(k, v) { pluginService?.savePluginData("vorsShell", "system." + k, v) }
     function pct(v) { return Math.round(v || 0) + "%" }
     function bytes(b) {
@@ -36,11 +36,15 @@ Column {
     }
     function dur(sec) { return Math.floor(sec / 3600) + "h " + Math.floor(sec % 3600 / 60) + "m" }
 
-    Component.onCompleted: PluginService.setGlobalVar("vorsShell", "sysWatch", true)
+    Component.onCompleted: {
+        PluginService.setGlobalVar("vorsShell", "sysWatch", true);
+        ipc("gpuRefresh");
+        ipc("ddcRefresh");
+    }
     Component.onDestruction: PluginService.setGlobalVar("vorsShell", "sysWatch", false)
 
     component Section: DCard {
-        width: root.inner
+        width: parent ? parent.width - 2 * Theme.spacingM : 0   // inline components cannot see the outer `root` id
         height: col.implicitHeight + 2 * pad + (title !== "" ? 28 : 0)   // DCard does not size itself
         default property alias body: col.data
         property alias spacingBody: col.spacing
@@ -220,6 +224,172 @@ Column {
                 enabled: !root.info.speedBusy
                 onClicked: root.ipc("speedTest")
             }
+        }
+    }
+
+    // ---- Control Center: GPU tuning + DDC/CI monitor (SystemDaemon -> scripts/sys-gcc; sysInfo.gpuctl / sysInfo.ddc) ----
+    readonly property var gcard: info.gpuctl?.power ? info.gpuctl : null
+    readonly property var gp: gcard?.power ?? ({ min: 0, max: 1, def: 0, cur: 0, draw: 0 })
+    // ponytail: UI offset ranges are a usable slice of NVML's (core ±1000, mem -2000..6000); widen here if you need more.
+    readonly property int coreLo: Math.max(gcard?.core.min ?? 0, -300)
+    readonly property int coreHi: Math.min(gcard?.core.max ?? 0, 300)
+    readonly property int memLo: Math.max(gcard?.mem.min ?? 0, -1000)
+    readonly property int memHi: Math.min(gcard?.mem.max ?? 0, 2000)
+    readonly property int gpuFan: { cfgRev; return cfg("gpu.fan", -1) }
+    function signed(v) { return (v > 0 ? "+" : "") + v }
+    // Repeater model re-parsed only when the displays' content changes, so fan status ticks don't rebuild a slider mid-drag.
+    readonly property string ddcKey: JSON.stringify(info.ddc?.displays ?? [])
+    property var ddcDisplays: []
+    onDdcKeyChanged: ddcDisplays = JSON.parse(ddcKey)
+
+    Section {
+        visible: !!root.gcard
+        title: root.gcard ? (root.gcard.vendor ? root.gcard.vendor + " " : "") + root.gcard.name.replace(/^NVIDIA (GeForce )?/, "") : ""
+        Label {
+            text: root.gcard ? (root.gcard.temp ?? "-") + " °C  ·  " + root.gp.draw.toFixed(0) + " / " + root.gp.cur.toFixed(0) + " W  ·  fans " + root.gcard.fans.map(f => f.pct + "%").join(" ")
+                + (root.gcard.fans.some(f => f.manual) ? " (fixed)" : "") + "  ·  core " + root.signed(root.gcard.core.cur) + "  mem " + root.signed(root.gcard.mem.cur) + " MHz" : ""
+        }
+        Hint { text: root.gcard?.error ?? ""; tone: Theme.error }
+
+        Label { text: "Power limit  " + gpuPower.value + " W  (default " + root.gp.def.toFixed(0) + " W)" }
+        DSlider {
+            id: gpuPower
+            width: parent.width
+            minimum: Math.round(root.gp.min); maximum: Math.round(root.gp.max); step: 5; unit: " W"
+            value: { root.cfgRev; return root.cfg("gpu.power", 0) || Math.round(root.gp.def) }
+            onSliderDragFinished: v => root.save("gpu.power", v === Math.round(root.gp.def) ? 0 : v)
+        }
+        Label { text: "Core clock offset  " + root.signed(gpuCore.value) + " MHz" }
+        DSlider {
+            id: gpuCore
+            width: parent.width
+            minimum: root.coreLo; maximum: root.coreHi; step: 5; unit: " MHz"
+            value: { root.cfgRev; return root.cfg("gpu.core", 0) }
+            onSliderDragFinished: v => root.save("gpu.core", v)
+        }
+        Label { text: "Memory clock offset  " + root.signed(gpuMem.value) + " MHz  (transfer rate: +1000 here = +500 in Afterburner)" }
+        DSlider {
+            id: gpuMem
+            width: parent.width
+            minimum: root.memLo; maximum: root.memHi; step: 50; unit: " MHz"
+            value: { root.cfgRev; return root.cfg("gpu.mem", 0) }
+            onSliderDragFinished: v => root.save("gpu.mem", v)
+        }
+        Label { text: "Fans" + (root.gpuFan >= 0 ? "  " + gpuFanSlider.value + "%" : "") }
+        DButtonGroup {
+            size: "small"
+            model: ["Auto (0 rpm at idle)", "Fixed"]
+            currentIndex: root.gpuFan < 0 ? 0 : 1
+            onSelectionChanged: (i, sel) => { if (sel && (i === 1) !== (root.gpuFan >= 0)) root.save("gpu.fan", i === 1 ? Math.max(root.gcard?.fanMin ?? 30, 50) : -1) }
+        }
+        DSlider {
+            id: gpuFanSlider
+            visible: root.gpuFan >= 0
+            width: parent.width
+            minimum: root.gcard?.fanMin ?? 30; maximum: root.gcard?.fanMax ?? 100; unit: "%"
+            value: Math.max(minimum, root.gpuFan)
+            onSliderDragFinished: v => root.save("gpu.fan", v)
+        }
+        Row {
+            spacing: Theme.spacingS
+            DButton {
+                text: root.gcard?.busy ? "Applying..." : "Apply"
+                variant: root.gcard?.pending ? "filled" : "tonal"
+                enabled: !root.gcard?.busy
+                onClicked: root.ipc("gpuApply")
+            }
+            DButton {
+                text: "Reset to defaults"
+                variant: "tonal"
+                enabled: !root.gcard?.busy
+                onClicked: {   // sliders lose their bindings once dragged: set them back by hand
+                    gpuPower.value = Math.round(root.gp.def); gpuCore.value = 0; gpuMem.value = 0;
+                    root.ipc("gpuReset");
+                }
+            }
+        }
+        DToggle {
+            width: parent.width
+            text: "Re-apply at login"
+            description: "The driver forgets these at reboot; re-apply them when the shell starts (asks for your password)"
+            checked: { root.cfgRev; return root.cfg("gpu.applyAtLogin", false) }
+            onToggled: v => root.save("gpu.applyAtLogin", v)
+        }
+        Label {
+            wrapMode: Text.WordWrap
+            elide: Text.ElideNone
+            text: (root.gcard?.pending ? "Saved settings differ from the card: press Apply. " : "")
+                + "Apply runs through pkexec (NVML needs root). Fixed fan speed holds even under load; the card still throttles itself near its temperature limit. RGB Fusion (LEDs) is not supported here: it needs OpenRGB with i2c access."
+        }
+    }
+
+    Section {
+        visible: !!root.info.ddc
+        title: "Monitor" + ((root.info.ddc?.edid ?? []).length ? "  ·  " + root.info.ddc.edid.map(e => (e.mfg === "GBT" ? "Gigabyte" : e.mfg) + " " + e.model + " (" + e.output + ")").join(", ") : "")
+        Hint {
+            text: root.info.ddc?.error === "no-ddcutil" ? "Monitor controls (brightness, contrast, sharpness, volume, input, colour and picture mode) talk DDC/CI over the display cable. On NixOS set `hardware.i2c.enable = true;`, add `ddcutil` to environment.systemPackages and your user to the \"i2c\" group, then log in again."
+                : root.info.ddc?.error === "no-displays" ? "ddcutil found no DDC/CI display. Turn DDC/CI on in the monitor's OSD and check the i2c setup.\n" + (root.info.ddc.detail ?? "")
+                : root.info.ddc?.error ?? ""
+        }
+        Repeater {
+            model: root.ddcDisplays
+            Column {
+                id: disp
+                required property var modelData
+                width: parent.width
+                spacing: Theme.spacingXS
+                StyledText {
+                    text: disp.modelData.model + "  (display " + disp.modelData.display + ")"
+                    font.pixelSize: Theme.fontSizeMedium
+                    font.weight: Font.Medium
+                    color: Theme.surfaceText
+                }
+                Repeater {
+                    model: disp.modelData.sliders
+                    Column {
+                        required property var modelData
+                        width: disp.width
+                        Label { text: modelData.name + "  " + ddcSlider.value }
+                        DSlider {
+                            id: ddcSlider
+                            width: parent.width
+                            minimum: 0; maximum: modelData.max
+                            value: modelData.cur
+                            onSliderDragFinished: v => root.ipc("ddcSet", [disp.modelData.display, modelData.code, v])
+                        }
+                    }
+                }
+                Repeater {
+                    model: disp.modelData.choices
+                    Column {
+                        id: choice
+                        required property var modelData
+                        width: disp.width
+                        spacing: Theme.spacingXS
+                        Label { text: choice.modelData.name }
+                        Flow {
+                            width: parent.width
+                            spacing: Theme.spacingXS
+                            Repeater {
+                                model: choice.modelData.values
+                                DButton {
+                                    required property var modelData
+                                    text: modelData.name
+                                    variant: modelData.v === choice.modelData.cur ? "filled" : "tonal"
+                                    buttonHeight: Theme.buttonHeightXS ?? 28
+                                    onClicked: root.ipc("ddcSet", [disp.modelData.display, choice.modelData.code, modelData.v])
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        DButton {
+            text: root.info.ddc?.busy ? "Reading..." : "Refresh"
+            variant: "tonal"
+            enabled: !root.info.ddc?.busy
+            onClicked: root.ipc("ddcRefresh")
         }
     }
 
@@ -673,7 +843,7 @@ Column {
             visible: root.fanChans.length > 0
             wrapMode: Text.WordWrap
             elide: Text.ElideNone
-            text: "GPU fan: not controllable (NVIDIA proprietary driver on Wayland). GPU temperature can still drive case fan curves."
+            text: "GPU fans: fixed speed or auto in the graphics card section above. GPU temperature can also drive case fan curves."
         }
     }
 }
