@@ -54,7 +54,7 @@ def read_config(path, depth=0):
         return ""
     out = []
     for ln in lines:
-        m = re.match(r'\s*include\s+"([^"]+)"', ln)
+        m = re.match(r'\s*include\s+(?:optional=\w+\s+)?"([^"]+)"', ln)
         if m and depth < 4 and os.path.basename(m.group(1)) != "vorsshell.kdl":
             out.append(read_config(os.path.join(os.path.dirname(path), m.group(1)), depth + 1))
         elif not ln.strip().startswith("//"):
@@ -153,13 +153,17 @@ def input_section(s, cfg):
     return lines
 
 
+# Absolute helper path when VorsShell runs without DMS (dss/run exports it); niri binds don't get our PATH.
+DMS = os.environ.get("DMS_EXECUTABLE") or "dms"
+
+
 def action_line(spec):
     """niri action node body from 'name arg arg' (validated, no raw user text) or a dms IPC call for 'vors-*'."""
     w = spec.split()
     if not w:
         return None
     if w[0].startswith("vors"):
-        return "spawn " + " ".join(q(x) for x in ["dms", "ipc", "call"] + w)
+        return "spawn " + " ".join(q(x) for x in [DMS, "ipc", "call"] + w)
     if not NAME_RE.match(w[0]):
         return None
     return w[0] + "".join(" " + (a if NUM_RE.match(a) else q(a)) for a in w[1:])
@@ -181,7 +185,7 @@ def binds_section(s):
     for sn in s.get("input.snippets") or []:
         name = str(sn.get("name", ""))
         if name and str(sn.get("key", "")).strip() and KEY_RE.match(sn["key"].strip()):
-            out.append("    %s { spawn %s; }" % (sn["key"].strip(), " ".join(q(x) for x in ["dms", "ipc", "call", "vors-input", "snippet", name])))
+            out.append("    %s { spawn %s; }" % (sn["key"].strip(), " ".join(q(x) for x in [DMS, "ipc", "call", "vors-input", "snippet", name])))
     for k in MOUSE_KEYS:
         spec = str(s.get("input.mouse." + k) or "").strip()
         if spec:

@@ -23,6 +23,30 @@ ln -s ~/src/vorsshell ~/.config/dms/plugins/VorsShell
 
 Reload after editing: `dms ipc call plugins reload vorsShell`. Open a tab: `dms ipc call vors openTab system`.
 
+## Without DMS: DarkShadow's Shell
+
+[DarkShadow's Shell](https://github.com/shadowww-dev/DarkShadowShell) (DSS) has no plugin API, so `dss/` runs VorsShell as its own
+Quickshell instance next to it. It supplies small stand-ins for the DMS modules the plugin imports (theme from DSS's
+`~/.config/rice/palette.json`, settings still in `~/.config/dms/plugin_settings.json`) and `dss/bin/dms`, a `dms` CLI stand-in
+(IPC to this instance, `notify-send`, `wl-clipboard`, `grim`/`slurp`, `niri msg pick-color`, `gio trash`, and DSS's `rice-*` tools).
+
+```kdl
+// ~/.config/niri/user.kdl (DSS includes it last)
+spawn-at-startup "/path/to/vorsshell/dss/run"
+include optional=true "/home/you/.config/niri/vorsshell.kdl"
+binds {
+    Mod+Shift+A { spawn "/path/to/vorsshell/dss/bin/dms" "ipc" "call" "vors-dss" "toggle"; }
+    Mod+X { spawn "/path/to/vorsshell/dss/bin/dms" "ipc" "call" "vors-dss" "commandBar"; }
+}
+```
+
+- The bar pill becomes a panel (`vors-dss toggle`, or `vors openTab <tab>`); the header has the command bar and Settings.
+- The DMS launcher provider becomes the command bar (`vors-dss commandBar`); Settings is a window (`vors-dss settings`).
+- Not available here: bar readouts (DSS's bar has its own sysmon), the DMS island, DMS clipboard history (DSS's needs
+  `cliphist`), backlight control, auto-clear on lock/sleep. Use the niri include line above rather than the Settings button,
+  which edits `config.kdl` (DSS regenerates that file).
+- `dss/run restart` after changing plugin files (only `dss/` itself hot-reloads).
+
 ## Island
 
 With the DMS Dynamic Island enabled (feature "Dynamic Island", on by default), VorsShell adds:

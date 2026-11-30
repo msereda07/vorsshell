@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Stand-in for the `dms` CLI when VorsShell runs under DarkShadow's Shell (no DMS installed).
+
+Covers only what VorsShell calls: ipc, notify, cl, screenshot, color pick, open, trash.
+IPC goes to the VorsShell quickshell instance (qs -p <dss dir>); a few DMS targets map to DSS's rice-* tools.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+HOME = os.path.expanduser("~")
+RUN = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+BIN = HOME + "/.local/bin/"
+
+# DMS IPC targets that DSS has its own command for. Anything else goes to our qs instance.
+DSS_IPC = {
+    ("clipboard", "toggle"): [BIN + "rice-clip", "toggle"],
+    ("notifications", "toggleDoNotDisturb"): [BIN + "rice-cc", "dnd", "toggle"],
+    ("lock", "lock"): [BIN + "rice-lock", "now"],
+}
+
+
+def die(msg, code=1):
+    print("dms (vorsshell-dss): " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def run(argv, **kw):
+    return subprocess.run(argv, **kw)
+
+
+def opt(args, *names, flag=False):
+    """Pops -x/--xx (with a value unless flag) from args; returns the value, True/False for flags, or None."""
+    for n in names:
+        if n in args:
+            i = args.index(n)
+            if flag:
+                del args[i]
+                return True
+            if i + 1 < len(args):
+                v = args[i + 1]
+                del args[i:i + 2]
+                return v
+    return False if flag else None
+
+
+def real_dms():
+    """The DMS `dms` binary, if installed (PATH without our own bin dir)."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    path = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if p and os.path.realpath(p) != here)
+    return shutil.which("dms", path=path)
+
+
+def ipc(args):
+    if args[:1] == ["call"] and len(args) >= 3 and (args[1], args[2]) in DSS_IPC:
+        sys.exit(run(DSS_IPC[(args[1], args[2])]).returncode)
+    if args[:1] not in (["show"], ["call"]) or (args[0] == "call" and len(args) < 3):
+        die("usage: dms ipc show | dms ipc call <target> <function> [args]")
+    code = run(["qs", "-p", ROOT, "ipc"] + args).returncode
+    # No VorsShell-on-DSS instance (e.g. back on DMS with binds generated under DSS): let the real dms answer.
+    real = real_dms() if code != 0 else None
+    if real:
+        os.execv(real, [real, "ipc"] + args)
+    sys.exit(code)
+
+
+def notify(args):
+    app = opt(args, "-a", "--app-name") or "VorsShell"
+    icon = opt(args, "-i", "--icon")
+    file = opt(args, "--file")
+    argv = ["notify-send", "-a", app]
+    if icon or file:
+        argv += ["-i", file or icon]
+    sys.exit(run(argv + ["--"] + args[:2]).returncode)
+
+
+def clip_history():
+    try:
+        out = run([BIN + "rice-clip", "list", "100"], capture_output=True, text=True).stdout
+        items = json.loads(out).get("items", [])
+    except (OSError, ValueError):
+        items = []
+    return [{"id": e.get("id"), "preview": e.get("text", ""), "isImage": e.get("kind") == "image"} for e in items]
+
+
+def cl(args):
+    sub, rest = (args[0], args[1:]) if args else ("", [])
+    if sub == "copy":
+        mime = opt(rest, "-t", "--type")
+        argv = ["wl-copy"] + (["-t", mime] if mime else [])
+        if rest:
+            sys.exit(run(argv + ["--"] + [" ".join(rest)]).returncode)
+        sys.exit(run(argv, stdin=sys.stdin).returncode)
+    if sub == "paste":
+        sys.exit(run(["wl-paste", "-n"]).returncode)
+    if sub == "history":
+        print(json.dumps(clip_history()))
+        return
+    if sub == "search":
+        limit = int(opt(rest, "-l", "--limit") or 10)
+        q = " ".join(a for a in rest if not a.startswith("-")).lower()
+        print(json.dumps([e for e in clip_history() if q in e["preview"].lower()][:limit]))
+        return
+    if sub == "get":
+        ids = [a for a in rest if not a.startswith("-")]
+        if ids:
+            sys.exit(run([BIN + "rice-clip", "copy", ids[0]]).returncode)
+        die("cl get: no id")
+    if sub == "send-paste":
+        if shutil.which("wtype"):
+            sys.exit(run(["wtype", "-M", "ctrl", "v", "-m", "ctrl"]).returncode)
+        if shutil.which("ydotool"):
+            sys.exit(run(["ydotool", "key", "29:1", "47:1", "47:0", "29:0"]).returncode)
+        die("cl send-paste: needs wtype or ydotool")
+    if sub == "watch":
+        # One JSON line per clipboard change, like `dms cl watch --json`.
+        os.execvp("wl-paste", ["wl-paste", "--watch", os.path.realpath(__file__), "cl", "_emit"])
+    if sub == "_emit":
+        raw = sys.stdin.buffer.read()
+        try:
+            ev = {"data": raw.decode("utf-8"), "mimeType": "text/plain"}
+        except UnicodeDecodeError:
+            ev = {"data": "", "mimeType": "application/octet-stream"}
+        print(json.dumps(ev), flush=True)
+        return
+    die("cl: unsupported " + sub)
+
+
+def niri_json(*what):
+    return json.loads(run(["niri", "msg", "--json"] + list(what), capture_output=True, text=True).stdout or "null")
+
+
+def window_geom():
+    w = niri_json("focused-window")
+    if not w or not w.get("layout"):
+        return None
+    ws = next((x for x in niri_json("workspaces") if x["id"] == w["workspace_id"]), None)
+    outs = niri_json("outputs")
+    o = (outs.get(ws["output"]) if ws else None) or {}
+    lg = o.get("logical") or {"x": 0, "y": 0}
+    l = w["layout"]
+    x = lg["x"] + l["tile_pos_in_workspace_view"][0] + l["window_offset_in_tile"][0]
+    y = lg["y"] + l["tile_pos_in_workspace_view"][1] + l["window_offset_in_tile"][1]
+    return "%d,%d %dx%d" % (x, y, l["window_size"][0], l["window_size"][1])
+
+
+def screenshot(args):
+    only_geom = opt(args, "-g", flag=True)
+    as_json = opt(args, "--json", flag=True)
+    to_stdout = opt(args, "--stdout", flag=True)
+    no_clip = opt(args, "--no-clipboard", flag=True)
+    no_notify = opt(args, "--no-notify", flag=True)
+    no_file = opt(args, "--no-file", flag=True)
+    folder = opt(args, "-d", "--dir") or HOME + "/Pictures/Screenshots"
+    name = opt(args, "--filename") or time.strftime("Screenshot from %Y-%m-%d %H-%M-%S.png")
+    mode = args[0] if args else "region"
+    last = RUN + "/vors-last-region"
+
+    geom, output = None, None
+    if mode in ("region", "scroll"):   # ponytail: no scrolling capture on niri; falls back to a region
+        p = run(["slurp"], capture_output=True, text=True)
+        if p.returncode != 0:
+            sys.exit(1)
+        geom = p.stdout.strip()
+        with open(last, "w") as f:
+            f.write(geom)
+    elif mode == "last":
+        try:
+            geom = open(last).read().strip()
+        except OSError:
+            die("screenshot last: no earlier region")
+    elif mode == "window":
+        geom = window_geom() or die("screenshot window: no focused window")
+    elif mode == "full":
+        output = (niri_json("focused-output") or {}).get("name")
+    if only_geom:
+        if not geom and output:
+            lg = niri_json("outputs")[output]["logical"]
+            geom = "%d,%d %dx%d" % (lg["x"], lg["y"], lg["width"], lg["height"])
+        print(geom or "")
+        return
+
+    cmd = ["grim"] + (["-g", geom] if geom else []) + (["-o", output] if output else [])
+    if to_stdout or no_file:
+        png = run(cmd + ["-"], capture_output=True).stdout
+        if not png:
+            sys.exit(1)
+        if not no_clip:
+            run(["wl-copy", "-t", "image/png"], input=png)
+        if to_stdout:
+            sys.stdout.buffer.write(png)
+        return
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, name)
+    if run(cmd + [path]).returncode != 0:
+        sys.exit(1)
+    if not no_clip:
+        with open(path, "rb") as f:
+            run(["wl-copy", "-t", "image/png"], stdin=f)
+    if not no_notify:
+        run(["notify-send", "-a", "VorsShell", "-i", path, "Screenshot saved", path])
+    if as_json:
+        print(json.dumps({"path": path}))
+
+
+def color(args):
+    if args[:1] != ["pick"]:
+        die("usage: dms color pick")
+    out = run(["niri", "msg", "pick-color"], capture_output=True, text=True).stdout
+    hexes = [l.split(":", 1)[1].strip() for l in out.splitlines() if l.lower().startswith("hex")]
+    if not hexes:
+        sys.exit(1)
+    print(hexes[0])
+
+
+def main(argv):
+    if not argv:
+        die("usage: dms ipc|notify|cl|screenshot|color|open|trash ...")
+    cmd, args = argv[0], argv[1:]
+    if cmd == "ipc":
+        ipc(args)
+    elif cmd == "notify":
+        notify(args)
+    elif cmd == "cl":
+        cl(args)
+    elif cmd == "screenshot":
+        screenshot(args)
+    elif cmd == "color":
+        color(args)
+    elif cmd == "open":
+        opt(args, "--type"), opt(args, "--mime")
+        if not args:
+            die("open: no path")
+        subprocess.Popen(["xdg-open", args[0]], start_new_session=True)
+    elif cmd == "trash":
+        if args[:1] != ["put"] or len(args) < 2:
+            die("usage: dms trash put <paths>")
+        sys.exit(run(["gio", "trash", "--"] + args[1:]).returncode)
+    else:
+        die("unsupported command: " + cmd)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

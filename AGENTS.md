@@ -10,6 +10,8 @@ Per group `<g>` in sound, system, windows, input, utilities, tools, agents (`<G>
 - launcher agent owns `launcher/*.js` (register in launcher/Providers.js only).
 - shelf lives in `shelf/` (ShelfService created by VorsDaemon; card/tiles/strip/settings; `shelf-tool` helper; `node shelf/test_model.js`).
 - Frozen: plugin.json, Features.js, Vors{Daemon,Widget,Launcher,Settings}.qml. Ask before changing.
+- `dss/` = host for DarkShadow's Shell (no DMS): stand-ins for qs.Common/Services/DCommon.Widgets/Modules.Plugins/Modals and
+  `dss/bin/dms`. A new DMS API used by the plugin needs a stand-in there too. Run/restart: `dss/run restart`; IPC: `dss/bin/dms ipc call ...`.
 
 ## Conventions
 - Settings keys `<group>.<name>`; read `pluginService.loadPluginData("vorsShell", key, def)`; write `savePluginData`.
