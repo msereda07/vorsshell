@@ -140,6 +140,7 @@ Nothing is required beyond DMS and niri. A feature whose binary is missing is di
 | `wf-recorder` or `gpu-screen-recorder` | Screen recording |
 | `satty` or `swappy` | Screenshot annotation |
 | `speedtest-cli`, `nvidia-smi`, `ddcutil` | Speed test, NVIDIA GPU stats, DDC monitor control |
+| `openrgb` | GPU lighting (NixOS: `services.hardware.openrgb.enable = true;` runs the server that owns the i2c bus) |
 
 ## License
 

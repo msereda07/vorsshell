@@ -376,6 +376,7 @@ Scope {
         Proc.runCommand("vors.system.python", ["sh", "-c", 'readlink -f "$(command -v python3)"'], (out, code) => {
             if (code === 0 && out.trim()) root.fanPython = out.trim();
             root.gpuRefresh(true);   // after fanPython: a login re-apply goes through pkexec
+            if (root.cfg("gpu.rgb.mode", "")) root.rgbApply();   // the card drops OpenRGB's (unsaved) colours at power-off
         });
         if (fanOn) fanStart();
         fanPublish();
@@ -417,6 +418,20 @@ Scope {
     function gpuReset() {
         set("gpu.power", 0); set("gpu.core", 0); set("gpu.mem", 0); set("gpu.fan", -1);
         return gpuApply();
+    }
+    // GPU lighting (RGB Fusion) via OpenRGB: wanted state in system.gpu.rgb.{mode,color,brightness,speed}; view in sysInfo.rgb.
+    function rgbRefresh() {
+        pushInfo({ rgb: Object.assign({}, info.rgb, { busy: true }) });
+        gcc("rgb", ["rgb"], j => pushInfo({ rgb: j ?? { error: "RGB helper failed", devices: [] } }));
+        return "ok";
+    }
+    function rgbApply() {
+        const mode = cfg("gpu.rgb.mode", "");
+        if (!mode) return "no mode saved";
+        pushInfo({ rgb: Object.assign({}, info.rgb, { busy: true }) });
+        gcc("rgbset", ["rgb-set", mode, cfg("gpu.rgb.color", "ff6a00"), String(cfg("gpu.rgb.brightness", 100)), String(cfg("gpu.rgb.speed", 50))],
+            j => pushInfo({ rgb: j?.devices ? j : Object.assign({}, info.rgb, { busy: false, error: j?.error ?? "RGB helper failed" }) }));
+        return "applying";
     }
     function ddcRefresh() {
         pushInfo({ ddc: Object.assign({}, info.ddc, { busy: true }) });
@@ -529,6 +544,14 @@ Scope {
         function gpuReset(): string { return root.gpuReset() }
         function gpuRefresh(): string { root.gpuRefresh(false); return "ok" }
         function gpuStatus(): string { return JSON.stringify(root.info.gpuctl ?? null) }
+        // GPU lighting (OpenRGB): mode is one of the card's modes (Direct, Breathing, ...) or Off; color RRGGBB ("" keeps the saved one).
+        function rgbSet(mode: string, color: string): string {
+            root.set("gpu.rgb.mode", mode);
+            if (color) root.set("gpu.rgb.color", color.replace("#", "").toLowerCase());
+            return root.rgbApply();
+        }
+        function rgbApply(): string { return root.rgbApply() }
+        function rgbRefresh(): string { return root.rgbRefresh() }
         // Monitor (DDC/CI via ddcutil): re-read displays, or set a VCP code (hex, e.g. 10 brightness, 60 input) on display N.
         function ddcRefresh(): string { return root.ddcRefresh() }
         function ddcSet(display: string, code: string, value: int): string { return root.ddcSet(display, code.toLowerCase(), value) }

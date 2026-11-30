@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""GPU tuning (NVML) and DDC/CI monitor control for the System tab's Control Center cards.
+"""GPU tuning (NVML), GPU lighting (OpenRGB) and DDC/CI monitor control for the System tab's Control Center cards.
 
   sys-gcc gpu                        JSON state of GPU 0 (no root needed)
   sys-gcc gpu-set k=v ...            power=W (0 = default) core=MHz mem=MHz fan=PCT (-1 = auto); needs root (pkexec)
+  sys-gcc rgb                        JSON: GPU lighting devices from `openrgb --list-devices` (modes + active one)
+  sys-gcc rgb-set MODE RRGGBB BRI SPD  set every GPU device (MODE = one of its modes, or Off); BRI/SPD 0-100
   sys-gcc ddc                        JSON: DDC/CI displays (ddcutil) with their supported controls, or EDID names + error
   sys-gcc ddc-set DISPLAY CODE VAL   ddcutil setvcp
 """
-import ctypes, glob, json, os, re, shutil, subprocess, sys
+import ctypes, glob, json, os, re, shlex, shutil, subprocess, sys
 
 NVML_LIBS = ["libnvidia-ml.so.1", "/run/opengl-driver/lib/libnvidia-ml.so.1"]   # pkexec clears LD_LIBRARY_PATH
 VENDORS = {0x1458: "Gigabyte", 0x1043: "ASUS", 0x1462: "MSI", 0x3842: "EVGA", 0x19DA: "Zotac", 0x10DE: "NVIDIA"}
@@ -111,10 +113,71 @@ def parse_kv(args):
     return want
 
 
-# ---- DDC/CI ----
 def run(cmd, timeout=20):
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     return p.stdout + ("\n" + p.stderr if p.returncode else "")
+
+
+# ---- GPU lighting: OpenRGB CLI. With `services.hardware.openrgb.enable` it is a client of the root server that owns i2c ----
+def parse_rgb_list(out):
+    """openrgb --list-devices -> [{index, name, type, modes, mode}]; mode is the [bracketed] active one."""
+    res = []
+    for line in out.splitlines():
+        m = re.match(r"(\d+): (.+)", line)
+        if m:
+            res.append({"index": int(m.group(1)), "name": m.group(2).strip(), "type": "", "modes": [], "mode": ""})
+            continue
+        k, _, v = line.strip().partition(":")
+        if not res or not line.startswith(" "):
+            continue
+        if k == "Type":
+            res[-1]["type"] = v.strip()
+        elif k == "Modes":
+            try:
+                toks = shlex.split(v)       # multi-word modes are 'quoted'
+            except ValueError:
+                toks = v.split()
+            for t in toks:
+                if t.startswith("[") and t.endswith("]"):
+                    t = res[-1]["mode"] = t[1:-1]
+                res[-1]["modes"].append(t)
+    return res
+
+
+def rgb_state():
+    if not shutil.which("openrgb"):
+        return {"error": "no-openrgb", "devices": []}
+    out = run(["openrgb", "--list-devices"], 60)
+    devs = [d for d in parse_rgb_list(out) if d["type"] == "GPU"]
+    return {"devices": devs} if devs else {"error": "no-devices", "devices": [], "detail": re.sub(r"<[^>]+>|\s+", " ", out).strip()[-300:]}
+
+
+def rgb_args(devs, mode, color, bri, spd):
+    """openrgb argv giving every device `mode`; "off" without a native Off mode = the first mode in black."""
+    args = ["openrgb"]
+    for d in devs:
+        m, c = {x.lower(): x for x in d["modes"]}.get(mode.lower()), color
+        if m is None and mode.lower() == "off" and d["modes"]:
+            m, c = d["modes"][0], "000000"
+        if m is None:
+            raise ValueError("%s has no mode %r" % (d["name"], mode))
+        args += ["-d", str(d["index"]), "-m", m, "-c", c, "-b", str(bri), "-s", str(spd)]
+    return args
+
+
+def rgb_set(mode, color, bri, spd):
+    st = rgb_state()
+    if not st["devices"]:
+        return st
+    out = run(rgb_args(st["devices"], mode, color, min(100, bri), min(100, spd)), 60)
+    st = rgb_state()
+    errs = [l.strip() for l in out.splitlines() if l.startswith(("Error", "Wrong", "Please"))]
+    if errs:
+        st["error"] = "; ".join(errs)
+    return st
+
+
+# ---- DDC/CI ----
 
 
 def parse_detect(out):
@@ -222,6 +285,10 @@ def main(argv):
             out = Nvml().state()
         elif cmd == "gpu-set":
             out = Nvml().apply(parse_kv(argv[2:]))
+        elif cmd == "rgb":
+            out = rgb_state()
+        elif cmd == "rgb-set" and len(argv) == 6 and re.fullmatch(r"[0-9a-fA-F]{6}", argv[3]) and argv[4].isdigit() and argv[5].isdigit():
+            out = rgb_set(argv[2], argv[3], int(argv[4]), int(argv[5]))
         elif cmd == "ddc":
             out = ddc_state()
         elif cmd == "ddc-set" and len(argv) == 5 and argv[2].isdigit() and re.fullmatch(r"[0-9a-fA-F]{2}", argv[3]) and argv[4].isdigit():

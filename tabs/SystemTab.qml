@@ -40,6 +40,7 @@ Column {
         PluginService.setGlobalVar("vorsShell", "sysWatch", true);
         ipc("gpuRefresh");
         ipc("ddcRefresh");
+        ipc("rgbRefresh");
     }
     Component.onDestruction: PluginService.setGlobalVar("vorsShell", "sysWatch", false)
 
@@ -319,7 +320,92 @@ Column {
             wrapMode: Text.WordWrap
             elide: Text.ElideNone
             text: (root.gcard?.pending ? "Saved settings differ from the card: press Apply. " : "")
-                + "Apply runs through pkexec (NVML needs root). Fixed fan speed holds even under load; the card still throttles itself near its temperature limit. RGB Fusion (LEDs) is not supported here: it needs OpenRGB with i2c access."
+                + "Apply runs through pkexec (NVML needs root). Fixed fan speed holds even under load; the card still throttles itself near its temperature limit."
+        }
+    }
+
+    // ---- GPU lighting via OpenRGB (SystemDaemon -> scripts/sys-gcc rgb; sysInfo.rgb; settings system.gpu.rgb.*); edits apply at once ----
+    readonly property var rgbDevs: info.rgb?.devices ?? []
+    readonly property var rgbModes: (rgbDevs[0]?.modes ?? []).concat((rgbDevs[0]?.modes ?? []).some(m => m.toLowerCase() === "off") ? [] : ["Off"])
+    readonly property string rgbMode: { cfgRev; return cfg("gpu.rgb.mode", "") || (rgbDevs[0]?.mode ?? "") }
+    readonly property string rgbColor: { cfgRev; return cfg("gpu.rgb.color", "ff6a00") }
+    function rgbSave(k, v) {
+        if (!cfg("gpu.rgb.mode", "")) save("gpu.rgb.mode", rgbMode);   // first edit keeps the card's current mode
+        save("gpu.rgb." + k, v);
+        ipc("rgbApply");
+    }
+
+    Section {
+        visible: !!root.info.rgb
+        title: "GPU lighting" + (root.rgbDevs.length ? "  ·  " + root.rgbDevs.map(d => d.name).join(", ") : "")
+        Hint {
+            text: root.info.rgb?.error === "no-openrgb" ? "GPU lighting (RGB Fusion) goes through OpenRGB, which needs i2c access to the card. On NixOS set `services.hardware.openrgb.enable = true;` (installs openrgb, loads i2c-dev and runs its server as root), rebuild and reboot."
+                : root.info.rgb?.error === "no-devices" ? "OpenRGB found no GPU lighting. Check that its server runs (`systemctl status openrgb`) and lists the card (`openrgb -l`).\n" + (root.info.rgb.detail ?? "")
+                : root.info.rgb?.error ?? ""
+        }
+        Column {
+            visible: root.rgbDevs.length > 0
+            width: parent.width
+            spacing: Theme.spacingS
+            Flow {
+                width: parent.width
+                spacing: Theme.spacingXS
+                Repeater {
+                    model: root.rgbModes
+                    DButton {
+                        required property string modelData
+                        text: modelData
+                        variant: modelData.toLowerCase() === root.rgbMode.toLowerCase() ? "filled" : "tonal"
+                        buttonHeight: Theme.buttonHeightXS ?? 28
+                        onClicked: root.rgbSave("mode", modelData)
+                    }
+                }
+            }
+            Label { text: "Colour  #" + root.rgbColor }
+            Flow {
+                width: parent.width
+                spacing: Theme.spacingXS
+                Repeater {
+                    model: ["ff0000", "ff6a00", "ffd000", "00ff40", "00e0ff", "0050ff", "8a2be2", "ff00c8", "ffffff"]
+                    DColorButton {
+                        required property string modelData
+                        swatchColor: "#" + modelData
+                        selected: modelData === root.rgbColor
+                        tooltipText: "#" + modelData
+                        onClicked: root.rgbSave("color", modelData)
+                    }
+                }
+                DTextField {
+                    width: 120
+                    placeholderText: "#RRGGBB"
+                    text: "#" + root.rgbColor
+                    onEditingFinished: {
+                        const v = text.replace("#", "").trim().toLowerCase();
+                        if (/^[0-9a-f]{6}$/.test(v) && v !== root.rgbColor) root.rgbSave("color", v);
+                    }
+                }
+            }
+            Label { text: "Brightness  " + rgbBri.value + "%" }
+            DSlider {
+                id: rgbBri
+                width: parent.width
+                minimum: 0; maximum: 100; unit: "%"
+                value: { root.cfgRev; return root.cfg("gpu.rgb.brightness", 100) }
+                onSliderDragFinished: v => root.rgbSave("brightness", v)
+            }
+            Label { text: "Speed  " + rgbSpd.value + "%" }
+            DSlider {
+                id: rgbSpd
+                width: parent.width
+                minimum: 0; maximum: 100; unit: "%"
+                value: { root.cfgRev; return root.cfg("gpu.rgb.speed", 50) }
+                onSliderDragFinished: v => root.rgbSave("speed", v)
+            }
+            Label {
+                wrapMode: Text.WordWrap
+                elide: Text.ElideNone
+                text: (root.info.rgb?.busy ? "Applying...  " : "") + "Changes apply right away and again when the shell starts (the card forgets them at power-off). Cycle modes ignore the colour; brightness and speed apply only where the mode has them."
+            }
         }
     }
 

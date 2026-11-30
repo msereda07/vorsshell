@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Parser checks for scripts/sys-gcc (ddcutil output, gpu-set args). Run: python3 -I scripts/test_gcc.py"""
+"""Parser checks for scripts/sys-gcc (ddcutil + openrgb output, gpu-set/rgb-set args). Run: python3 -I scripts/test_gcc.py"""
 import importlib.machinery, importlib.util, os, sys
 
 sys.dont_write_bytecode = True
@@ -45,4 +45,27 @@ for bad in (["fan=5;rm"], ["volt=1"], ["power="]):
         raise AssertionError(bad)
     except ValueError:
         pass
+RGB = """0: Gigabyte GeForce RTX 3070 Gaming OC LHR V3
+  Type:           GPU
+  Description:    Gigabyte RGB Fusion GPU
+  Location:       I2C: /dev/i2c-3, address 0x62
+  Modes: Direct Breathing Flashing 'Dual Flashing' ['Color Cycle'] 'Spectrum Cycle'
+  Zones: 'GPU Zone'
+  LEDs: 'GPU LED'
+
+1: ENE DRAM
+  Type:           DRAM
+  Modes: [Direct] Off Static
+"""
+r = G.parse_rgb_list(RGB)
+assert [x["type"] for x in r] == ["GPU", "DRAM"] and r[0]["index"] == 0, r
+assert r[0]["modes"] == ["Direct", "Breathing", "Flashing", "Dual Flashing", "Color Cycle", "Spectrum Cycle"] and r[0]["mode"] == "Color Cycle", r[0]
+assert G.rgb_args(r[:1], "dual flashing", "ff0000", 80, 50) == ["openrgb", "-d", "0", "-m", "Dual Flashing", "-c", "ff0000", "-b", "80", "-s", "50"]
+assert G.rgb_args(r, "Off", "ff0000", 80, 50)[1:] == ["-d", "0", "-m", "Direct", "-c", "000000", "-b", "80", "-s", "50",
+                                                      "-d", "1", "-m", "Off", "-c", "ff0000", "-b", "80", "-s", "50"]
+try:
+    G.rgb_args(r[:1], "--server", "ff0000", 1, 1)
+    raise AssertionError("unknown mode accepted")
+except ValueError:
+    pass
 print("ok")
