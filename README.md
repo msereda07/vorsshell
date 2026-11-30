@@ -71,8 +71,8 @@ A place to park files, images, links and text and drag them out again later (fea
 
 System tab > Fans (feature "Fan control"). Every hwmon `pwmN` channel is listed with its fan RPM, PWM %, source
 temperature and state (Auto / Manual / Curve / Failsafe / Calibrating / error), plus the reason when nothing is controllable
-("Driver not loaded", "No write permission ..."). The GPU fan is not controllable (NVIDIA proprietary driver on Wayland);
-GPU temperature can still drive case fan curves.
+("Driver not loaded", "No write permission ..."). The GPU fan is set in the System tab's
+graphics card section (fixed % or auto, via NVML + pkexec); GPU temperature can also drive case fan curves.
 
 - **Profiles**: Auto (the board's own control), Silent, Balanced, Performance (CPU-temperature curves), Full speed, Custom
   (each fan's own mode). Switch from the System tab, the island Status page, the Command Bar (`> fan silent` etc.) or IPC.
@@ -140,6 +140,7 @@ Nothing is required beyond DMS and niri. A feature whose binary is missing is di
 | `wf-recorder` or `gpu-screen-recorder` | Screen recording |
 | `satty` or `swappy` | Screenshot annotation |
 | `speedtest-cli`, `nvidia-smi`, `ddcutil` | Speed test, NVIDIA GPU stats, DDC monitor control |
+| `openrgb` | GPU lighting (NixOS: `services.hardware.openrgb.enable = true;` runs the server that owns the i2c bus) |
 
 ## License
 

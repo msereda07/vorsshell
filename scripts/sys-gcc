@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""GPU tuning (NVML), GPU lighting (OpenRGB) and DDC/CI monitor control for the System tab's Control Center cards.
+
+  sys-gcc gpu                        JSON state of GPU 0 (no root needed)
+  sys-gcc gpu-set k=v ...            power=W (0 = default) core=MHz mem=MHz fan=PCT (-1 = auto); needs root (pkexec)
+  sys-gcc rgb                        JSON: GPU lighting devices from `openrgb --list-devices` (modes + active one)
+  sys-gcc rgb-set MODE RRGGBB BRI SPD  set every GPU device (MODE = one of its modes, or Off); BRI/SPD 0-100
+  sys-gcc ddc                        JSON: DDC/CI displays (ddcutil) with their supported controls, or EDID names + error
+  sys-gcc ddc-set DISPLAY CODE VAL   ddcutil setvcp
+"""
+import ctypes, glob, json, os, re, shlex, shutil, subprocess, sys
+
+NVML_LIBS = ["libnvidia-ml.so.1", "/run/opengl-driver/lib/libnvidia-ml.so.1"]   # pkexec clears LD_LIBRARY_PATH
+VENDORS = {0x1458: "Gigabyte", 0x1043: "ASUS", 0x1462: "MSI", 0x3842: "EVGA", 0x19DA: "Zotac", 0x10DE: "NVIDIA"}
+SLIDERS = ["10", "12", "87", "62"]          # brightness, contrast, sharpness, speaker volume
+CHOICES = ["60", "14", "dc"]                # input source, colour preset, display (picture) mode
+CAPS_CACHE = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "vorsshell-ddc-caps.json")
+
+u, i, byref = ctypes.c_uint, ctypes.c_int, ctypes.byref
+
+
+class PciInfo(ctypes.Structure):
+    _fields_ = [("busIdLegacy", ctypes.c_char * 16), ("domain", u), ("bus", u), ("device", u),
+                ("pciDeviceId", u), ("pciSubSystemId", u), ("busId", ctypes.c_char * 32)]
+
+
+class Nvml:
+    def __init__(self):
+        self.lib = None
+        for p in NVML_LIBS:
+            try:
+                lib = ctypes.CDLL(p)
+            except OSError:
+                continue
+            if lib.nvmlInit_v2() == 0:
+                self.lib = lib
+                break
+        if not self.lib:
+            raise RuntimeError("NVML not available (no NVIDIA driver)")
+        self.lib.nvmlErrorString.restype = ctypes.c_char_p
+        self.h = ctypes.c_void_p()
+        self.ck(self.lib.nvmlDeviceGetHandleByIndex_v2(0, byref(self.h)), "no GPU")
+
+    def ck(self, rc, what):
+        if rc:
+            raise RuntimeError("%s: %s" % (what, self.lib.nvmlErrorString(rc).decode()))
+
+    def call(self, fn, *ctypes_out, args=()):
+        """Call nvmlDevice<fn>(h, *args, *outs); return out values, or None if unsupported/failed."""
+        outs = [t() for t in ctypes_out]
+        rc = getattr(self.lib, "nvmlDevice" + fn)(self.h, *args, *[byref(o) for o in outs])
+        if rc:
+            return None
+        return [o.value for o in outs] if len(outs) > 1 else outs[0].value
+
+    def state(self):
+        name = ctypes.create_string_buffer(96)
+        self.lib.nvmlDeviceGetName(self.h, name, 96)
+        pci = PciInfo()
+        self.lib.nvmlDeviceGetPciInfo_v3(self.h, byref(pci))
+        lim = self.call("GetPowerManagementLimitConstraints", u, u) or [0, 0]
+        fans = []
+        for f in range(self.call("GetNumFans", u) or 0):
+            fans.append({"pct": self.call("GetFanSpeed_v2", u, args=(f,)), "target": self.call("GetTargetFanSpeed", u, args=(f,)),
+                         "manual": self.call("GetFanControlPolicy_v2", u, args=(f,)) == 1})
+        mm = self.call("GetMinMaxFanSpeed", u, u) or [0, 100]
+        core = self.call("GetGpcClkMinMaxVfOffset", i, i) or [0, 0]
+        mem = self.call("GetMemClkMinMaxVfOffset", i, i) or [0, 0]
+        return {
+            "name": name.value.decode(), "vendor": VENDORS.get(pci.pciSubSystemId & 0xFFFF, ""),
+            "subsys": "%08x" % pci.pciSubSystemId, "temp": self.call("GetTemperature", u, args=(0,)),
+            "power": {"cur": (self.call("GetPowerManagementLimit", u) or 0) / 1000, "def": (self.call("GetPowerManagementDefaultLimit", u) or 0) / 1000,
+                      "min": lim[0] / 1000, "max": lim[1] / 1000, "draw": (self.call("GetPowerUsage", u) or 0) / 1000},
+            "core": {"cur": self.call("GetGpcClkVfOffset", i), "min": core[0], "max": core[1]},
+            "mem": {"cur": self.call("GetMemClkVfOffset", i), "min": mem[0], "max": mem[1]},
+            "fans": fans, "fanMin": mm[0], "fanMax": mm[1],
+        }
+
+    def apply(self, want):
+        """want: parsed k=v ints; every value is clamped to what the driver reports (runs as root)."""
+        st, errs = self.state(), []
+
+        def do(rc, what):
+            if rc:
+                errs.append("%s: %s" % (what, self.lib.nvmlErrorString(rc).decode()))
+        if "power" in want:
+            w = want["power"] or st["power"]["def"]
+            w = max(st["power"]["min"], min(st["power"]["max"], w))
+            do(self.lib.nvmlDeviceSetPowerManagementLimit(self.h, u(int(w * 1000))), "power limit")
+        for k, fn in (("core", "nvmlDeviceSetGpcClkVfOffset"), ("mem", "nvmlDeviceSetMemClkVfOffset")):
+            if k in want:
+                v = max(st[k]["min"], min(st[k]["max"], want[k]))
+                do(getattr(self.lib, fn)(self.h, i(v)), k + " offset")
+        if "fan" in want:
+            for f in range(len(st["fans"])):
+                if want["fan"] < 0:
+                    do(self.lib.nvmlDeviceSetDefaultFanSpeed_v2(self.h, u(f)), "fan auto")
+                else:
+                    do(self.lib.nvmlDeviceSetFanSpeed_v2(self.h, u(f), u(max(st["fanMin"], min(st["fanMax"], want["fan"])))), "fan speed")
+        out = self.state()
+        if errs:
+            out["error"] = "; ".join(dict.fromkeys(errs))
+        return out
+
+
+def parse_kv(args):
+    want = {}
+    for a in args:
+        k, _, v = a.partition("=")
+        if k not in ("power", "core", "mem", "fan") or not re.fullmatch(r"-?\d+", v):
+            raise ValueError("bad argument %r" % a)
+        want[k] = int(v)
+    return want
+
+
+def run(cmd, timeout=20):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return p.stdout + ("\n" + p.stderr if p.returncode else "")
+
+
+# ---- GPU lighting: OpenRGB CLI. With `services.hardware.openrgb.enable` it is a client of the root server that owns i2c ----
+def parse_rgb_list(out):
+    """openrgb --list-devices -> [{index, name, type, modes, mode}]; mode is the [bracketed] active one."""
+    res = []
+    for line in out.splitlines():
+        m = re.match(r"(\d+): (.+)", line)
+        if m:
+            res.append({"index": int(m.group(1)), "name": m.group(2).strip(), "type": "", "modes": [], "mode": ""})
+            continue
+        k, _, v = line.strip().partition(":")
+        if not res or not line.startswith(" "):
+            continue
+        if k == "Type":
+            res[-1]["type"] = v.strip()
+        elif k == "Modes":
+            try:
+                toks = shlex.split(v)       # multi-word modes are 'quoted'
+            except ValueError:
+                toks = v.split()
+            for t in toks:
+                if t.startswith("[") and t.endswith("]"):
+                    t = res[-1]["mode"] = t[1:-1]
+                res[-1]["modes"].append(t)
+    return res
+
+
+def rgb_state():
+    if not shutil.which("openrgb"):
+        return {"error": "no-openrgb", "devices": []}
+    out = run(["openrgb", "--list-devices"], 60)
+    devs = [d for d in parse_rgb_list(out) if d["type"] == "GPU"]
+    return {"devices": devs} if devs else {"error": "no-devices", "devices": [], "detail": re.sub(r"<[^>]+>|\s+", " ", out).strip()[-300:]}
+
+
+def rgb_args(devs, mode, color, bri, spd):
+    """openrgb argv giving every device `mode`; "off" without a native Off mode = the first mode in black."""
+    args = ["openrgb"]
+    for d in devs:
+        m, c = {x.lower(): x for x in d["modes"]}.get(mode.lower()), color
+        if m is None and mode.lower() == "off" and d["modes"]:
+            m, c = d["modes"][0], "000000"
+        if m is None:
+            raise ValueError("%s has no mode %r" % (d["name"], mode))
+        args += ["-d", str(d["index"]), "-m", m, "-c", c, "-b", str(bri), "-s", str(spd)]
+    return args
+
+
+def rgb_set(mode, color, bri, spd):
+    st = rgb_state()
+    if not st["devices"]:
+        return st
+    out = run(rgb_args(st["devices"], mode, color, min(100, bri), min(100, spd)), 60)
+    st = rgb_state()
+    errs = [l.strip() for l in out.splitlines() if l.startswith(("Error", "Wrong", "Please"))]
+    if errs:
+        st["error"] = "; ".join(errs)
+    return st
+
+
+# ---- DDC/CI ----
+
+
+def parse_detect(out):
+    """ddcutil detect --terse -> [{display, model, id}] (invalid displays are skipped)."""
+    res, cur = [], None
+    for line in out.splitlines():
+        m = re.match(r"Display (\d+)", line)
+        if m:
+            cur = {"display": m.group(1), "model": "", "id": ""}
+            res.append(cur)
+        elif re.match(r"\S", line):
+            cur = None                      # "Invalid display" etc.
+        elif cur is not None and line.strip().startswith("Monitor:"):
+            cur["id"] = line.split(":", 1)[1].strip()          # MFG:MODEL:SERIAL
+            parts = cur["id"].split(":")
+            cur["model"] = " ".join(p for p in parts[:2] if p)
+    return res
+
+
+def parse_caps(out):
+    """ddcutil capabilities -> {code: {"name": str, "values": {hex: name}}} (codes lower-case hex)."""
+    feats, cur = {}, None
+    for line in out.splitlines():
+        m = re.match(r"\s*Feature: ([0-9A-Fa-f]{2}) \((.*)\)", line)
+        if m:
+            cur = feats.setdefault(m.group(1).lower(), {"name": m.group(2), "values": {}})
+            continue
+        m = re.match(r"\s+([0-9A-Fa-f]{2}): (.+)", line)
+        if m and cur is not None:
+            cur["values"][m.group(1).lower()] = m.group(2).strip()
+    return feats
+
+
+def parse_getvcp(out):
+    """ddcutil getvcp --terse -> {code: {"cur": int, "max": int}} for C / SNC lines."""
+    vals = {}
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) >= 4 and p[0] == "VCP" and p[2] == "C":
+            vals[p[1].lower()] = {"cur": int(p[3]), "max": int(p[4]) if len(p) > 4 else 100}
+        elif len(p) >= 4 and p[0] == "VCP" and p[2] in ("SNC", "CNC"):
+            vals[p[1].lower()] = {"cur": int(p[3].lstrip("x"), 16)}
+    return vals
+
+
+def edid_names():
+    names = []
+    for f in sorted(glob.glob("/sys/class/drm/card*-*/edid")):
+        try:
+            e = open(f, "rb").read()
+        except OSError:
+            continue
+        if len(e) < 128:
+            continue
+        m = (e[8] << 8) | e[9]
+        mfg = "".join(chr(((m >> s) & 31) + 64) for s in (10, 5, 0))
+        model = ""
+        for o in range(54, 126, 18):
+            d = e[o:o + 18]
+            if d[:3] == b"\0\0\0" and d[3] == 0xFC:
+                model = d[5:].split(b"\n")[0].decode(errors="replace").strip()
+        names.append({"output": f.split("/")[-2].split("-", 1)[1], "mfg": mfg, "model": model})
+    return names
+
+
+def ddc_state():
+    res = {"edid": edid_names(), "displays": []}
+    if not shutil.which("ddcutil"):
+        res["error"] = "no-ddcutil"
+        return res
+    det = run(["ddcutil", "detect", "--terse"])
+    disp = parse_detect(det)
+    if not disp:
+        res["error"] = "no-displays"
+        res["detail"] = det.strip()[-300:]
+        return res
+    try:
+        cache = json.load(open(CAPS_CACHE))
+    except (OSError, ValueError):
+        cache = {}
+    for d in disp:
+        n = d["display"]
+        caps = cache.get(d["id"]) or parse_caps(run(["ddcutil", "--display", n, "capabilities"]))
+        if caps and d["id"]:
+            cache[d["id"]] = caps
+        codes = [c for c in SLIDERS + CHOICES if c in caps]
+        vals = parse_getvcp(run(["ddcutil", "--display", n, "getvcp", "--terse"] + codes)) if codes else {}
+        d["sliders"] = [dict(code=c, name=caps[c]["name"], **vals[c]) for c in SLIDERS if c in vals]
+        d["choices"] = [{"code": c, "name": caps[c]["name"], "cur": vals[c]["cur"],
+                         "values": [{"v": int(k, 16), "name": v} for k, v in sorted(caps[c]["values"].items())]}
+                        for c in CHOICES if c in vals and caps[c]["values"]]
+        res["displays"].append(d)
+    try:
+        with open(CAPS_CACHE, "w") as f:
+            json.dump(cache, f)
+    except OSError:
+        pass
+    return res
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    try:
+        if cmd == "gpu":
+            out = Nvml().state()
+        elif cmd == "gpu-set":
+            out = Nvml().apply(parse_kv(argv[2:]))
+        elif cmd == "rgb":
+            out = rgb_state()
+        elif cmd == "rgb-set" and len(argv) == 6 and re.fullmatch(r"[0-9a-fA-F]{6}", argv[3]) and argv[4].isdigit() and argv[5].isdigit():
+            out = rgb_set(argv[2], argv[3], int(argv[4]), int(argv[5]))
+        elif cmd == "ddc":
+            out = ddc_state()
+        elif cmd == "ddc-set" and len(argv) == 5 and argv[2].isdigit() and re.fullmatch(r"[0-9a-fA-F]{2}", argv[3]) and argv[4].isdigit():
+            r = subprocess.run(["ddcutil", "--display", argv[2], "setvcp", argv[3], argv[4]], capture_output=True, text=True, timeout=20)
+            out = {"ok": r.returncode == 0, "error": (r.stderr or r.stdout).strip()[-300:] if r.returncode else ""}
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    except Exception as e:      # one JSON line either way: the daemon shows the message
+        out = {"error": str(e)}
+    print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
