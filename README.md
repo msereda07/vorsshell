@@ -13,13 +13,13 @@ A native **Noctalia v5** plugin (`msereda07/vorsshell`) centered around live **A
 - **Control Center Embedded Suite (`msereda07/vorsshell:hub`)**:
   - Mounts as a single `[[control_center.extra_tabs]]` entry (`context = "embedded"`) and provides a **second thin vertical pill rail** matching Noctalia's compact sidebar with a bottom **Settings** gear button (`noctalia.openSettings()`):
     - **Agents** — live working sessions, needs-input alerts, Center Pill Light live preview studio, API usage/cost & plan limits.
-    - **Hardware** — live CPU/RAM/GPU/network/disk rings & sparklines, hwmon PWM **Fan Control** (profiles + per-fan manual % override via `sys-fanctl`), **NVIDIA GPU tuning** & **OpenRGB lighting** (`sys-gcc`), **Monitor DDC/CI**, and **Public IP / Speedtest**.
+    - **Hardware** — **Gaming Mode** one-click performance toggle (cooling profile, stop Docker containers/service, disable Umbriel & Noctalia animations + blur/shadows, DND, keep awake, hide desktop widgets, CPU governor, power profile, GPU RGB off, stop systemd services, close apps & custom hooks; restores previous state on exit), live CPU/RAM/GPU/network/disk rings & sparklines, hwmon PWM **Fan Control** (profiles + per-fan manual % override via `sys-fanctl`), **NVIDIA GPU tuning** & **OpenRGB lighting** (`sys-gcc`), **Monitor DDC/CI**, and **Public IP / Speedtest**.
     - **Sound** — master output/mic switchers & sliders (0–150% boost), plus **per-app volume mixer & PipeWire output routing** (`wpctl`, `pw-dump`, `pw-metadata`).
     - **Windows** — live **Umbriel** window switcher with real app icons, search filter, snap/region/floating/maximize/tabbed/monitor actions, and close/kill.
     - **Utilities** — **Keep Awake** timers (`systemd-inhibit`), **Night Light + Kelvin temperature slider**, **URL Cleaner** (manual & auto), **Clipboard auto-clear**, **Text Snippets**, Lock Screen, and Bluetooth-on-sleep.
     - **Shelf** — park files, links, and text; pin favorites; copy, open, reveal in file manager, **ZIP parked files** (`shelf-tool`), and share via **KDE Connect**.
     - **Tools** — **Capture / OCR / Color Pick / Screen Recording** (`gpu-screen-recorder`), **Media Tools** (`ffmpeg`), **Listening Ports** manager, **System Cleaner / Nix GC / Journal vacuum**, and **Packages**.
-- **Launcher Provider**: `/vs` in Noctalia's launcher for jumping straight to any VorsShell section, action, fan profile, or snippet.
+- **Launcher Provider**: `/vs` in Noctalia's launcher for jumping straight to any VorsShell section, toggling Gaming Mode, fan profiles, or snippets.
 
 ## Installation & Configuration
 
@@ -65,6 +65,11 @@ noctalia msg plugin msereda07/vorsshell:service all clear-previews
 noctalia msg plugin msereda07/vorsshell:service all demo-input VorsShell
 noctalia msg plugin msereda07/vorsshell:service all demo-input 0
 noctalia msg plugin msereda07/vorsshell:service all test-done "VorsShell"
+
+# Toggle Gaming Mode (or force on/off)
+noctalia msg plugin msereda07/vorsshell:service all gaming-toggle
+noctalia msg plugin msereda07/vorsshell:service all gaming-on
+noctalia msg plugin msereda07/vorsshell:service all gaming-off
 
 # Open VorsShell inside Noctalia Control Center
 noctalia msg panel-toggle control-center vorsshell

@@ -40,6 +40,7 @@ local visualsState: { [string]: any } = noctalia.state.get("agent_visuals") or {
 local usageState: { [string]: any }? = noctalia.state.get("agents_usage")
 local finishState: { [string]: any }? = noctalia.state.get("agent_finish")
 local awakeState: { [string]: any } = noctalia.state.get("keep_awake") or { active = false }
+local gamingState: { [string]: any } = noctalia.state.get("gaming_status") or { active = false, busy = false }
 
 local render
 
@@ -467,6 +468,8 @@ local function buildBody(now: number, count: number, inCount: number, finished: 
   -- ── Today stats + Quick Actions ──
   local cost, tok = todaySummary()
   local awakeOn = type(awakeState) == "table" and awakeState.active == true
+  local gamingOn = type(gamingState) == "table" and gamingState.active == true
+  local gamingBusy = type(gamingState) == "table" and gamingState.busy == true
   local curAnim = tostring(visualsState.animWorking or "wave_around")
   local anyPreview = liveState.demo == true or inputState.demo == true or visualsState.previewAnim == true or visualsState.previewColorMode == true
 
@@ -475,6 +478,19 @@ local function buildBody(now: number, count: number, inCount: number, finished: 
     gap = 6,
     align = "center",
   }, {
+    ui.button({
+      key = "menu-gaming-btn",
+      text = if gamingBusy then "Gaming…" elseif gamingOn then "Gaming On" else "Gaming",
+      glyph = "device-gamepad-2",
+      glyphSize = 13,
+      variant = if gamingOn then "primary" else "secondary",
+      controlSize = "sm",
+      flexGrow = 1,
+      enabled = not gamingBusy,
+      onClick = function()
+        common.sendServiceCmd("gaming_toggle")
+      end,
+    }),
     ui.button({
       key = "menu-awake-btn",
       text = if awakeOn then "Awake On" else "Keep Awake",
@@ -665,6 +681,15 @@ noctalia.state.watch("keep_awake", function(val)
   end
 end)
 
+noctalia.state.watch("gaming_status", function(val)
+  if type(val) == "table" then
+    gamingState = val
+    if isOpen then
+      render()
+    end
+  end
+end)
+
 function onOpen(_context)
   isOpen = true
   menuWaveSocket = noctalia.state.get("menu_wave_socket") or menuWaveSocket
@@ -674,6 +699,7 @@ function onOpen(_context)
   usageState = noctalia.state.get("agents_usage") or usageState
   finishState = noctalia.state.get("agent_finish")
   awakeState = noctalia.state.get("keep_awake") or awakeState
+  gamingState = noctalia.state.get("gaming_status") or gamingState
   panel.setWantsSecondTicks(true)
   render()
 end

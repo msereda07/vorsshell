@@ -23,6 +23,11 @@ local visualsState: { [string]: any } = noctalia.state.get("agent_visuals") or {
 }
 local usageState: { [string]: any }? = noctalia.state.get("agents_usage")
 local finishState: { [string]: any }? = noctalia.state.get("agent_finish")
+local gamingState: { [string]: any } = noctalia.state.get("gaming_status") or { active = false }
+
+local function isGamingActive(): boolean
+  return type(gamingState) == "table" and gamingState.active == true
+end
 
 local currentWidth: number = 112
 local targetWidth: number = 112
@@ -147,7 +152,7 @@ local function computeTargetWidth(cfg: { [string]: any }, count: number, inCount
   end
 
   if cfg.agentDisplay == "none" then
-    return cfg.idleWidth
+    return cfg.idleWidth + (if isGamingActive() then 20 else 0)
   end
 
   if inCount > 0 then
@@ -172,11 +177,14 @@ local function computeTargetWidth(cfg: { [string]: any }, count: number, inCount
     return common.clamp(math.max(cfg.activeWidth, 54 + dotsW + #lbl * 7.6 + clockExtra), cfg.activeWidth, 350)
   end
 
-  return cfg.idleWidth
+  return cfg.idleWidth + (if isGamingActive() then 20 else 0)
 end
 
 local function updateTooltip(count: number, inCount: number, finished: boolean)
   local rows = {}
+  if isGamingActive() then
+    table.insert(rows, { key = "Gaming Mode", value = "Active" })
+  end
   if finished and finishState ~= nil then
     table.insert(rows, { key = "Finished", value = tostring(finishState.message or "Done") })
   end
@@ -264,6 +272,14 @@ local function appendClockSuffix(children: { any }, cfg: { [string]: any }, useS
 end
 
 local function buildIdleOverlay(children: { any }, cfg: { [string]: any }, shadowed: boolean)
+  if isGamingActive() then
+    table.insert(children, ui.glyph({
+      key = "idle-gaming",
+      name = "device-gamepad-2",
+      size = 14,
+      color = "primary",
+    }))
+  end
   if cfg.showClock then
     table.insert(children, ui.label({
       key = "idle-clock",
@@ -537,6 +553,13 @@ end)
 noctalia.state.watch("agent_finish", function(val)
   finishState = val
   renderPill()
+end)
+
+noctalia.state.watch("gaming_status", function(val)
+  if type(val) == "table" then
+    gamingState = val
+    renderPill()
+  end
 end)
 
 -- `noctalia msg plugin msereda07/vorsshell:service all menu` (e.g. from a keybind) lands here so

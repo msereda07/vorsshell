@@ -1,0 +1,830 @@
+#!/usr/bin/env python3
+"""OS, compositor (Umbriel / niri), and Noctalia Gaming Mode helper for VorsShell.
+
+  sys-gaming [--state PATH] [--python PATH] status
+  sys-gaming [...] enter <plan-json>
+  sys-gaming [...] leave [opts-json]
+  sys-gaming root-enter <root-plan-json>     (internal, invoked through pkexec)
+  sys-gaming root-leave <root-state-json>    (internal, invoked through pkexec)
+
+Non-root actions (Docker containers, Umbriel runtime config overrides for animations/blur/shadows,
+Noctalia shell animations, Noctalia DND & desktop widgets, powerprofilesctl, user systemd units,
+closing background apps, custom user hooks) run without elevation. Root-only actions (stopping
+docker.socket/docker.service, system systemd units, non-writable cpufreq scaling_governor) are
+batched into a single pkexec invocation.
+State is stored in $XDG_RUNTIME_DIR/vorsshell-gaming.json (cleared automatically on reboot).
+"""
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+SCRIPT_PATH = os.path.abspath(__file__)
+CPU_ROOT = "/sys/devices/system/cpu"
+
+UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}$")
+GOV_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+CPU_RE = re.compile(r"^cpu[0-9]+$")
+DOCKER_UNITS = ("docker.socket", "docker.service")
+PROTECTED_APPS = {"noctalia", "dev.duxlabs.shell", "umbriel", "niri"}
+
+
+def default_paths():
+    rundir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    return {
+        "state": os.path.join(rundir, "vorsshell-gaming.json"),
+        "python": sys.executable or "python3",
+    }
+
+
+def run_cmd(cmd, timeout=30):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except FileNotFoundError:
+        return 127, "", "command not found: " + cmd[0]
+    except subprocess.TimeoutExpired:
+        return 124, "", "timed out: " + cmd[0]
+    except OSError as e:
+        return 1, "", str(e)
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_json_atomic(path, data):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp." + str(os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def remove_file(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+# ---- parsers & capability helpers ----
+def parse_bool_line(out):
+    s = (out or "").strip().lower()
+    if s in ("true", "on", "1", "yes"):
+        return True
+    if s in ("false", "off", "0", "no"):
+        return False
+    return None
+
+
+def parse_power_profiles(out):
+    """Parse `powerprofilesctl list` -> (available_list, current_or_empty)."""
+    avail, cur = [], ""
+    for line in out.splitlines():
+        m = re.match(r"^\s*(\*?)\s*([a-z0-9_-]+):\s*$", line)
+        if m:
+            name = m.group(2)
+            avail.append(name)
+            if m.group(1) == "*":
+                cur = name
+    return avail, cur
+
+
+def parse_docker_ps(out):
+    """Parse `docker ps --format '{{.ID}}\t{{.Names}}'` -> [{id, name}]."""
+    res = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split("\t", 1)
+        cid = parts[0].strip()
+        if cid:
+            res.append({"id": cid, "name": parts[1].strip() if len(parts) > 1 else cid})
+    return res
+
+
+def parse_csv(raw):
+    if isinstance(raw, str):
+        return [x.strip() for x in re.split(r"[\s,]+", raw) if x.strip()]
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return []
+
+
+def parse_service_specs(raw):
+    """Normalize string or list of service specs into [(scope_or_auto, unit_name)]."""
+    out = []
+    for item in parse_csv(raw):
+        scope, name = "auto", item
+        if item.startswith("user:"):
+            scope, name = "user", item[5:]
+        elif item.startswith("system:"):
+            scope, name = "system", item[7:]
+        if UNIT_RE.match(name):
+            out.append((scope, name))
+    return out
+
+
+def cpufreq_paths(cpu_root=None):
+    base = cpu_root or CPU_ROOT
+    paths = sorted(glob.glob(os.path.join(base, "cpu[0-9]*", "cpufreq", "scaling_governor")))
+    return [p for p in paths if CPU_RE.match(os.path.basename(os.path.dirname(os.path.dirname(p))))]
+
+
+def cpufreq_info(cpu_root=None):
+    base = cpu_root or CPU_ROOT
+    paths = cpufreq_paths(base)
+    if not paths:
+        return {"available": [], "current": "", "writable": False, "perCpu": {}}
+    avail = []
+    avail_path = os.path.join(os.path.dirname(paths[0]), "scaling_available_governors")
+    try:
+        with open(avail_path) as f:
+            avail = f.read().split()
+    except OSError:
+        pass
+    per_cpu = {}
+    for p in paths:
+        cpu = os.path.basename(os.path.dirname(os.path.dirname(p)))
+        try:
+            with open(p) as f:
+                per_cpu[cpu] = f.read().strip()
+        except OSError:
+            pass
+    cur = next(iter(per_cpu.values()), "")
+    writable = all(os.access(p, os.W_OK) for p in paths)
+    return {"available": avail, "current": cur, "writable": writable, "perCpu": per_cpu}
+
+
+def unit_active(unit, user=False):
+    cmd = ["systemctl"] + (["--user"] if user else []) + ["is-active", "--quiet", "--", unit]
+    rc, _, _ = run_cmd(cmd, timeout=5)
+    return rc == 0
+
+
+def umbriel_get(key):
+    if not shutil.which("umbriel"):
+        return None
+    rc, out, _ = run_cmd(["umbriel", "config", "get", key], timeout=4)
+    if rc != 0:
+        return None
+    return parse_bool_line(out)
+
+
+def noctalia_get_bool(args):
+    if not shutil.which("noctalia"):
+        return None
+    rc, out, _ = run_cmd(["noctalia", "msg"] + args, timeout=4)
+    if rc != 0:
+        return None
+    return parse_bool_line(out)
+
+
+def detect_caps(cpu_root=None):
+    umb_anim = umbriel_get("animation.enabled")
+    umb_ok = umb_anim is not None
+    umb_blur = umbriel_get("appearance.blur.enabled") if umb_ok else None
+    umb_shadow = umbriel_get("appearance.shadow.enabled") if umb_ok else None
+
+    noc_anim = noctalia_get_bool(["config-get", "shell.animation.enabled"])
+    noc_dnd = noctalia_get_bool(["notification-dnd-status"])
+    noc_ok = (noc_anim is not None) or (noc_dnd is not None)
+
+    compositor = "umbriel" if umb_ok else ("niri" if shutil.which("niri") else "unknown")
+
+    docker_bin = shutil.which("docker") is not None
+    docker_containers_ok = False
+    docker_running = 0
+    if docker_bin:
+        rc, out, _ = run_cmd(["docker", "ps", "--format", "{{.ID}}\t{{.Names}}"], timeout=5)
+        if rc == 0:
+            docker_containers_ok = True
+            docker_running = len(parse_docker_ps(out))
+    systemctl_bin = shutil.which("systemctl") is not None
+    docker_svc = systemctl_bin and any(unit_active(u, user=False) for u in DOCKER_UNITS)
+
+    pp_bin = shutil.which("powerprofilesctl") is not None
+    pp_avail, pp_cur = [], ""
+    if pp_bin:
+        rc, out, _ = run_cmd(["powerprofilesctl", "list"], timeout=5)
+        if rc == 0:
+            pp_avail, pp_cur = parse_power_profiles(out)
+        if not pp_cur:
+            rc, out, _ = run_cmd(["powerprofilesctl", "get"], timeout=5)
+            if rc == 0:
+                pp_cur = out.strip()
+
+    cpu = cpufreq_info(cpu_root)
+    return {
+        "compositor": compositor,
+        "umbriel": {
+            "available": umb_ok,
+            "animationEnabled": umb_anim,
+            "blurEnabled": umb_blur,
+            "shadowEnabled": umb_shadow,
+        },
+        "noctalia": {
+            "available": noc_ok,
+            "animationEnabled": noc_anim,
+            "dnd": noc_dnd,
+        },
+        "docker": {
+            "installed": docker_bin,
+            "canContainers": docker_containers_ok,
+            "runningContainers": docker_running,
+            "serviceActive": docker_svc,
+        },
+        "powerProfiles": {
+            "installed": pp_bin,
+            "available": pp_avail,
+            "current": pp_cur,
+        },
+        "cpuGovernor": {
+            "available": cpu["available"],
+            "current": cpu["current"],
+            "writable": cpu["writable"],
+        },
+        "pkexec": shutil.which("pkexec") is not None,
+    }
+
+
+def close_matching_apps(raw_apps):
+    targets = {x.lower() for x in parse_csv(raw_apps)} - PROTECTED_APPS
+    if not targets:
+        return [], []
+    closed_apps, warnings = [], []
+
+    if shutil.which("umbriel"):
+        rc, out, err = run_cmd(["umbriel", "windows", "--json"], timeout=6)
+        if rc == 0:
+            try:
+                wins = json.loads(out)
+            except ValueError:
+                wins = []
+            for w in wins if isinstance(wins, list) else []:
+                aid = str(w.get("app_id") or "")
+                wid = str(w.get("id") or "")
+                if aid and wid and aid.lower() in targets:
+                    rc2, _, _ = run_cmd(["umbriel", "msg", "window-close", wid], timeout=4)
+                    if rc2 == 0 and aid not in closed_apps:
+                        closed_apps.append(aid)
+            return closed_apps, warnings
+        warnings.append("Close apps: umbriel windows failed: " + err.strip())
+        return closed_apps, warnings
+
+    if shutil.which("niri"):
+        rc, out, err = run_cmd(["niri", "msg", "--json", "windows"], timeout=6)
+        if rc == 0:
+            try:
+                wins = json.loads(out)
+            except ValueError:
+                wins = []
+            for w in wins if isinstance(wins, list) else []:
+                aid = str(w.get("app_id") or "")
+                wid = w.get("id")
+                if aid and wid is not None and aid.lower() in targets:
+                    rc2, _, _ = run_cmd(["niri", "msg", "action", "close-window", "--id", str(wid)], timeout=4)
+                    if rc2 == 0 and aid not in closed_apps:
+                        closed_apps.append(aid)
+            return closed_apps, warnings
+        warnings.append("Close apps: niri windows failed: " + err.strip())
+    return closed_apps, warnings
+
+
+# ---- root actions (also callable directly when user has permissions) ----
+def write_governors(gov_map, cpu_root=None):
+    base = cpu_root or CPU_ROOT
+    info = cpufreq_info(base)
+    avail = set(info["available"])
+    applied, errs = 0, []
+    for cpu, gov in sorted(gov_map.items()):
+        if not CPU_RE.match(cpu) or not GOV_RE.match(gov):
+            errs.append("invalid governor spec: %s=%s" % (cpu, gov))
+            continue
+        if avail and gov not in avail:
+            errs.append("governor %r not available" % gov)
+            continue
+        p = os.path.join(base, cpu, "cpufreq", "scaling_governor")
+        try:
+            with open(p, "w") as f:
+                f.write(gov + "\n")
+            applied += 1
+        except OSError as e:
+            errs.append("%s: %s" % (cpu, e.strerror or e))
+    return applied, errs
+
+
+def do_root_enter(payload, cpu_root=None):
+    """Execute privileged enter actions. Strict allowlist validation on every field."""
+    res = {"dockerUnits": [], "services": [], "governor": False, "errors": []}
+
+    docker_units = [u for u in (payload.get("dockerUnits") or []) if u in DOCKER_UNITS]
+    if docker_units:
+        # Stop socket first so probing /var/run/docker.sock does not immediately restart docker.service.
+        ordered = [u for u in DOCKER_UNITS if u in docker_units]
+        rc, _, err = run_cmd(["systemctl", "stop", "--"] + ordered, timeout=45)
+        if rc == 0:
+            res["dockerUnits"] = ordered
+        else:
+            res["errors"].append("docker service stop failed: " + err.strip())
+
+    sys_units = [u for u in (payload.get("services") or []) if isinstance(u, str) and UNIT_RE.match(u)]
+    for u in sys_units:
+        rc, _, err = run_cmd(["systemctl", "stop", "--", u], timeout=30)
+        if rc == 0:
+            res["services"].append(u)
+        else:
+            res["errors"].append("stop %s: %s" % (u, err.strip()))
+
+    gov = payload.get("governor")
+    if isinstance(gov, str) and GOV_RE.match(gov):
+        info = cpufreq_info(cpu_root)
+        if info["perCpu"]:
+            applied, errs = write_governors({c: gov for c in info["perCpu"]}, cpu_root)
+            res["governor"] = applied > 0
+            res["errors"].extend(errs)
+        else:
+            res["errors"].append("no cpufreq scaling_governor found")
+
+    return res
+
+
+def do_root_leave(payload, cpu_root=None):
+    """Execute privileged leave/restore actions."""
+    res = {"dockerUnits": [], "services": [], "governor": False, "errors": []}
+
+    docker_units = [u for u in (payload.get("dockerUnits") or []) if u in DOCKER_UNITS]
+    if docker_units:
+        ordered = [u for u in DOCKER_UNITS if u in docker_units]
+        rc, _, err = run_cmd(["systemctl", "start", "--"] + ordered, timeout=45)
+        if rc == 0:
+            res["dockerUnits"] = ordered
+        else:
+            res["errors"].append("docker service start failed: " + err.strip())
+
+    sys_units = [u for u in (payload.get("services") or []) if isinstance(u, str) and UNIT_RE.match(u)]
+    for u in sys_units:
+        rc, _, err = run_cmd(["systemctl", "start", "--", u], timeout=30)
+        if rc == 0:
+            res["services"].append(u)
+        else:
+            res["errors"].append("start %s: %s" % (u, err.strip()))
+
+    gov_map = payload.get("governors")
+    if isinstance(gov_map, dict) and gov_map:
+        clean = {k: v for k, v in gov_map.items() if isinstance(k, str) and isinstance(v, str) and CPU_RE.match(k) and GOV_RE.match(v)}
+        applied, errs = write_governors(clean, cpu_root)
+        res["governor"] = applied > 0
+        res["errors"].extend(errs)
+
+    return res
+
+
+def invoke_pkexec(python_path, subcmd, payload):
+    cmd = ["pkexec", python_path, "-I", SCRIPT_PATH, subcmd, json.dumps(payload, separators=(",", ":"))]
+    rc, out, err = run_cmd(cmd, timeout=90)
+    if rc in (126, 127):
+        return None, "pkexec authorization was cancelled"
+    if rc != 0:
+        return None, (err or out).strip() or ("pkexec failed (%d)" % rc)
+    try:
+        return json.loads(out.strip().splitlines()[-1]), ""
+    except (ValueError, IndexError):
+        return None, "invalid response from elevated helper"
+
+
+# ---- high-level commands ----
+def cmd_status(paths, cpu_root=None):
+    st = read_json(paths["state"])
+    active = bool(st and st.get("active") is True)
+    return {
+        "ok": True,
+        "active": active,
+        "state": st if active else {},
+        "warnings": [],
+        "caps": detect_caps(cpu_root),
+    }
+
+
+def cmd_enter(paths, plan, cpu_root=None):
+    existing = read_json(paths["state"])
+    if existing and existing.get("active") is True:
+        return {
+            "ok": True,
+            "active": True,
+            "alreadyActive": True,
+            "state": existing,
+            "applied": [],
+            "warnings": [],
+            "caps": detect_caps(cpu_root),
+        }
+
+    state = {
+        "active": True,
+        "enteredAt": int(time.time()),
+        "docker": {},
+        "umbrielUnset": [],
+        "noctalia": {},
+        "powerProfile": {},
+        "cpuGovernor": {},
+        "services": {"user": [], "system": []},
+        "service": plan.get("service") if isinstance(plan.get("service"), dict) else {},
+    }
+    applied, warnings = [], []
+    root_plan = {}
+
+    # 1. Stop animations (Umbriel runtime override + Noctalia shell animation)
+    if plan.get("stopAnimations"):
+        anim_done = []
+        u_anim = umbriel_get("animation.enabled")
+        if u_anim is True:
+            rc, _, err = run_cmd(["umbriel", "config", "set", "animation.enabled", "false"], timeout=5)
+            if rc == 0:
+                state["umbrielUnset"].append("animation.enabled")
+                anim_done.append("Umbriel")
+            else:
+                warnings.append("Umbriel animations: " + err.strip())
+        elif u_anim is False:
+            anim_done.append("Umbriel (already off)")
+
+        n_anim = noctalia_get_bool(["config-get", "shell.animation.enabled"])
+        if n_anim is True:
+            rc, _, err = run_cmd(["noctalia", "msg", "config-set", "shell.animation.enabled", "false"], timeout=5)
+            if rc == 0:
+                state["noctalia"]["shellAnimPrev"] = True
+                anim_done.append("Noctalia")
+            else:
+                warnings.append("Noctalia animations: " + err.strip())
+        elif n_anim is False:
+            anim_done.append("Noctalia (already off)")
+
+        if anim_done:
+            applied.append("Animations off (" + ", ".join(anim_done) + ")")
+
+    # 2. Disable compositor blur & shadows (Umbriel runtime overrides)
+    if plan.get("disableBlur"):
+        fx_done = []
+        for key, label in (("appearance.blur.enabled", "blur"), ("appearance.shadow.enabled", "shadows")):
+            cur = umbriel_get(key)
+            if cur is True:
+                rc, _, err = run_cmd(["umbriel", "config", "set", key, "false"], timeout=5)
+                if rc == 0:
+                    state["umbrielUnset"].append(key)
+                    fx_done.append(label)
+                else:
+                    warnings.append("Umbriel %s: %s" % (label, err.strip()))
+        if fx_done:
+            applied.append("Disabled " + " & ".join(fx_done))
+
+    # 3. Noctalia Do Not Disturb
+    if plan.get("dnd"):
+        cur_dnd = noctalia_get_bool(["notification-dnd-status"])
+        if cur_dnd is False:
+            rc, _, err = run_cmd(["noctalia", "msg", "notification-dnd-set", "on"], timeout=5)
+            if rc == 0:
+                state["noctalia"]["dndPrev"] = False
+                applied.append("DND: on")
+            else:
+                warnings.append("DND: " + err.strip())
+        elif cur_dnd is True:
+            applied.append("DND: already on")
+
+    # 4. Hide Noctalia desktop widgets (runtime-only)
+    if plan.get("hideDesktopWidgets") and shutil.which("noctalia"):
+        rc, _, err = run_cmd(["noctalia", "msg", "desktop-widgets-hide"], timeout=5)
+        if rc == 0:
+            state["noctalia"]["desktopWidgetsHidden"] = True
+            applied.append("Desktop widgets: hidden")
+        else:
+            warnings.append("Desktop widgets: " + err.strip())
+
+    # 5. Docker
+    docker_mode = plan.get("docker") or "off"
+    if docker_mode == "containers":
+        if not shutil.which("docker"):
+            warnings.append("Docker: docker CLI not found")
+        else:
+            rc, out, err = run_cmd(["docker", "ps", "--format", "{{.ID}}\t{{.Names}}"], timeout=10)
+            if rc != 0:
+                warnings.append("Docker: " + ((err or out).strip().splitlines()[-1] if (err or out).strip() else "cannot query containers"))
+            else:
+                running = parse_docker_ps(out)
+                if running:
+                    ids = [c["id"] for c in running]
+                    rc2, _, err2 = run_cmd(["docker", "stop"] + ids, timeout=60)
+                    if rc2 == 0:
+                        state["docker"] = {"mode": "containers", "containers": running}
+                        applied.append("Docker: stopped %d container%s" % (len(running), "" if len(running) == 1 else "s"))
+                    else:
+                        warnings.append("Docker stop failed: " + err2.strip())
+                else:
+                    applied.append("Docker: no running containers")
+    elif docker_mode == "service":
+        if not shutil.which("systemctl"):
+            warnings.append("Docker service: systemctl not found")
+        else:
+            active_units = [u for u in DOCKER_UNITS if unit_active(u, user=False)]
+            if active_units:
+                root_plan["dockerUnits"] = active_units
+            else:
+                applied.append("Docker service: already stopped")
+
+    # 6. Power profile (powerprofilesctl)
+    pp_want = str(plan.get("powerProfile") or "").strip()
+    if pp_want:
+        if not shutil.which("powerprofilesctl"):
+            warnings.append("Power profile: powerprofilesctl not found")
+        else:
+            rc, out, _ = run_cmd(["powerprofilesctl", "list"], timeout=5)
+            avail, cur = parse_power_profiles(out) if rc == 0 else ([], "")
+            if not cur:
+                rcg, outg, _ = run_cmd(["powerprofilesctl", "get"], timeout=5)
+                if rcg == 0:
+                    cur = outg.strip()
+            if avail and pp_want not in avail:
+                warnings.append("Power profile: '%s' unavailable on this hardware (have: %s)" % (pp_want, ", ".join(avail)))
+            elif cur == pp_want:
+                applied.append("Power profile: already " + pp_want)
+            else:
+                rcs, _, errs = run_cmd(["powerprofilesctl", "set", pp_want], timeout=10)
+                if rcs == 0:
+                    state["powerProfile"] = {"prev": cur, "set": pp_want}
+                    applied.append("Power profile: " + pp_want)
+                else:
+                    warnings.append("Power profile: " + errs.strip())
+
+    # 7. Custom systemd services
+    sys_units_to_stop = []
+    for scope, unit in parse_service_specs(plan.get("stopServices")):
+        if scope in ("user", "auto") and unit_active(unit, user=True):
+            rc, _, err = run_cmd(["systemctl", "--user", "stop", "--", unit], timeout=30)
+            if rc == 0:
+                state["services"]["user"].append(unit)
+                applied.append("Service stopped: " + unit)
+            else:
+                warnings.append("Service %s: %s" % (unit, err.strip()))
+        elif scope in ("system", "auto") and unit_active(unit, user=False):
+            sys_units_to_stop.append(unit)
+    if sys_units_to_stop:
+        root_plan["services"] = sys_units_to_stop
+
+    # 8. CPU governor
+    gov_want = str(plan.get("cpuGovernor") or "").strip()
+    gov_prev = {}
+    if gov_want:
+        cpu = cpufreq_info(cpu_root)
+        if not cpu["perCpu"]:
+            warnings.append("CPU governor: cpufreq not available")
+        elif cpu["available"] and gov_want not in cpu["available"]:
+            warnings.append("CPU governor: '%s' unavailable (have: %s)" % (gov_want, ", ".join(cpu["available"])))
+        elif all(v == gov_want for v in cpu["perCpu"].values()):
+            applied.append("CPU governor: already " + gov_want)
+        else:
+            gov_prev = cpu["perCpu"]
+            if cpu["writable"]:
+                n, errs = write_governors({c: gov_want for c in gov_prev}, cpu_root)
+                if n > 0:
+                    state["cpuGovernor"] = {"prev": gov_prev, "set": gov_want}
+                    applied.append("CPU governor: " + gov_want)
+                warnings.extend(errs)
+            else:
+                root_plan["governor"] = gov_want
+
+    # 9. Single batched pkexec call for any root actions
+    if root_plan:
+        if not shutil.which("pkexec"):
+            warnings.append("pkexec not found: skipped root actions (" + ", ".join(root_plan.keys()) + ")")
+        else:
+            rres, rerr = invoke_pkexec(paths["python"], "root-enter", root_plan)
+            if rerr:
+                warnings.append(rerr)
+            elif rres:
+                if rres.get("dockerUnits"):
+                    state["docker"] = {"mode": "service", "units": rres["dockerUnits"]}
+                    applied.append("Docker service: stopped")
+                if rres.get("services"):
+                    state["services"]["system"] = rres["services"]
+                    applied.append("Services stopped: " + ", ".join(rres["services"]))
+                if rres.get("governor") and gov_prev:
+                    state["cpuGovernor"] = {"prev": gov_prev, "set": gov_want}
+                    applied.append("CPU governor: " + gov_want)
+                warnings.extend(rres.get("errors") or [])
+
+    # 10. Close listed background apps (graceful close; not auto-restarted on exit)
+    closed_apps, close_warns = close_matching_apps(plan.get("closeApps"))
+    if closed_apps:
+        applied.append("Closed: " + ", ".join(closed_apps))
+    warnings.extend(close_warns)
+
+    # 11. Persist runtime state atomically
+    write_json_atomic(paths["state"], state)
+
+    # 12. User custom on-enable command (always unprivileged)
+    hook = str(plan.get("onEnableCmd") or "").strip()
+    if hook:
+        rc, _, err = run_cmd(["sh", "-c", hook], timeout=20)
+        if rc == 0:
+            applied.append("Custom enter hook ran")
+        else:
+            warnings.append("Custom enter hook failed (%d): %s" % (rc, err.strip()))
+
+    return {
+        "ok": True,
+        "active": True,
+        "state": state,
+        "applied": applied,
+        "warnings": warnings,
+        "caps": detect_caps(cpu_root),
+    }
+
+
+def cmd_leave(paths, opts=None, cpu_root=None):
+    opts = opts or {}
+    st = read_json(paths["state"])
+    if not st or st.get("active") is not True:
+        remove_file(paths["state"])
+        return {
+            "ok": True,
+            "active": False,
+            "service": {},
+            "restored": [],
+            "warnings": [],
+            "caps": detect_caps(cpu_root),
+        }
+
+    svc_snap = st.get("service") if isinstance(st.get("service"), dict) else {}
+    restored, warnings = [], []
+    root_plan = {}
+
+    # 1. Restore Umbriel runtime overrides
+    umb_unset = st.get("umbrielUnset") or []
+    if umb_unset and shutil.which("umbriel"):
+        u_restored = []
+        for key in umb_unset:
+            if isinstance(key, str) and key:
+                rc, _, err = run_cmd(["umbriel", "config", "unset", key], timeout=5)
+                if rc == 0:
+                    u_restored.append(key.split(".")[0] if key.startswith("animation") else key.split(".")[1])
+                else:
+                    warnings.append("Umbriel unset %s: %s" % (key, err.strip()))
+        if u_restored:
+            restored.append("Umbriel restored (" + ", ".join(u_restored) + ")")
+
+    # 2. Restore Noctalia runtime state
+    noc = st.get("noctalia") or {}
+    if noc.get("shellAnimPrev") is True and shutil.which("noctalia"):
+        rc, _, err = run_cmd(["noctalia", "msg", "config-set", "shell.animation.enabled", "true"], timeout=5)
+        if rc == 0:
+            restored.append("Noctalia animations: on")
+        else:
+            warnings.append("Noctalia animations restore: " + err.strip())
+    if noc.get("dndPrev") is False and shutil.which("noctalia"):
+        rc, _, err = run_cmd(["noctalia", "msg", "notification-dnd-set", "off"], timeout=5)
+        if rc == 0:
+            restored.append("DND: off")
+        else:
+            warnings.append("DND restore: " + err.strip())
+    if noc.get("desktopWidgetsHidden") is True and shutil.which("noctalia"):
+        rc, _, err = run_cmd(["noctalia", "msg", "desktop-widgets-show"], timeout=5)
+        if rc == 0:
+            restored.append("Desktop widgets: shown")
+        else:
+            warnings.append("Desktop widgets restore: " + err.strip())
+
+    # 3. Docker
+    dk = st.get("docker") or {}
+    if dk.get("mode") == "containers" and dk.get("containers"):
+        ids = [c["id"] for c in dk["containers"] if isinstance(c, dict) and c.get("id")]
+        if ids:
+            rc, _, err = run_cmd(["docker", "start"] + ids, timeout=60)
+            if rc == 0:
+                restored.append("Docker: restarted %d container%s" % (len(ids), "" if len(ids) == 1 else "s"))
+            else:
+                warnings.append("Docker start failed: " + err.strip())
+    elif dk.get("mode") == "service" and dk.get("units"):
+        root_plan["dockerUnits"] = dk["units"]
+
+    # 4. Power profile
+    pp = st.get("powerProfile") or {}
+    if pp.get("prev"):
+        rc, _, err = run_cmd(["powerprofilesctl", "set", pp["prev"]], timeout=10)
+        if rc == 0:
+            restored.append("Power profile: " + pp["prev"])
+        else:
+            warnings.append("Power profile restore failed: " + err.strip())
+
+    # 5. Services
+    svcs = st.get("services") or {}
+    for unit in svcs.get("user") or []:
+        if UNIT_RE.match(unit):
+            rc, _, err = run_cmd(["systemctl", "--user", "start", "--", unit], timeout=30)
+            if rc == 0:
+                restored.append("Service started: " + unit)
+            else:
+                warnings.append("Service %s restore: %s" % (unit, err.strip()))
+    if svcs.get("system"):
+        root_plan["services"] = svcs["system"]
+
+    # 6. CPU governor
+    cg = st.get("cpuGovernor") or {}
+    if isinstance(cg.get("prev"), dict) and cg["prev"]:
+        cpu = cpufreq_info(cpu_root)
+        if cpu["writable"]:
+            n, errs = write_governors(cg["prev"], cpu_root)
+            if n > 0:
+                restored.append("CPU governor: restored")
+            warnings.extend(errs)
+        else:
+            root_plan["governors"] = cg["prev"]
+
+    # 7. Single batched pkexec call for root restore actions
+    if root_plan:
+        if not shutil.which("pkexec"):
+            warnings.append("pkexec not found: could not restore root actions (" + ", ".join(root_plan.keys()) + ")")
+        else:
+            rres, rerr = invoke_pkexec(paths["python"], "root-leave", root_plan)
+            if rerr:
+                warnings.append(rerr + " (could not restore: " + ", ".join(root_plan.keys()) + ")")
+            elif rres:
+                if rres.get("dockerUnits"):
+                    restored.append("Docker service: started")
+                if rres.get("services"):
+                    restored.append("Services started: " + ", ".join(rres["services"]))
+                if rres.get("governor"):
+                    restored.append("CPU governor: restored")
+                warnings.extend(rres.get("errors") or [])
+
+    remove_file(paths["state"])
+
+    # 8. User custom on-disable command (always unprivileged)
+    hook = str(opts.get("onDisableCmd") or "").strip()
+    if hook:
+        rc, _, err = run_cmd(["sh", "-c", hook], timeout=20)
+        if rc == 0:
+            restored.append("Custom leave hook ran")
+        else:
+            warnings.append("Custom leave hook failed (%d): %s" % (rc, err.strip()))
+
+    return {
+        "ok": True,
+        "active": False,
+        "service": svc_snap,
+        "restored": restored,
+        "warnings": warnings,
+        "caps": detect_caps(cpu_root),
+    }
+
+
+def main(argv):
+    paths = default_paths()
+    i = 1
+    while i < len(argv) and argv[i].startswith("--"):
+        flag = argv[i]
+        if i + 1 >= len(argv):
+            break
+        val = argv[i + 1]
+        if flag == "--state":
+            paths["state"] = val
+        elif flag == "--python":
+            paths["python"] = val
+        else:
+            break
+        i += 2
+
+    cmd = argv[i] if i < len(argv) else ""
+    rest = argv[i + 1:]
+
+    try:
+        if cmd == "status":
+            out = cmd_status(paths)
+        elif cmd == "enter" and len(rest) == 1:
+            out = cmd_enter(paths, json.loads(rest[0]))
+        elif cmd == "leave":
+            opts = json.loads(rest[0]) if rest else {}
+            out = cmd_leave(paths, opts)
+        elif cmd == "root-enter" and len(rest) == 1:
+            out = do_root_enter(json.loads(rest[0]))
+        elif cmd == "root-leave" and len(rest) == 1:
+            out = do_root_leave(json.loads(rest[0]))
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    except Exception as e:
+        out = {"ok": False, "error": str(e)}
+    print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

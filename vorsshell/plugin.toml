@@ -335,6 +335,130 @@ label_key = "settings.ddc_control_enabled.label"
 description_key = "settings.ddc_control_enabled.description"
 default = true
 
+# ── Gaming Mode Settings ─────────────────────────────────────────────────────
+
+[[setting]]
+key = "gaming_fan_profile"
+type = "select"
+label_key = "settings.gaming_fan_profile.label"
+description_key = "settings.gaming_fan_profile.description"
+default = "performance"
+options = [
+  { value = "unchanged", label_key = "settings.gaming_fan_profile.options.unchanged" },
+  { value = "balanced", label_key = "settings.fan_profile.options.balanced" },
+  { value = "performance", label_key = "settings.fan_profile.options.performance" },
+  { value = "full", label_key = "settings.fan_profile.options.full" },
+]
+
+[[setting]]
+key = "gaming_docker"
+type = "select"
+label_key = "settings.gaming_docker.label"
+description_key = "settings.gaming_docker.description"
+default = "containers"
+options = [
+  { value = "off", label_key = "settings.gaming_docker.options.off" },
+  { value = "containers", label_key = "settings.gaming_docker.options.containers" },
+  { value = "service", label_key = "settings.gaming_docker.options.service" },
+]
+
+[[setting]]
+key = "gaming_stop_animations"
+type = "bool"
+label_key = "settings.gaming_stop_animations.label"
+description_key = "settings.gaming_stop_animations.description"
+default = true
+
+[[setting]]
+key = "gaming_disable_blur"
+type = "bool"
+label_key = "settings.gaming_disable_blur.label"
+description_key = "settings.gaming_disable_blur.description"
+default = true
+
+[[setting]]
+key = "gaming_dnd"
+type = "bool"
+label_key = "settings.gaming_dnd.label"
+description_key = "settings.gaming_dnd.description"
+default = true
+
+[[setting]]
+key = "gaming_keep_awake"
+type = "bool"
+label_key = "settings.gaming_keep_awake.label"
+description_key = "settings.gaming_keep_awake.description"
+default = true
+
+[[setting]]
+key = "gaming_hide_widgets"
+type = "bool"
+label_key = "settings.gaming_hide_widgets.label"
+description_key = "settings.gaming_hide_widgets.description"
+default = false
+
+[[setting]]
+key = "gaming_gpu_rgb_off"
+type = "bool"
+label_key = "settings.gaming_gpu_rgb_off.label"
+description_key = "settings.gaming_gpu_rgb_off.description"
+default = false
+
+[[setting]]
+key = "gaming_cpu_governor"
+type = "select"
+label_key = "settings.gaming_cpu_governor.label"
+description_key = "settings.gaming_cpu_governor.description"
+default = "unchanged"
+options = [
+  { value = "unchanged", label_key = "settings.gaming_cpu_governor.options.unchanged" },
+  { value = "performance", label_key = "settings.gaming_cpu_governor.options.performance" },
+]
+
+[[setting]]
+key = "gaming_power_profile"
+type = "select"
+label_key = "settings.gaming_power_profile.label"
+description_key = "settings.gaming_power_profile.description"
+default = "unchanged"
+options = [
+  { value = "unchanged", label_key = "settings.gaming_power_profile.options.unchanged" },
+  { value = "performance", label_key = "settings.gaming_power_profile.options.performance" },
+  { value = "balanced", label_key = "settings.gaming_power_profile.options.balanced" },
+]
+
+[[setting]]
+key = "gaming_stop_services"
+type = "string"
+label_key = "settings.gaming_stop_services.label"
+description_key = "settings.gaming_stop_services.description"
+default = ""
+advanced = true
+
+[[setting]]
+key = "gaming_close_apps"
+type = "string"
+label_key = "settings.gaming_close_apps.label"
+description_key = "settings.gaming_close_apps.description"
+default = ""
+advanced = true
+
+[[setting]]
+key = "gaming_on_enable_cmd"
+type = "string"
+label_key = "settings.gaming_on_enable_cmd.label"
+description_key = "settings.gaming_on_enable_cmd.description"
+default = ""
+advanced = true
+
+[[setting]]
+key = "gaming_on_disable_cmd"
+type = "string"
+label_key = "settings.gaming_on_disable_cmd.label"
+description_key = "settings.gaming_on_disable_cmd.description"
+default = ""
+advanced = true
+
 [[setting]]
 key = "sound_boost"
 type = "bool"

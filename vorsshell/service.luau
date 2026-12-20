@@ -58,6 +58,19 @@ local fanManualOverrides: { [string]: number } = {}
 local fanStatus: { [string]: any } = { available = false, profile = "auto", channels = {}, message = "Idle (BIOS Auto)" }
 local fanPidPath = dataDir .. "/fanctl.pid"
 
+local gamingPrefsPath = dataDir .. "/gaming-prefs.json"
+local gamingOverrides: { [string]: any } = {}
+local lastPluginGamingCfg: { [string]: any } = {}
+local gamingActive = false
+local gamingBusy = false
+local gamingState: { [string]: any } = {}
+local gamingCaps: { [string]: any } = {}
+local gamingApplied: { string } = {}
+local gamingWarnings: { string } = {}
+local gamingError = ""
+local gamingAwakePid: number? = nil
+local gamingPython = "python3"
+
 local shelfItems: { any } = {}
 
 local DEMO_FAMILIES_ORDER = { "antigravity", "claude", "codex", "opencode", "copilot", "default" }
@@ -120,6 +133,20 @@ local function readCfg()
     autoCleanUrl = noctalia.getConfig("auto_clean_url") == true,
     clipClearSec = common.clamp(tonumber(noctalia.getConfig("clipboard_autoclear_seconds")) or 0, 0, 600),
     btSleepOff = noctalia.getConfig("bluetooth_sleep_off") == true,
+    gamingFanProfile = tostring(if noctalia.getConfig("gaming_fan_profile") ~= nil then noctalia.getConfig("gaming_fan_profile") else "performance"),
+    gamingDocker = tostring(if noctalia.getConfig("gaming_docker") ~= nil then noctalia.getConfig("gaming_docker") else "containers"),
+    gamingStopAnimations = noctalia.getConfig("gaming_stop_animations") ~= false,
+    gamingDisableBlur = noctalia.getConfig("gaming_disable_blur") ~= false,
+    gamingDnd = noctalia.getConfig("gaming_dnd") ~= false,
+    gamingKeepAwake = noctalia.getConfig("gaming_keep_awake") ~= false,
+    gamingHideWidgets = noctalia.getConfig("gaming_hide_widgets") == true,
+    gamingGpuRgbOff = noctalia.getConfig("gaming_gpu_rgb_off") == true,
+    gamingCpuGovernor = tostring(noctalia.getConfig("gaming_cpu_governor") or "unchanged"),
+    gamingPowerProfile = tostring(noctalia.getConfig("gaming_power_profile") or "unchanged"),
+    gamingStopServices = tostring(noctalia.getConfig("gaming_stop_services") or ""),
+    gamingCloseApps = tostring(noctalia.getConfig("gaming_close_apps") or ""),
+    gamingOnEnableCmd = tostring(noctalia.getConfig("gaming_on_enable_cmd") or ""),
+    gamingOnDisableCmd = tostring(noctalia.getConfig("gaming_on_disable_cmd") or ""),
   }
 end
 
@@ -801,6 +828,376 @@ local function applyFanProfile(profile: string, keepManual: boolean?)
   end)
 end
 
+-- ── Gaming Mode controller (scripts/sys-gaming + fan profile + keep-awake) ───
+
+local GAMING_PREF_KEYS = {
+  "fanProfile",
+  "docker",
+  "stopAnimations",
+  "disableBlur",
+  "dnd",
+  "keepAwake",
+  "hideDesktopWidgets",
+  "gpuRgbOff",
+  "cpuGovernor",
+  "powerProfile",
+  "stopServices",
+  "closeApps",
+  "onEnableCmd",
+  "onDisableCmd",
+}
+
+local function pluginGamingPrefs(cfg: { [string]: any }): { [string]: any }
+  return {
+    fanProfile = cfg.gamingFanProfile,
+    docker = cfg.gamingDocker,
+    stopAnimations = cfg.gamingStopAnimations,
+    disableBlur = cfg.gamingDisableBlur,
+    dnd = cfg.gamingDnd,
+    keepAwake = cfg.gamingKeepAwake,
+    hideDesktopWidgets = cfg.gamingHideWidgets,
+    gpuRgbOff = cfg.gamingGpuRgbOff,
+    cpuGovernor = cfg.gamingCpuGovernor,
+    powerProfile = cfg.gamingPowerProfile,
+    stopServices = cfg.gamingStopServices,
+    closeApps = cfg.gamingCloseApps,
+    onEnableCmd = cfg.gamingOnEnableCmd,
+    onDisableCmd = cfg.gamingOnDisableCmd,
+  }
+end
+
+local function effectiveGamingPrefs(cfg: { [string]: any }?): { [string]: any }
+  local base = pluginGamingPrefs(cfg or readCfg())
+  local out = {}
+  for _, k in ipairs(GAMING_PREF_KEYS) do
+    if gamingOverrides[k] ~= nil then
+      out[k] = gamingOverrides[k]
+    else
+      out[k] = base[k]
+    end
+  end
+  return out
+end
+
+local function loadGamingPrefs()
+  lastPluginGamingCfg = pluginGamingPrefs(readCfg())
+  local raw = noctalia.readFile(gamingPrefsPath)
+  if raw ~= nil and raw ~= "" then
+    local decoded = noctalia.json.decode(raw)
+    if type(decoded) == "table" then
+      gamingOverrides = decoded
+    end
+  end
+end
+
+local function saveGamingPrefs()
+  local encoded = noctalia.json.encode(gamingOverrides)
+  if encoded ~= nil then
+    noctalia.writeFile(gamingPrefsPath, encoded)
+  end
+end
+
+local function publishGamingStatus()
+  noctalia.state.set("gaming_status", {
+    active = gamingActive,
+    busy = gamingBusy,
+    applied = gamingApplied,
+    warnings = gamingWarnings,
+    error = gamingError,
+    caps = gamingCaps,
+    state = gamingState,
+    prefs = effectiveGamingPrefs(),
+  })
+end
+
+local function stopGamingAwake()
+  if gamingAwakePid ~= nil then
+    noctalia.runAsync({ "kill", tostring(gamingAwakePid) })
+    gamingAwakePid = nil
+  end
+end
+
+local function startGamingAwake()
+  stopGamingAwake()
+  if not noctalia.commandExists("systemd-inhibit") then
+    return false
+  end
+  local cmd = "systemd-inhibit --what=idle:sleep --who=VorsShell --why='Gaming mode' sleep infinity & echo $!; wait"
+  noctalia.runStream(cmd, function(line)
+    local pid = tonumber(noctalia.string.trim(line))
+    if pid ~= nil and pid > 1 then
+      gamingAwakePid = pid
+    end
+  end)
+  return true
+end
+
+local function gamingSummaryFromState(st: { [string]: any }): { string }
+  if type(st) ~= "table" or st.active ~= true then
+    return {}
+  end
+  local out = {}
+  local svc = if type(st.service) == "table" then st.service else {}
+  if type(svc.fanProfile) == "string" and svc.fanProfile ~= "" then
+    table.insert(out, "Fans: " .. tostring(svc.fanSet or fanProfile))
+  end
+  if svc.keepAwake == true then
+    table.insert(out, "Keep awake: on")
+  end
+  if type(svc.rgbMode) == "string" and svc.rgbMode ~= "" then
+    table.insert(out, "GPU lighting: off")
+  end
+  local umb = if type(st.umbrielUnset) == "table" then st.umbrielUnset else {}
+  local noc = if type(st.noctalia) == "table" then st.noctalia else {}
+  if #umb > 0 or noc.shellAnimPrev == true then
+    table.insert(out, "Animations / effects: reduced")
+  end
+  if noc.dndPrev == false then
+    table.insert(out, "DND: on")
+  end
+  if noc.desktopWidgetsHidden == true then
+    table.insert(out, "Desktop widgets: hidden")
+  end
+  local dk = if type(st.docker) == "table" then st.docker else {}
+  if dk.mode == "containers" and type(dk.containers) == "table" and #dk.containers > 0 then
+    table.insert(out, string.format("Docker: %d container%s stopped", #dk.containers, if #dk.containers == 1 then "" else "s"))
+  elseif dk.mode == "service" and type(dk.units) == "table" and #dk.units > 0 then
+    table.insert(out, "Docker service: stopped")
+  end
+  if type(st.powerProfile) == "table" and st.powerProfile.set then
+    table.insert(out, "Power profile: " .. tostring(st.powerProfile.set))
+  end
+  if type(st.cpuGovernor) == "table" and st.cpuGovernor.set then
+    table.insert(out, "CPU governor: " .. tostring(st.cpuGovernor.set))
+  end
+  local sv = if type(st.services) == "table" then st.services else {}
+  local stoppedUnits = {}
+  for _, u in ipairs(sv.user or {}) do
+    table.insert(stoppedUnits, tostring(u))
+  end
+  for _, u in ipairs(sv.system or {}) do
+    table.insert(stoppedUnits, tostring(u))
+  end
+  if #stoppedUnits > 0 then
+    table.insert(out, "Services stopped: " .. table.concat(stoppedUnits, ", "))
+  end
+  return out
+end
+
+local function runGamingHelper(args: { string }, cb: (any, number) -> ())
+  local argv = { "python3", "-I", pluginDir .. "/scripts/sys-gaming", "--python", gamingPython }
+  for _, a in ipairs(args) do
+    table.insert(argv, a)
+  end
+  noctalia.runAsync(argv, function(res)
+    local parsed = nil
+    if type(res.stdout) == "string" and res.stdout ~= "" then
+      local lastLine = ""
+      for ln in string.gmatch(res.stdout, "[^\r\n]+") do
+        lastLine = ln
+      end
+      parsed = noctalia.json.decode(lastLine)
+    end
+    cb(parsed, tonumber(res.exitCode) or 1)
+  end, 120000)
+end
+
+local function refreshGamingStatus()
+  runGamingHelper({ "status" }, function(j, _code)
+    if type(j) ~= "table" or j.ok ~= true then
+      return
+    end
+    gamingActive = j.active == true
+    gamingState = if type(j.state) == "table" then j.state else {}
+    gamingCaps = if type(j.caps) == "table" then j.caps else {}
+    if gamingActive then
+      if #gamingApplied == 0 then
+        gamingApplied = gamingSummaryFromState(gamingState)
+      end
+      local svc = if type(gamingState.service) == "table" then gamingState.service else {}
+      if svc.keepAwake == true and gamingAwakePid == nil then
+        startGamingAwake()
+      end
+    else
+      gamingApplied = {}
+      stopGamingAwake()
+    end
+    publishGamingStatus()
+  end)
+end
+
+local function rollbackServiceGaming(snap: { [string]: any }?): { string }
+  local restored = {}
+  if type(snap) ~= "table" then
+    return restored
+  end
+  stopGamingAwake()
+  if snap.keepAwake == true then
+    table.insert(restored, "Keep awake: off")
+  end
+  if type(snap.fanProfile) == "string" and snap.fanProfile ~= "" then
+    applyFanProfile(snap.fanProfile, false)
+    table.insert(restored, "Fans: " .. snap.fanProfile)
+  end
+  if type(snap.rgbMode) == "string" and snap.rgbMode ~= "" then
+    local sysGcc = pluginDir .. "/scripts/sys-gcc"
+    noctalia.runAsync({ "python3", "-I", sysGcc, "rgb-set", snap.rgbMode, "0A84FF", "80", "50" }, function() end, 15000)
+    table.insert(restored, "GPU lighting: " .. snap.rgbMode)
+  end
+  return restored
+end
+
+local function gamingEnter()
+  if gamingBusy or gamingActive then
+    return
+  end
+  local cfg = readCfg()
+  local eff = effectiveGamingPrefs(cfg)
+
+  gamingBusy = true
+  gamingError = ""
+  gamingWarnings = {}
+  publishGamingStatus()
+
+  local svcSnap: { [string]: any } = {}
+  local svcApplied: { string } = {}
+  local svcWarnings: { string } = {}
+
+  -- 1. Cooling / fan profile
+  if type(eff.fanProfile) == "string" and eff.fanProfile ~= "" and eff.fanProfile ~= "unchanged" then
+    if not cfg.fanEnabled then
+      table.insert(svcWarnings, "Fans: fan control is disabled in settings")
+    elseif fanProfile ~= eff.fanProfile then
+      svcSnap.fanProfile = fanProfile
+      svcSnap.fanSet = eff.fanProfile
+      applyFanProfile(eff.fanProfile, false)
+      table.insert(svcApplied, "Fans: " .. eff.fanProfile)
+    else
+      table.insert(svcApplied, "Fans: already " .. eff.fanProfile)
+    end
+  end
+
+  -- 2. Keep awake (dedicated systemd-inhibit process)
+  if eff.keepAwake == true then
+    if startGamingAwake() then
+      svcSnap.keepAwake = true
+      table.insert(svcApplied, "Keep awake: on")
+    else
+      table.insert(svcWarnings, "Keep awake: systemd-inhibit not found")
+    end
+  end
+
+  local function runHelperEnter()
+    local plan = {
+      docker = tostring(eff.docker or "off"),
+      stopAnimations = eff.stopAnimations == true,
+      disableBlur = eff.disableBlur == true,
+      dnd = eff.dnd == true,
+      hideDesktopWidgets = eff.hideDesktopWidgets == true,
+      powerProfile = if tostring(eff.powerProfile or "") == "unchanged" then "" else tostring(eff.powerProfile or ""),
+      cpuGovernor = if tostring(eff.cpuGovernor or "") == "unchanged" then "" else tostring(eff.cpuGovernor or ""),
+      stopServices = tostring(eff.stopServices or ""),
+      closeApps = tostring(eff.closeApps or ""),
+      onEnableCmd = tostring(eff.onEnableCmd or ""),
+      service = svcSnap,
+    }
+    local encoded = noctalia.json.encode(plan) or "{}"
+    runGamingHelper({ "enter", encoded }, function(j, code)
+      gamingBusy = false
+      if type(j) ~= "table" or j.ok ~= true then
+        rollbackServiceGaming(svcSnap)
+        gamingError = if type(j) == "table" and j.error then tostring(j.error) else ("Gaming helper failed (" .. tostring(code) .. ")")
+        publishGamingStatus()
+        noctalia.notifyError("Gaming Mode", gamingError)
+        return
+      end
+      gamingActive = true
+      gamingState = if type(j.state) == "table" then j.state else {}
+      if type(j.caps) == "table" then
+        gamingCaps = j.caps
+      end
+      gamingApplied = {}
+      for _, s in ipairs(svcApplied) do
+        table.insert(gamingApplied, s)
+      end
+      for _, s in ipairs(j.applied or {}) do
+        table.insert(gamingApplied, tostring(s))
+      end
+      gamingWarnings = {}
+      for _, w in ipairs(svcWarnings) do
+        table.insert(gamingWarnings, w)
+      end
+      for _, w in ipairs(j.warnings or {}) do
+        table.insert(gamingWarnings, tostring(w))
+      end
+      gamingError = ""
+      publishGamingStatus()
+      noctalia.osd.show("device-gamepad-2", "Gaming Mode On")
+    end)
+  end
+
+  -- 3. Optional GPU RGB off (probe current mode before switching Off)
+  if eff.gpuRgbOff == true then
+    local sysGcc = pluginDir .. "/scripts/sys-gcc"
+    noctalia.runAsync({ "python3", "-I", sysGcc, "rgb" }, function(r)
+      if r.exitCode == 0 and r.stdout then
+        local d = noctalia.json.decode(r.stdout)
+        local dev = if type(d) == "table" and type(d.devices) == "table" then d.devices[1] else nil
+        local prevMode = if type(dev) == "table" then tostring(dev.mode or "") else ""
+        if prevMode ~= "" and string.lower(prevMode) ~= "off" then
+          svcSnap.rgbMode = prevMode
+          noctalia.runAsync({ "python3", "-I", sysGcc, "rgb-set", "Off", "000000", "0", "0" }, function() end, 15000)
+          table.insert(svcApplied, "GPU lighting: off")
+        end
+      end
+      runHelperEnter()
+    end, 8000)
+  else
+    runHelperEnter()
+  end
+end
+
+local function gamingLeave()
+  if gamingBusy or not gamingActive then
+    return
+  end
+  local eff = effectiveGamingPrefs()
+  local cachedSvc = if type(gamingState.service) == "table" then gamingState.service else {}
+  gamingBusy = true
+  gamingError = ""
+  publishGamingStatus()
+
+  local opts = noctalia.json.encode({ onDisableCmd = tostring(eff.onDisableCmd or "") }) or "{}"
+  runGamingHelper({ "leave", opts }, function(j, code)
+    gamingBusy = false
+    local snap = if type(j) == "table" and type(j.service) == "table" and next(j.service) ~= nil then j.service else cachedSvc
+    rollbackServiceGaming(snap)
+    gamingActive = false
+    gamingState = {}
+    if type(j) == "table" and type(j.caps) == "table" then
+      gamingCaps = j.caps
+    end
+    gamingApplied = {}
+    gamingWarnings = {}
+    if type(j) == "table" then
+      for _, w in ipairs(j.warnings or {}) do
+        table.insert(gamingWarnings, tostring(w))
+      end
+    end
+    gamingError = if type(j) ~= "table" or j.ok ~= true then (if type(j) == "table" and j.error then tostring(j.error) else ("Gaming helper failed (" .. tostring(code) .. ")")) else ""
+    publishGamingStatus()
+    noctalia.osd.show("device-gamepad-2", "Gaming Mode Off", { inactive = true })
+  end)
+end
+
+local function gamingToggle()
+  if gamingActive then
+    gamingLeave()
+  else
+    gamingEnter()
+  end
+end
+
 -- ── Command handler (shared by state channel + IPC) ──────────────────────────
 
 local function handleCommand(action: string, args: { [string]: any })
@@ -927,6 +1324,25 @@ local function handleCommand(action: string, args: { [string]: any })
     end
   elseif action == "fan_refresh" then
     probeFanStatus()
+  elseif action == "gaming_toggle" then
+    gamingToggle()
+  elseif action == "gaming_on" then
+    gamingEnter()
+  elseif action == "gaming_off" then
+    gamingLeave()
+  elseif action == "gaming_refresh" then
+    refreshGamingStatus()
+  elseif action == "gaming_set_pref" then
+    local k = tostring(args.key or "")
+    if k ~= "" then
+      gamingOverrides[k] = args.value
+      saveGamingPrefs()
+      publishGamingStatus()
+    end
+  elseif action == "gaming_reset_prefs" then
+    gamingOverrides = {}
+    saveGamingPrefs()
+    publishGamingStatus()
   elseif action == "shelf_add" then
     shelfAdd(args.value, args.kind)
   elseif action == "shelf_add_clipboard" then
@@ -1030,6 +1446,19 @@ function onConfigChanged()
   previewAnimWork = nil
   previewColorMode = nil
   menuGlowOverride = nil
+  local newPluginGaming = pluginGamingPrefs(cfg)
+  local ovChanged = false
+  for _, k in ipairs(GAMING_PREF_KEYS) do
+    if newPluginGaming[k] ~= lastPluginGamingCfg[k] and gamingOverrides[k] ~= nil then
+      gamingOverrides[k] = nil
+      ovChanged = true
+    end
+  end
+  lastPluginGamingCfg = newPluginGaming
+  if ovChanged then
+    saveGamingPrefs()
+  end
+  publishGamingStatus()
   publishLiveAndInput(cfg)
   writeWaveState()
   if cfg.fanProfileDefault ~= fanProfile and fanProfile == "auto" and cfg.fanProfileDefault ~= "auto" then
@@ -1109,6 +1538,15 @@ function onIpc(event, payload)
     end
   elseif event == "fan-profile" then
     handleCommand("fan_profile", { profile = payload or "auto" })
+  elseif event == "gaming-toggle" then
+    handleCommand("gaming_toggle", {})
+  elseif event == "gaming-on" then
+    handleCommand("gaming_on", {})
+  elseif event == "gaming-off" then
+    handleCommand("gaming_off", {})
+  elseif event == "gaming-status" then
+    handleCommand("gaming_refresh", {})
+    noctalia.osd.show("device-gamepad-2", if gamingActive then "Gaming Mode: On" else "Gaming Mode: Off", { inactive = not gamingActive })
   elseif event == "menu-glow" then
     local p = noctalia.string.trim(tostring(payload or ""))
     if p == "on" or p == "true" or p == "1" then
@@ -1136,6 +1574,7 @@ end
 
 function onExit(_signal, _reason)
   stopKeepAwake()
+  stopGamingAwake()
   stopFanHelper()
 end
 
@@ -1143,11 +1582,23 @@ end
 
 noctalia.setUpdateInterval(1000)
 loadShelf()
+loadGamingPrefs()
 publishKeepAwake()
+publishGamingStatus()
 local bootCfg = readCfg()
 publishLiveAndInput(bootCfg)
 ensureWaveCompanion()
 probeFanStatus()
+
+noctalia.runAsync({ "sh", "-c", 'readlink -f "$(command -v python3)"' }, function(res)
+  if res.exitCode == 0 and res.stdout then
+    local p = noctalia.string.trim(res.stdout)
+    if p ~= "" then
+      gamingPython = p
+    end
+  end
+  refreshGamingStatus()
+end, 4000)
 
 if bootCfg.agentsEnabled then
   pollAgentsFast()
