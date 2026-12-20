@@ -474,13 +474,27 @@ local function renderPill()
     }, overlayChildren))
   end
 
-  barWidget.render(ui.column({
+  -- Replace the default pill border with the animated outline while active; when the bar
+  -- capsule has no static border (`capsule_border_width = 0.0`), draw the idle border here
+  -- so it vanishes cleanly the moment an agent outline takes over.
+  local hasActiveOutline = (count > 0) or (inCount > 0) or finished
+  local barCapBorderW = tonumber(noctalia.getSetting("widget.vorsshell.capsule_border_width")) or 0
+  local showIdleBorder = (not hasActiveOutline) and (barCapBorderW <= 0)
+
+  local pillProps: { [string]: any } = {
     key = "pill",
     width = w,
     height = pillH,
+    radius = r,
     gap = 0,
     clip = true,
-  }, layers))
+  }
+  if showIdleBorder then
+    pillProps.border = "outline_variant"
+    pillProps.borderWidth = 1
+  end
+
+  barWidget.render(ui.column(pillProps, layers))
 
   updateTooltip(count, inCount, finished)
 end

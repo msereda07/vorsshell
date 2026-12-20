@@ -184,6 +184,11 @@ static inline float smoothstep(float e0, float e1, float x) {
   return t * t * (3.0f - 2.0f * t);
 }
 
+static inline float smootherstep(float e0, float e1, float x) {
+  float t = clampf((x - e0) / (e1 - e0), 0.0f, 1.0f);
+  return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+}
+
 static inline Rgb rgb_lerp(Rgb a, Rgb b, float t) {
   Rgb o = { lerpf(a.r, b.r, t), lerpf(a.g, b.g, t), lerpf(a.b, b.b, t) };
   return o;
@@ -302,9 +307,11 @@ static int init_surface_lut(Surface *sf) {
       int idx = y * W + x;
       sf->inward[idx] = inward;
       sf->perim[idx] = fmodf(arc / sf->perim_total + 1.0f, 1.0f);
+      /* C2-smooth corner weight: eases wave amplitude & centerline into clean circular arcs
+       * around pill end-caps and menu rounded corners without pinching or kinks. */
       sf->corner_w[idx] = is_capsule
-          ? smoothstep(Lx - 8.0f, Lx + 5.0f, ax)
-          : (smoothstep(-10.0f, 2.0f, qx) * smoothstep(-10.0f, 2.0f, qy));
+          ? smootherstep(Lx - 18.0f, Lx + 4.0f, ax)
+          : (smootherstep(-22.0f, 0.0f, qx) * smootherstep(-22.0f, 0.0f, qy));
       if (sf->outline_only && inward <= MENU_BORDER_BAND) {
         border_cnt++;
       }
@@ -727,20 +734,19 @@ static void eval_player_wave(
   const int na = player_wave_arcs(seg_count, color_mode, phase, P, arcs);
   if (n_cols < 1) n_cols = 1;
 
-  /* Geometry in buffer px (pill is 40px tall; menu has 14px outer padding around content). */
-  const float base_in = outline_only ? 5.2f : 6.2f;
-  /* The inner path around rounded corners/caps is shorter than the outer arclength we index by,
-   * so flatten the squiggle slightly on curves to keep the stroke clean. */
+  /* Geometry in buffer px: hug the outer pill/menu border so the wave replaces the default rim. */
+  const float base_in = lerpf(outline_only ? 3.5f : 4.0f, outline_only ? 2.2f : 2.5f, cap_w);
+  /* Smoothly flatten the squiggle around curved caps/corners so the stroke stays clean & unpinched. */
   const float amp = outline_only
-      ? (lerpf(1.75f, 2.25f, depth) * lerpf(1.0f, 0.45f, cap_w))
-      : (lerpf(2.05f, 2.55f, depth) * lerpf(1.0f, 0.58f, cap_w));
-  const float cycles = floorf(P / (outline_only ? 24.0f : 23.0f) + 0.5f); /* integer -> seamless at s = 0 */
+      ? (lerpf(1.45f, 1.75f, depth) * lerpf(1.0f, 0.14f, cap_w))
+      : (lerpf(1.55f, 1.85f, depth) * lerpf(1.0f, 0.18f, cap_w));
+  const float cycles = floorf(P / (outline_only ? 27.0f : 26.0f) + 0.5f); /* integer -> seamless at s = 0 */
   const float wavelen = P / fmaxf(cycles, 1.0f);
   const float kw = TAU_F / wavelen;
-  const float wphase = phase * 2.6f;                      /* crawl speed of the squiggle */
-  const float half_w = outline_only ? 1.45f : 1.55f;
+  const float wphase = phase * 2.5f;                      /* crawl speed of the squiggle */
+  const float half_w = outline_only ? 1.30f : 1.40f;
   const float gap = 5.5f;                                 /* track gap at each arc end */
-  const float thumb_ext = outline_only ? (amp + 1.45f) : (amp + 1.7f);
+  const float thumb_ext = outline_only ? (amp + 1.35f) : (amp + 1.45f);
 
   float best_core = 0.0f, best_halo = 0.0f, best_thumb = 0.0f, best_score = -1.0f;
   float min_gap = 1e9f, nearest_behind = 1e9f;
@@ -836,7 +842,7 @@ static void eval_player_wave(
  */
 static void eval_wiggly_outline(
     const Rgb *cols, int n_cols, int seg_count, int color_mode,
-    float depth, float phase, float s_px, float inward, float P, float cap_w, bool outline_only,
+    float env, float depth, float phase, float s_px, float inward, float P, float cap_w, bool outline_only,
     Rgb *out_c, float *out_a
 ) {
   if (n_cols < 1) n_cols = 1;
@@ -845,15 +851,18 @@ static void eval_wiggly_outline(
       color_mode == COLOR_SPLITS || color_mode == COLOR_MONO_SPLITS || color_mode == COLOR_SPLITS_GRADIENT
   );
 
-  const float base_in = outline_only ? 5.0f : 5.5f;
-  const float amp = outline_only
-      ? (lerpf(1.70f, 2.15f, depth) * lerpf(1.0f, 0.45f, cap_w))
-      : (lerpf(1.95f, 2.40f, depth) * lerpf(1.0f, 0.56f, cap_w));
-  const float cycles = floorf(P / (outline_only ? 24.0f : 23.0f) + 0.5f); /* integer -> seamless */
+  /* Hug the outer border so the wavy outline replaces the default pill/menu border,
+   * easing smoothly into clean circular arcs around rounded corners & pill ends. */
+  const float wave_env = smootherstep(0.05f, 0.85f, env);
+  const float base_in = lerpf(lerpf(1.6f, outline_only ? 3.1f : 3.2f, wave_env), outline_only ? 1.85f : 1.95f, cap_w);
+  const float amp = wave_env * (outline_only
+      ? (lerpf(1.40f, 1.65f, depth) * lerpf(1.0f, 0.08f, cap_w))
+      : (lerpf(1.45f, 1.70f, depth) * lerpf(1.0f, 0.14f, cap_w)));
+  const float cycles = floorf(P / (outline_only ? 28.0f : 27.0f) + 0.5f); /* integer -> seamless */
   const float wavelen = P / fmaxf(cycles, 1.0f);
   const float kw = TAU_F / wavelen;
-  const float wphase = phase * 2.45f;
-  const float half_w = outline_only ? 1.40f : 1.50f;
+  const float wphase = phase * 2.35f;
+  const float half_w = outline_only ? 1.25f : 1.32f;
   const float rot_s = fmodf(phase * 0.045f, 1.0f);
   const float rot_px = rot_s * P;
 
@@ -1233,7 +1242,7 @@ static void eval_layer(
     alpha = clampf(pa * border_fade * env * intensity, 0.0f, 0.97f);
   } else if (anim == ANIM_WIGGLY_OUTLINE) {
     float wa = 0.0f;
-    eval_wiggly_outline(cols, n_cols, seg_count, color_mode, depth, phase,
+    eval_wiggly_outline(cols, n_cols, seg_count, color_mode, env, depth, phase,
                         s * sf->perim_total, inward, sf->perim_total, sf->corner_w[idx], outline_only, &final_c, &wa);
     alpha = clampf(wa * border_fade * env * intensity, 0.0f, 0.97f);
   } else {

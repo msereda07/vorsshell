@@ -38,8 +38,7 @@ capsule = true
 capsule_padding = 0.0
 capsule_fill = "surface_container"
 capsule_opacity = 0.8
-capsule_border = "outline_variant"
-capsule_border_width = 1.0
+capsule_border_width = 0.0 # island.luau draws the idle border and replaces it with the animated outline when active
 
 [[control_center.extra_tabs]]
 id = "vorsshell"
