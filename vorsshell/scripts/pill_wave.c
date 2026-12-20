@@ -128,6 +128,7 @@ typedef struct {
   bool buffers_sent;
   int next_buf;
   bool settled_frame_sent;
+  bool served;
 } Client;
 
 typedef struct {
@@ -1316,6 +1317,21 @@ static inline void shade_pixel(
     pa = clampf(fa + pa * (1.0f - cover), 0.0f, 0.96f);
   }
 
+  /* Panel outlines keep a quiet 1px rim while nothing animates, like the idle pill's border, so
+   * that border also grows into the panel's; the moving outline fades over it when it starts. */
+  if (sf->outline_only) {
+    const float idle = 1.0f - clampf(fmaxf(work_env, fmaxf(input_env, finish_env)), 0.0f, 1.0f);
+    const float ra = idle * (st->dark_mode ? 0.16f : 0.14f)
+        * (1.0f - smoothstep(0.6f, 1.6f, sf->inward[(size_t)y * (size_t)sf->w + (size_t)x]));
+    if (ra > 0.002f) {
+      const float c = st->dark_mode ? ra : 0.0f;
+      pr += c * (1.0f - pa);
+      pg += c * (1.0f - pa);
+      pb += c * (1.0f - pa);
+      pa += ra * (1.0f - pa);
+    }
+  }
+
   uint8_t out_r = 0, out_g = 0, out_b = 0, out_a = 0;
   if (pa > 0.002f) {
     float inv_a = 1.0f / fmaxf(pa, 0.002f);
@@ -1372,6 +1388,7 @@ static void drop_client(Client *c) {
   c->buffers_sent = false;
   c->next_buf = 0;
   c->settled_frame_sent = false;
+  c->served = false;
 }
 
 static void handle_client_msg(Surface *sf, Client *c) {
@@ -1661,7 +1678,15 @@ int main(int argc, char **argv) {
     }
 
     t = now_sec();
-    if (motion_needed && (t - last_frame_t) < (1.0 / 52.0)) continue;
+    /* A panel that just opened is mid-animation: its first frame must not wait for the 50 FPS beat. */
+    bool unserved = false;
+    for (int s = 0; s < n_surfaces; ++s) {
+      for (int i = 0; i < MAX_CLIENTS; ++i) {
+        const Client *c = &surfaces[s].clients[i];
+        if (c->fd >= 0 && c->requested && !c->served) unserved = true;
+      }
+    }
+    if (motion_needed && !unserved && (t - last_frame_t) < (1.0 / 52.0)) continue;
 
     bool rendered_any = false;
     for (int s = 0; s < n_surfaces; ++s) {
@@ -1679,7 +1704,7 @@ int main(int argc, char **argv) {
       }
       if (!need_render) continue;
 
-      if (any_visible) {
+      if (any_visible || sf->outline_only) {
         render_surface(sf, sf->bufs[chosen_buf].ptr, &state, phase, work_env, smooth_depth, input_env, finish_env, finish_age);
       } else {
         clear_surface_buf(sf, sf->bufs[chosen_buf].ptr);
@@ -1692,6 +1717,7 @@ int main(int argc, char **argv) {
           if (!motion_needed && c->settled_frame_sent) continue;
           if (send_frame_msg(c->fd, (uint32_t)chosen_buf)) {
             c->requested = false;
+            c->served = true;
             c->next_buf = 1 - chosen_buf;
             c->settled_frame_sent = !motion_needed;
           } else {

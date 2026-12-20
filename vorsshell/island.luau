@@ -51,7 +51,7 @@ local function readCfg()
   if agentDisplay ~= "full" and agentDisplay ~= "number" and agentDisplay ~= "none" then
     agentDisplay = "full"
   end
-  local clickAction = tostring(noctalia.getConfig("click_action") or "hub")
+  local clickAction = tostring(noctalia.getConfig("click_action") or "auto")
   local agentPopupEnabled = noctalia.getConfig("agent_popup_enabled") ~= false
   local idleW = common.clamp(tonumber(noctalia.getConfig("idle_width")) or 112, 44, 260)
   local activeW = common.clamp(tonumber(noctalia.getConfig("active_width")) or 236, 140, 420)
@@ -172,8 +172,11 @@ local function computeTargetWidth(cfg: { [string]: any }, count: number, inCount
   end
 
   if event ~= nil then
-    local clockExtra = if event.kind == "connection" and cfg.showClock then 56 else 0
-    return common.clamp(56 + common.len(event.message) * 7.4 + clockExtra, cfg.idleWidth, 360)
+    if event.kind == "connection" then
+      -- Room for the connected / disconnected icon on the right, and a short name never ellipsized.
+      return common.clamp(92 + common.len(event.message) * 8.6, cfg.idleWidth, 360)
+    end
+    return common.clamp(56 + common.len(event.message) * 7.4, cfg.idleWidth, 360)
   end
 
   if cfg.agentDisplay == "none" and (count > 0 or inCount > 0) then
@@ -421,7 +424,8 @@ local function renderPill()
       maxWidth = math.max(60, w - 42),
     }))
   elseif event ~= nil then
-    local withClock = event.kind == "connection"
+    -- Connection: device icon + name on the left, connected / disconnected icon on the right.
+    local isConn = event.kind == "connection"
     table.insert(overlayChildren, ui.glyph({ key = "event-icon", name = event.glyph, size = 15, color = event.color }))
     table.insert(overlayChildren, ui.label({
       key = "event-msg",
@@ -431,10 +435,16 @@ local function renderPill()
       color = if dark then "#FFFFFF" else "on_surface",
       shadow = dark,
       maxLines = 1,
-      maxWidth = math.max(40, w - 49 - (if withClock and cfg.showClock then 54 else 0)),
+      maxWidth = math.max(40, w - 49 - (if isConn then 27 else 0)),
     }))
-    if withClock then
-      appendClockSuffix(overlayChildren, cfg, dark)
+    if isConn then
+      table.insert(overlayChildren, ui.spacer({ key = "event-gap", flexGrow = 1 }))
+      table.insert(overlayChildren, ui.glyph({
+        key = "event-state",
+        name = if event.up == false then "plug-connected-x" else "plug-connected",
+        size = 15,
+        color = if event.up == false then "error" else event.color,
+      }))
     end
   elseif cfg.agentDisplay == "none" and (count > 0 or inCount > 0) then
     -- Light-only mode: keep compact clock pill while animations flow cleanly around it
@@ -630,6 +640,29 @@ noctalia.state.watch("gaming_status", function(val)
   end
 end)
 
+-- Control Center on our tab when it is mounted there, so every panel is one click away in its
+-- sidebar; else the standalone hub. Toggled from this widget so it grows out of the pill.
+local function toggleHub(clickAction: string)
+  local extraId = common.mountedExtraTabId()
+  if clickAction ~= "hub" and extraId ~= nil then
+    if noctalia.togglePanelWithContext ~= nil then
+      noctalia.togglePanelWithContext("control-center", extraId)
+    else
+      -- Older shell: toggle Control Center from here so it still grows out of the pill, then
+      -- switch it to our tab in place (`panel-open` on an open panel only changes its tab).
+      local shown = noctalia.state.get("hub_embedded_open") == true
+      noctalia.togglePanel("control-center")
+      if not shown then
+        noctalia.runAsync({ "noctalia", "msg", "panel-open", "control-center", extraId })
+      end
+    end
+  elseif clickAction == "control_center" then
+    noctalia.togglePanel("control-center")
+  else
+    noctalia.togglePanel(common.PLUGIN_ID .. ":hub")
+  end
+end
+
 -- `noctalia msg plugin msereda07/vorsshell:service all menu` (e.g. from a keybind) lands here so
 -- the panel is still toggled by this widget and can morph out of the pill.
 local menuReq = noctalia.state.get("pill_menu_request")
@@ -651,7 +684,7 @@ noctalia.state.watch("pill_menu_request", function(val)
   noctalia.state.set("pill_menu_claimed", seq)
   local target = tostring(val.target or "")
   if target == "hub" then
-    noctalia.togglePanel(common.PLUGIN_ID .. ":hub")
+    toggleHub(readCfg().clickAction)
   else
     noctalia.togglePanel(common.PLUGIN_ID .. ":menu")
   end
@@ -682,10 +715,8 @@ function onClick()
     local first = displayInputItems()[1]
     if inCount == 1 and first ~= nil and first.answerable ~= true then
       common.sendServiceCmd("agent_focus", { src = first.src, project = first.project })
-    else
-      noctalia.togglePanel(common.PLUGIN_ID .. ":menu")
+      return
     end
-    return
   end
 
   local hasActivity = (activeCount() > 0) or (inCount > 0) or finished
@@ -698,24 +729,10 @@ function onClick()
     return
   end
 
-  local extraId = common.mountedExtraTabId()
-  if cfg.clickAction == "control_center" then
-    if extraId ~= nil then
-      noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
-    else
-      noctalia.togglePanel("control-center")
-    end
-  elseif cfg.clickAction == "auto" then
-    if extraId ~= nil then
-      noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
-    else
-      noctalia.togglePanel(common.PLUGIN_ID .. ":hub")
-    end
-  else
-    -- Default ("hub", or legacy "menu"): morph standalone VorsShell Hub directly
-    -- out of the center pill so the optional main-panel border wraps it cleanly.
-    noctalia.togglePanel(common.PLUGIN_ID .. ":hub")
+  if hasActivity then
+    common.requestHubTab("agents")
   end
+  toggleHub(cfg.clickAction)
 end
 
 function onRightClick()

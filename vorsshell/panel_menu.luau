@@ -2,7 +2,7 @@
 -- VorsShell Minimal Quick Agents & Limits popup (Noctalia v5).
 --
 -- Optional floating popup opened when clicking the center pill while an agent
--- is working, waiting for input, or finished (`agent_popup_enabled = true`).
+-- is working, waiting for input, or finished (`agent_popup_enabled = true`, off by default).
 -- Waiting agents can be answered right here; below them, active/finished agents and
 -- compact plan limit bars.
 

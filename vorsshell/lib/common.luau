@@ -291,11 +291,23 @@ function M.mountedExtraTabId(): string?
   return nil
 end
 
--- Opens the hub on a tab: in Control Center when it is mounted there, else standalone.
-function M.openHub(tab: string)
+-- Size of the Control Center panel when it opens on our tab (ControlCenterPanel::preferredWidth).
+function M.controlCenterSize(): (number, number)
+  local width = tonumber(noctalia.getSetting("control_center.width")) or 700
+  local sidebar = noctalia.getSetting("control_center.sidebar_section")
+  local factor = if sidebar == "full" then 1 elseif sidebar == "none" then 0.75 else 0.85
+  return math.floor(width * factor), 520
+end
+
+function M.requestHubTab(tab: string)
   local prev = noctalia.state.get("hub_requested_tab")
   local seq = (if type(prev) == "table" and type(prev.seq) == "number" then prev.seq else 0) + 1
   noctalia.state.set("hub_requested_tab", { seq = seq, tab = tab })
+end
+
+-- Opens the hub on a tab: in Control Center when it is mounted there, else standalone.
+function M.openHub(tab: string)
+  M.requestHubTab(tab)
   local extraId = M.mountedExtraTabId()
   if extraId ~= nil then
     noctalia.runAsync({ "noctalia", "msg", "panel-open", "control-center", extraId })

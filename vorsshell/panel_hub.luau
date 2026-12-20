@@ -4,9 +4,8 @@
 --
 -- Features a second thin vertical pill rail on the left matching Noctalia's
 -- compact sidebar geometry (40px capsule, 30px circular icon buttons, 3x14
--- active pill indicator, bottom plugin Settings gear). Tools drops down into one
--- smaller icon per tool:
---   Agents | Pill | Hardware | Shelf | Tools > (keep awake, night light, ...)
+-- active pill indicator, bottom plugin Settings gear). Every tool is its own rail item:
+--   Agents | Pill | Hardware | Shelf | -- | Keep awake | Night light | ... | Packages
 
 local common = require("./lib/common.luau")
 local tabAgentsMod = require("./lib/tab_agents.luau")
@@ -53,9 +52,6 @@ end
 -- Tab ids from before Tools and Utilities were merged.
 local ALIASES = { utilities = "awake", tools = "capture" }
 
-local toolsOpen = false
-local lastTool = "awake"
-
 local activeTab = "agents"
 local isOpen = false
 local isEmbedded = false
@@ -96,10 +92,6 @@ local function setActive(id: string): boolean
     return false
   end
   activeTab = id
-  if meta.view ~= nil then
-    lastTool = id
-    toolsOpen = true
-  end
   return true
 end
 
@@ -201,8 +193,9 @@ local function activeBorderColor(now: number): string?
   return nil
 end
 
-local function buildRailButton(id: string, glyph: string, label: string, selected: boolean, onActivate: () -> (), size: number?)
-  local d = size or 30
+-- `inList`: the button sits in the rail's scroll, whose content lands 2px right of center.
+local function buildRailButton(id: string, glyph: string, label: string, selected: boolean, onActivate: () -> (), inList: boolean?)
+  local d = 30
   local hovered = (hoveredRailId == id)
   local circleFill = if selected then "primary" elseif hovered then "on_surface/0.10" else "#00000000"
   local iconColor = if selected then "on_primary" elseif hovered then "on_surface" else "on_surface_variant"
@@ -212,7 +205,7 @@ local function buildRailButton(id: string, glyph: string, label: string, selecte
     key = "rail-slot-" .. id,
     width = 40,
     height = d,
-    paddingH = 2,
+    paddingH = if inList then 0 else 2,
     align = "center",
     justify = "center",
     gap = 0,
@@ -250,66 +243,37 @@ local function buildRailButton(id: string, glyph: string, label: string, selecte
       ui.glyph({
         key = "rail-ico-" .. id,
         name = glyph,
-        size = if d < 30 then 13 else 17,
+        size = 17,
         color = iconColor,
       }),
     }),
     ui.box({
-      width = 3,
+      width = if inList then 7 else 3,
       height = 1,
       fill = "#00000000",
     }),
   })
 end
 
+local function railDivider()
+  return ui.row({ width = 40, height = 6, align = "center", justify = "center" }, {
+    ui.box({ width = 16, height = 1, radius = 0.5, fill = "outline_variant/0.45" }),
+  })
+end
+
 local function buildVerticalRail()
-  local railChildren = {}
+  local items = {}
   for _, sec in ipairs(SECTIONS) do
-    local sid = sec.id
-    table.insert(railChildren, buildRailButton(sid, sec.glyph, sec.label, activeTab == sid, function()
-      switchTab(sid)
-    end))
+    table.insert(items, buildRailButton(sec.id, sec.glyph, sec.label, activeTab == sec.id, function()
+      switchTab(sec.id)
+    end, true))
   end
-
-  local inTool = META[activeTab].view ~= nil
-  table.insert(railChildren, buildRailButton("_tools", "tool", "Tools", inTool and not toolsOpen, function()
-    if toolsOpen then
-      toolsOpen = false
-      render()
-    elseif inTool then
-      toolsOpen = true
-      render()
-    else
-      switchTab(lastTool)
-    end
-  end))
-  if toolsOpen then
-    local toolButtons = {}
-    for _, t in ipairs(TOOLS) do
-      table.insert(toolButtons, buildRailButton(t.id, t.glyph, t.label, activeTab == t.id, function()
-        switchTab(t.id)
-      end, 22))
-    end
-    table.insert(railChildren, ui.column({ key = "rail-tools", gap = 2, align = "center" }, toolButtons))
+  table.insert(items, railDivider())
+  for _, t in ipairs(TOOLS) do
+    table.insert(items, buildRailButton(t.id, t.glyph, t.label, activeTab == t.id, function()
+      switchTab(t.id)
+    end, true))
   end
-
-  table.insert(railChildren, ui.spacer({ flexGrow = 1 }))
-  table.insert(railChildren, ui.row({
-    width = 40,
-    height = 6,
-    align = "center",
-    justify = "center",
-  }, {
-    ui.box({
-      width = 16,
-      height = 1,
-      radius = 0.5,
-      fill = "outline_variant/0.45",
-    }),
-  }))
-  table.insert(railChildren, buildRailButton("_settings", "settings", "VorsShell Plugin Settings", false, function()
-    noctalia.openSettings()
-  end))
 
   return ui.column({
     key = "vors-rail",
@@ -322,7 +286,18 @@ local function buildVerticalRail()
     paddingH = 0,
     gap = 4,
     align = "center",
-  }, railChildren)
+  }, {
+    -- Sections and tools don't all fit in Control Center's height, so the list scrolls. The
+    -- scroll is wider than its clipped row, which hides the scrollbar gutter (3 + 8 px) and
+    -- keeps the icons centered; a row lets its child overflow along the main axis only.
+    ui.row({ key = "vors-rail-list", width = 40, flexGrow = 1, clip = true, align = "stretch", gap = 0 }, {
+      ui.scroll({ key = "vors-rail-scroll", width = 40 + 11, gap = 4, align = "start" }, items),
+    }),
+    railDivider(),
+    buildRailButton("_settings", "settings", "VorsShell Plugin Settings", false, function()
+      noctalia.openSettings()
+    end),
+  })
 end
 
 render = function()
@@ -467,6 +442,30 @@ render = function()
       flexGrow = 1,
       align = "stretch",
     }
+    local ccWaveSocket = tostring(noctalia.state.get("cc_wave_socket") or "")
+    if isEmbedded and showMainGlow and ccWaveSocket ~= "" and noctalia.togglePanelWithContext ~= nil then
+      -- The patched shell lifts a panel-sized stream out of the tab and paints it around the
+      -- whole Control Center. Invisible here, so it can never show up cropped inside the tab.
+      local ccW, ccH = common.controlCenterSize()
+      panel.render(ui.column({ key = "hub-embedded-root", gap = 0, flexGrow = 1, align = "stretch" }, {
+        -- Takes 1px: a flex child may overflow its parent only along the main axis.
+        ui.column({ key = "hub-cc-glow", height = 1, gap = 0 }, {
+          ui.row({ width = 1, height = ccH, gap = 0 }, {
+            ui.pixelStream({
+              key = "hub-cc-glow-stream",
+              path = ccWaveSocket,
+              width = ccW,
+              height = ccH,
+              radius = panelRadius,
+              opacity = 0,
+              fit = "stretch",
+            }),
+          }),
+        }),
+        ui.row(rootProps, hubBodyChildren),
+      }))
+      return
+    end
     if isEmbedded and showMainGlow then
       local accent = activeBorderColor(noctalia.nowMs())
       if accent ~= nil then
@@ -501,11 +500,13 @@ function onOpen(context)
   end
   currentView().onOpen(META[activeTab].view and activeTab)
   panel.setWantsSecondTicks(true)
+  noctalia.state.set("hub_embedded_open", isEmbedded)
   render()
 end
 
 function onClose()
   isOpen = false
+  noctalia.state.set("hub_embedded_open", false)
   hoveredRailId = nil
   panel.setWantsSecondTicks(false)
   currentView().onClose()

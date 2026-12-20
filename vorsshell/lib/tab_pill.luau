@@ -26,7 +26,7 @@ local GROUPS = {
       { key = "clock_format", t = "string", widget = true, default = "{:%H:%M:%S}", when = "show_clock" },
       { key = "idle_width", t = "int", widget = true, default = 112, min = 44, max = 260, step = 4 },
       { key = "active_width", t = "int", widget = true, default = 236, min = 140, max = 420, step = 8 },
-      { key = "click_action", t = "select", widget = true, default = "hub", options = widgetOptions("click_action", { "hub", "auto", "control_center" }) },
+      { key = "click_action", t = "select", widget = true, default = "auto", options = widgetOptions("click_action", { "auto", "hub", "control_center" }) },
       { key = "wave_intensity", t = "int", min = 30, max = 150, step = 5 },
       { key = "wave_speed", t = "double", min = 0.4, max = 2.5, step = 0.1 },
     },

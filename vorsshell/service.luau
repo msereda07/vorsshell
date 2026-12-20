@@ -18,6 +18,7 @@ local dataDir = noctalia.pluginDataDir() or "/tmp/vorsshell"
 local waveSockPath = dataDir .. "/pill-wave.sock"
 local menuWaveSockPath = dataDir .. "/menu-wave.sock"
 local hubWaveSockPath = dataDir .. "/hub-wave.sock"
+local ccWaveSockPath = dataDir .. "/cc-wave.sock"
 local waveStatePath = dataDir .. "/pill-state.txt"
 local pillTool = pluginDir .. "/scripts/pill-tool"
 local shelfPath = dataDir .. "/shelf.json"
@@ -337,11 +338,13 @@ local function ensureWaveCompanion()
   noctalia.state.set("wave_socket", waveSockPath)
   noctalia.state.set("menu_wave_socket", menuWaveSockPath)
   noctalia.state.set("hub_wave_socket", hubWaveSockPath)
+  noctalia.state.set("cc_wave_socket", ccWaveSockPath)
   local radiusScale = tonumber(noctalia.getSetting("shell.corner_radius_scale")) or 1.0
   local panelRadius = common.clamp(math.floor(12 * radiusScale + 0.5), 0, 32)
+  local ccW, ccH = common.controlCenterSize()
   local script = pluginDir .. "/scripts/pill-wave.py"
   local cmd = string.format(
-    "python3 -I %q %q %q %q %d %d %d %q %d %d %d",
+    "python3 -I %q %q %q %q %d %d %d %q %d %d %d %q %d %d %d",
     script,
     waveSockPath,
     waveStatePath,
@@ -352,6 +355,10 @@ local function ensureWaveCompanion()
     hubWaveSockPath,
     680,
     580,
+    panelRadius,
+    ccWaveSockPath,
+    ccW,
+    ccH,
     panelRadius
   )
   noctalia.runStream(cmd, function(line)
@@ -359,6 +366,7 @@ local function ensureWaveCompanion()
       noctalia.state.set("wave_socket", waveSockPath)
       noctalia.state.set("menu_wave_socket", menuWaveSockPath)
       noctalia.state.set("hub_wave_socket", hubWaveSockPath)
+      noctalia.state.set("cc_wave_socket", ccWaveSockPath)
       writeWaveState()
     end
   end)
@@ -426,12 +434,43 @@ end
 
 -- ── Notification & connection events ─────────────────────────────────────────
 
-local CONN_GLYPHS = {
-  wifi = { "wifi", "wifi-off" },
-  ethernet = { "network", "network-off" },
-  vpn = { "shield-lock", "shield-off" },
-  bluetooth = { "bluetooth", "bluetooth-off" },
+local CONN_GLYPHS = { wifi = "wifi", ethernet = "network", vpn = "shield-lock", bluetooth = "bluetooth" }
+
+-- ponytail: Bluetooth device type guessed from its name; read `bluetoothctl info`'s Icon if it misses.
+local BT_NAME_GLYPHS = {
+  { "airpods", "device-airpods" },
+  { "head", "headphones" }, -- headphones, headset
+  { "buds", "headphones" },
+  { "^wh%-", "headphones" },
+  { "^wf%-", "headphones" },
+  { "controller", "device-gamepad-2" },
+  { "gamepad", "device-gamepad-2" },
+  { "dualsense", "device-gamepad-2" },
+  { "dualshock", "device-gamepad-2" },
+  { "xbox", "device-gamepad-2" },
+  { "mouse", "mouse" },
+  { "mx master", "mouse" },
+  { "keyboard", "keyboard" },
+  { "keys", "keyboard" },
+  { "speaker", "device-speaker" },
+  { "soundbar", "device-speaker" },
+  { "watch", "device-watch" },
+  { "phone", "device-mobile" },
+  { "pixel", "device-mobile" },
+  { "galaxy", "device-mobile" },
 }
+
+local function connGlyph(kind: string, name: string): string?
+  if kind == "bluetooth" then
+    local lower = string.lower(name)
+    for _, pair in ipairs(BT_NAME_GLYPHS) do
+      if string.find(lower, pair[1]) then
+        return pair[2]
+      end
+    end
+  end
+  return CONN_GLYPHS[kind]
+end
 
 local function setPillEvent(ev: { [string]: any }?)
   pillEvent = ev
@@ -469,14 +508,16 @@ local function handlePillEvent(ev: { [string]: any })
     })
   elseif ev.t == "conn" and cfg.connPill then
     local allowed = if ev.kind == "bluetooth" then cfg.connBluetooth else cfg.connNetwork
-    local glyphs = CONN_GLYPHS[ev.kind]
-    if not allowed or glyphs == nil then
+    local name = tostring(ev.name or "")
+    local glyph = connGlyph(tostring(ev.kind), name)
+    if not allowed or glyph == nil then
       return
     end
     setPillEvent({
       kind = "connection",
-      glyph = if ev.up then glyphs[1] else glyphs[2],
-      message = common.truncate(tostring(ev.name or ""), 18) .. (if ev.up then " connected" else " disconnected"),
+      glyph = glyph,
+      up = ev.up == true,
+      message = common.truncate(name, 24),
       color = cfg.colorConnection,
       anim = cfg.animConnection,
       seconds = cfg.connSec,

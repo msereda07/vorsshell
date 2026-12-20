@@ -195,7 +195,7 @@ key = "agent_popup_enabled"
 type = "bool"
 label_key = "settings.agent_popup_enabled.label"
 description_key = "settings.agent_popup_enabled.description"
-default = true
+default = false
 
 [[setting]]
 key = "menu_glow"
@@ -704,7 +704,7 @@ hover_highlight = false
   type = "select"
   label_key = "widget.click_action.label"
   description_key = "widget.click_action.description"
-  default = "hub"
+  default = "auto"
   options = [
     { value = "hub", label_key = "widget.click_action.options.hub" },
     { value = "auto", label_key = "widget.click_action.options.auto" },

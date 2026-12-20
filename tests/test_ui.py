@@ -42,12 +42,18 @@ noctalia = {
   json = { encode = function(v) return '"' .. tostring(v) .. '"' end, decode = function() return nil end },
   string = { trim = function(s) return (string.gsub(string.gsub(s, "^%s+", ""), "%s+$", "")) end },
   getConfig = function(k) local v = CFG[k]; if v == nil then v = DEFAULTS[k] end; assert(v ~= nil, "undeclared setting " .. k); return v end,
-  getSetting = function(k) if k == "widget" then return { vs = { type = "msereda07/vorsshell:island" } } end return nil end,
+  getSetting = function(k)
+    if k == "widget" then return { vs = { type = "msereda07/vorsshell:island" } } end
+    if k == "control_center.extra_tabs" then return EXTRA_TABS end
+    if k == "control_center.width" then return 800 end
+    return nil
+  end,
   tr = function(k) assert(TR[k], "no translation for " .. k); return TR[k] end,
   nowMs = function() return NOW end,
   runAsync = function(a) table.insert(RUNS, if type(a) == "table" then table.concat(a, " ") else a); return true end,
   runStream = function(c) table.insert(RUNS, c); return true end,
   togglePanel = function(id) table.insert(RUNS, "toggle " .. id) end,
+  togglePanelWithContext = function(id, c) table.insert(RUNS, "toggle " .. id .. " " .. c) end,
   pluginDir = function() return "/p" end, pluginDataDir = function() return "/d" end,
   commandExists = function() return false end, isDarkMode = function() return true end,
   timeFormat = function() return "{:%H:%M}" end, formatTime = function() return "12:34" end,
@@ -85,7 +91,7 @@ cmd("test_notification")
 assert(S.pill_event.kind == "notification" and S.pill_event.message == "VorsShell: Test notification")
 assert(string.find(S._wave, "0A84FF", 1, true), "notification colour not sent to the light")
 cmd("test_connection", { up = false })
-assert(S.pill_event.message == "Headphones disconnected" and S.pill_event.glyph == "bluetooth-off")
+assert(S.pill_event.message == "Headphones" and S.pill_event.glyph == "headphones" and S.pill_event.up == false)
 cmd("test_done")
 assert(string.find(S._wave, "30D158", 1, true), "a finished agent must win over an event")
 NOW += 60000; update()
@@ -103,15 +109,23 @@ local idle = width()
 noctalia.state.set("pill_lyrics", { active = true, text = "La la la la la la" }); width(); assert(key("lyric"))
 noctalia.state.set("agents_live", LIVE); width(); assert(key("live-label") and not key("lyric"))
 noctalia.state.set("agents_live", { count = 0 }); noctalia.state.set("pill_lyrics", nil)
-noctalia.state.set("pill_event", { kind = "connection", glyph = "wifi", message = "Home connected", color = "#06B6D4", expiresAtMs = NOW + 1e6 })
-assert(width() > idle and key("event-msg") and key("pill-clock"), "connection must keep the clock")
+noctalia.state.set("pill_event", { kind = "connection", glyph = "wifi", up = false, message = "Home Wi-Fi 5G", color = "#06B6D4", expiresAtMs = NOW + 1e6 })
+assert(width() > idle and key("event-msg") and not key("pill-clock") and key("event-state").props.name == "plug-connected-x")
 noctalia.state.set("pill_event", { kind = "notification", glyph = "bell", message = "Hi", color = "#06B6D4", expiresAtMs = NOW + 1e6 })
 width(); onClick(); assert(ran("notification-invoke-latest"))
 VERTICAL = true; update(); VERTICAL = false
 noctalia.state.set("pill_event", nil)
 noctalia.state.set("agents_input", { count = 1, displayItems = { CLI } }); onClick()
 assert(S.service_cmd.action == "agent_focus" and S.service_cmd.args.project == "api")
-noctalia.state.set("agents_input", { count = 1, displayItems = { Q } }); onClick(); assert(ran("toggle msereda07/vorsshell:menu"))
+noctalia.state.set("agents_input", { count = 1, displayItems = { Q } }); 
+CFG.agent_popup_enabled = true; onClick(); assert(ran("toggle msereda07/vorsshell:menu"))
+CFG.agent_popup_enabled = nil; onClick(); assert(ran("toggle msereda07/vorsshell:hub") and S.hub_requested_tab.tab == "agents")
+EXTRA_TABS = { { id = "vors", panel = "msereda07/vorsshell:hub" } }
+onClick(); assert(ran("toggle control-center vors"), "click must open Control Center on our tab")
+noctalia.togglePanelWithContext = false; noctalia.togglePanelWithContext = nil; setmetatable(noctalia, nil)
+onClick(); assert(ran("toggle control-center") and ran("noctalia msg panel-open control-center vors"), "older shell: morph, then switch tab")
+RUNS = {}; noctalia.state.set("hub_embedded_open", true); onClick()
+assert(ran("toggle control-center") and not ran("panel-open"), "a click while our tab shows must only close it")
 """),
     "menu": ("panel_menu.luau", r"""
 noctalia.state.set("agents_usage", USAGE); noctalia.state.set("agents_live", LIVE)
@@ -126,12 +140,11 @@ key("q-open-c1").props.onClick(); assert(S.service_cmd.action == "agent_focus")
 noctalia.state.set("agents_usage", USAGE); noctalia.state.set("agents_live", LIVE)
 noctalia.state.set("agents_input", { count = 1, displayItems = { Q } }); onOpen("")
 assert(text("Weekly limit · 71%") and text("Which one?") and not text("Last 30 days"))
-assert(not key("rail-btn-gaming")); key("rail-btn-_tools").props.onClick(); assert(key("rail-btn-gaming"))
+assert(key("rail-btn-gaming") and key("rail-btn-packages") and not key("rail-btn-_tools"))
 for _, id in ipairs({ "awake", "night", "clipboard", "snippets", "gaming", "capture", "media", "ports", "cleaner", "packages", "system", "shelf", "agents" }) do
   key("rail-btn-" .. id).props.onClick(); assert(key("hub-scroll-" .. id), id); update()
 end
 key("rail-btn-gaming").props.onClick(); assert(text("Gaming Mode") and not text("Text Snippets"))
-key("rail-btn-_tools").props.onClick(); assert(not key("rail-btn-gaming"))
 for _, old in ipairs({ "sound", "windows", "nope" }) do noctalia.state.set("hub_requested_tab", { tab = old }) end
 noctalia.state.set("hub_requested_tab", { tab = "tools" }); assert(key("hub-scroll-capture"))
 key("rail-btn-pill").props.onClick()
@@ -139,6 +152,10 @@ for i = 0, 3 do key("pill-groups").props.onChange(i); assert(find(function(n) re
 key("set-conn_pill_enabled").props.onChange("false"); assert(ran('plugin_settings."msereda07/vorsshell".conn_pill_enabled false') and not key("set-anim_connection"))
 key("pill-groups").props.onChange(0); key("set-idle_width").props.onChange(120); key("set-idle_width").props.onDragEnd(); assert(ran('widget."vs".idle_width 120'))
 onConfigChanged(); onClose(); onOpen("embedded:gaming"); assert(key("hub-scroll-gaming"))
+noctalia.state.set("agent_visuals", { colors = { "#4285F4" }, agentPopupEnabled = false, panelGlow = true })
+noctalia.state.set("cc_wave_socket", "/d/cc.sock"); update()
+local glow = key("hub-cc-glow-stream"); assert(glow and glow.props.width == 680 and glow.props.height == 520 and glow.props.opacity == 0)
+assert(key("hub-scroll-gaming") and not key("hub-root").props.border)
 """),
     "shortcut": ("shortcut_gaming.luau", r"""
 noctalia.state.set("gaming_status", { active = true }); assert(S.active == true)
@@ -186,7 +203,7 @@ def main():
     manifest = tomllib.load(open(os.path.join(ROOT, "plugin.toml"), "rb"))
     tr = json.load(open(os.path.join(ROOT, "translations/en.json"), encoding="utf-8"))
     defaults = {s["key"]: s["default"] for s in manifest["setting"] + manifest["widget"][0]["setting"]}
-    head = "DEFAULTS = %s\nTR = %s\nVERTICAL = false\n" % (lua(defaults), lua(tr))
+    head = "DEFAULTS = %s\nTR = %s\nVERTICAL = false\nEXTRA_TABS = nil\n" % (lua(defaults), lua(tr))
     failed = False
     for name, (entry, body) in CASES.items():
         with tempfile.NamedTemporaryFile("w", suffix=".luau", encoding="utf-8") as f:
