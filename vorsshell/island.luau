@@ -8,7 +8,8 @@
 --     mono_splits, splits_gradient, gradient, smooth_gradient)
 --   - Configurable agent count display mode: full | number | none
 --   - Needs-input highlight + customizable completion animation & inline message
---   - Left click opens VorsShell directly inside Noctalia Control Center (or Hub)
+--   - Notifications and connection changes expand the pill briefly
+--   - Left click answers a waiting agent, opens the latest notification, or opens VorsShell directly inside Noctalia Control Center (or Hub)
 --   - Right click opens VorsShell plugin settings directly
 
 local common = require("./lib/common.luau")
@@ -23,6 +24,9 @@ local visualsState: { [string]: any } = noctalia.state.get("agent_visuals") or {
 }
 local usageState: { [string]: any }? = noctalia.state.get("agents_usage")
 local finishState: { [string]: any }? = noctalia.state.get("agent_finish")
+local pillEvent: { [string]: any }? = noctalia.state.get("pill_event")
+-- Slot for the lyrics feature: whoever owns lyrics sets `pill_lyrics` = { active, text }.
+local lyricsState: { [string]: any }? = noctalia.state.get("pill_lyrics")
 local gamingState: { [string]: any } = noctalia.state.get("gaming_status") or { active = false }
 
 local function isGamingActive(): boolean
@@ -47,7 +51,8 @@ local function readCfg()
   if agentDisplay ~= "full" and agentDisplay ~= "number" and agentDisplay ~= "none" then
     agentDisplay = "full"
   end
-  local clickAction = tostring(noctalia.getConfig("click_action") or "menu")
+  local clickAction = tostring(noctalia.getConfig("click_action") or "hub")
+  local agentPopupEnabled = noctalia.getConfig("agent_popup_enabled") ~= false
   local idleW = common.clamp(tonumber(noctalia.getConfig("idle_width")) or 112, 44, 260)
   local activeW = common.clamp(tonumber(noctalia.getConfig("active_width")) or 236, 140, 420)
   local fmt = tostring(noctalia.getConfig("clock_format") or "")
@@ -60,6 +65,7 @@ local function readCfg()
     agentDisplay = agentDisplay,
     showProject = showProject == true,
     clickAction = clickAction,
+    agentPopupEnabled = agentPopupEnabled,
     idleWidth = idleW,
     activeWidth = activeW,
   }
@@ -73,6 +79,20 @@ end
 
 local function isFinishVisible(now: number): boolean
   return finishState ~= nil and type(finishState.message) == "string" and (tonumber(finishState.expiresAtMs) or 0) > now
+end
+
+local function visibleEvent(now: number): { [string]: any }?
+  if pillEvent ~= nil and (tonumber(pillEvent.expiresAtMs) or 0) > now then
+    return pillEvent
+  end
+  return nil
+end
+
+local function lyricsLine(): string?
+  if type(lyricsState) == "table" and lyricsState.active == true and type(lyricsState.text) == "string" and lyricsState.text ~= "" then
+    return lyricsState.text
+  end
+  return nil
 end
 
 local function activeCount(): number
@@ -145,13 +165,18 @@ local function inputLabel(inCount: number): string
   return if inCount == 1 then "Needs input" else (tostring(inCount) .. " need input")
 end
 
-local function computeTargetWidth(cfg: { [string]: any }, count: number, inCount: number, finished: boolean): number
+local function computeTargetWidth(cfg: { [string]: any }, count: number, inCount: number, finished: boolean, event: { [string]: any }?): number
   if finished then
     local msg = if finishState ~= nil then tostring(finishState.message or "") else ""
     return common.clamp(math.max(cfg.activeWidth, 78 + #msg * 7.6), cfg.activeWidth, 360)
   end
 
-  if cfg.agentDisplay == "none" then
+  if event ~= nil then
+    local clockExtra = if event.kind == "connection" and cfg.showClock then 56 else 0
+    return common.clamp(56 + common.len(event.message) * 7.4 + clockExtra, cfg.idleWidth, 360)
+  end
+
+  if cfg.agentDisplay == "none" and (count > 0 or inCount > 0) then
     return cfg.idleWidth + (if isGamingActive() then 20 else 0)
   end
 
@@ -175,6 +200,11 @@ local function computeTargetWidth(cfg: { [string]: any }, count: number, inCount
     local dotsW = math.min(4, count) * 8
     local clockExtra = if cfg.showClock then 64 else 0
     return common.clamp(math.max(cfg.activeWidth, 54 + dotsW + #lbl * 7.6 + clockExtra), cfg.activeWidth, 350)
+  end
+
+  local lyric = lyricsLine()
+  if lyric ~= nil then
+    return common.clamp(42 + common.len(lyric) * 7.4, cfg.idleWidth, 360)
   end
 
   return cfg.idleWidth + (if isGamingActive() then 20 else 0)
@@ -315,6 +345,8 @@ local function renderPill()
   local count = activeCount()
   local inCount = needsInputCount()
   local finished = isFinishVisible(now)
+  local event = if finished then nil else visibleEvent(now)
+  local lyric = lyricsLine()
   local pillH = capsuleHeight()
   local finColor = tostring(visualsState.finishColor or "#30D158")
   local inColor = tostring(visualsState.needsInputColor or "#FF9F0A")
@@ -322,8 +354,8 @@ local function renderPill()
 
   -- Vertical side-bar compact fallback
   if barWidget.isVertical() then
-    local glyph = if finished then "circle-check" elseif inCount > 0 then "help-circle" elseif count > 0 then "sparkles" else "clock"
-    local col = if finished then finColor elseif inCount > 0 then inColor elseif count > 0 then primaryAgentColor else "on_surface"
+    local glyph = if finished then "circle-check" elseif event ~= nil then event.glyph elseif inCount > 0 then "help-circle" elseif count > 0 then "sparkles" else "clock"
+    local col = if finished then finColor elseif event ~= nil then event.color elseif inCount > 0 then inColor elseif count > 0 then primaryAgentColor else "on_surface"
     local txt = noctalia.formatTime("{:%H:%M}")
     if cfg.agentDisplay ~= "none" then
       if inCount > 0 then
@@ -345,7 +377,7 @@ local function renderPill()
     return
   end
 
-  targetWidth = computeTargetWidth(cfg, count, inCount, finished)
+  targetWidth = computeTargetWidth(cfg, count, inCount, finished, event)
   local diff = targetWidth - currentWidth
   if math.abs(diff) < 1.0 then
     currentWidth = targetWidth
@@ -388,9 +420,25 @@ local function renderPill()
       maxLines = 1,
       maxWidth = math.max(60, w - 42),
     }))
-  elseif cfg.agentDisplay == "none" then
+  elseif event ~= nil then
+    local withClock = event.kind == "connection"
+    table.insert(overlayChildren, ui.glyph({ key = "event-icon", name = event.glyph, size = 15, color = event.color }))
+    table.insert(overlayChildren, ui.label({
+      key = "event-msg",
+      text = event.message,
+      fontSize = 13,
+      fontWeight = "semibold",
+      color = if dark then "#FFFFFF" else "on_surface",
+      shadow = dark,
+      maxLines = 1,
+      maxWidth = math.max(40, w - 49 - (if withClock and cfg.showClock then 54 else 0)),
+    }))
+    if withClock then
+      appendClockSuffix(overlayChildren, cfg, dark)
+    end
+  elseif cfg.agentDisplay == "none" and (count > 0 or inCount > 0) then
     -- Light-only mode: keep compact clock pill while animations flow cleanly around it
-    buildIdleOverlay(overlayChildren, cfg, dark and (count > 0 or inCount > 0))
+    buildIdleOverlay(overlayChildren, cfg, dark)
   elseif inCount > 0 then
     local textCol = if dark then "#FFFBEB" else "#451A03"
     table.insert(overlayChildren, ui.glyph({
@@ -454,6 +502,16 @@ local function renderPill()
       }))
     end
     appendClockSuffix(overlayChildren, cfg, useShadow)
+  elseif lyric ~= nil then
+    table.insert(overlayChildren, ui.label({
+      key = "lyric",
+      text = lyric,
+      fontSize = 13,
+      fontWeight = "medium",
+      color = "on_surface",
+      maxLines = 1,
+      maxWidth = math.max(60, w - 28),
+    }))
   else
     buildIdleOverlay(overlayChildren, cfg, false)
   end
@@ -493,7 +551,7 @@ local function renderPill()
   -- Replace the default pill border with the animated outline while active; when the bar
   -- capsule has no static border (`capsule_border_width = 0.0`), draw the idle border here
   -- so it vanishes cleanly the moment an agent outline takes over.
-  local hasActiveOutline = (count > 0) or (inCount > 0) or finished
+  local hasActiveOutline = (count > 0) or (inCount > 0) or finished or event ~= nil
   local barCapBorderW = tonumber(noctalia.getSetting("widget.vorsshell.capsule_border_width")) or 0
   local showIdleBorder = (not hasActiveOutline) and (barCapBorderW <= 0)
 
@@ -555,6 +613,16 @@ noctalia.state.watch("agent_finish", function(val)
   renderPill()
 end)
 
+noctalia.state.watch("pill_event", function(val)
+  pillEvent = val
+  renderPill()
+end)
+
+noctalia.state.watch("pill_lyrics", function(val)
+  lyricsState = val
+  renderPill()
+end)
+
 noctalia.state.watch("gaming_status", function(val)
   if type(val) == "table" then
     gamingState = val
@@ -598,29 +666,55 @@ function onConfigChanged()
 end
 
 function onClick()
-  if isFinishVisible(noctalia.nowMs()) then
-    common.sendServiceCmd("dismiss_finish")
-  end
+  local now = noctalia.nowMs()
   local cfg = readCfg()
-  local extraId = common.mountedExtraTabId()
-  if cfg.clickAction == "menu" then
-    -- Toggled from the bar widget itself, so a pill-morph capable shell grows the menu
-    -- straight out of this pill (floating + open_near_click panel).
+  local finished = isFinishVisible(now)
+  local inCount = needsInputCount()
+  local event = if finished then nil else visibleEvent(now)
+
+  if event ~= nil and event.kind == "notification" then
+    noctalia.runAsync({ "noctalia", "msg", "notification-invoke-latest" })
+    common.sendServiceCmd("dismiss_event")
+    return
+  end
+
+  if inCount > 0 and not finished then
+    local first = displayInputItems()[1]
+    if inCount == 1 and first ~= nil and first.answerable ~= true then
+      common.sendServiceCmd("agent_focus", { src = first.src, project = first.project })
+    else
+      noctalia.togglePanel(common.PLUGIN_ID .. ":menu")
+    end
+    return
+  end
+
+  local hasActivity = (activeCount() > 0) or (inCount > 0) or finished
+
+  if cfg.agentPopupEnabled and hasActivity then
+    -- Minimal Working Agents & Limits popup: only opens on click while an agent
+    -- is working, waiting for input, or finished. Keep finish banner intact so
+    -- the user can see the completed agent inside the popup.
     noctalia.togglePanel(common.PLUGIN_ID .. ":menu")
-  elseif cfg.clickAction == "control_center" then
+    return
+  end
+
+  local extraId = common.mountedExtraTabId()
+  if cfg.clickAction == "control_center" then
     if extraId ~= nil then
       noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
     else
       noctalia.togglePanel("control-center")
     end
-  elseif cfg.clickAction == "hub" then
-    noctalia.togglePanel("msereda07/vorsshell:hub")
-  else
+  elseif cfg.clickAction == "auto" then
     if extraId ~= nil then
       noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
     else
-      noctalia.togglePanel("msereda07/vorsshell:hub")
+      noctalia.togglePanel(common.PLUGIN_ID .. ":hub")
     end
+  else
+    -- Default ("hub", or legacy "menu"): morph standalone VorsShell Hub directly
+    -- out of the center pill so the optional main-panel border wraps it cleanly.
+    noctalia.togglePanel(common.PLUGIN_ID .. ":hub")
   end
 end
 

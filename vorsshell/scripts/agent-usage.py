@@ -441,6 +441,23 @@ PARSERS = {"claude": parse_claude, "codex": parse_codex, "copilot": parse_copilo
 
 
 # ---------- T3 Code (statev2.sqlite + usage-summary-cache-v1.json) ----------
+def compact_questions(raw):
+    """Question payload -> (questions for the pill, whether `t3 thread send` can answer it)."""
+    try:
+        qs = json.loads(raw or "{}").get("questions") or []
+    except (ValueError, AttributeError):
+        qs = []
+    out = []
+    for q in qs:
+        opts = []
+        for o in q.get("options") or []:
+            label, desc = str(o.get("label") or ""), str(o.get("description") or "")
+            # Some providers expect a hidden value back instead of the visible label.
+            opts.append({"label": label, "description": "" if desc == label else desc, "value": str(o.get("value") or label)})
+        out.append({"question": str(q.get("question") or q.get("header") or ""), "options": opts})
+    return out, len(qs) == 1 and not qs[0].get("multiSelect")
+
+
 def scan_t3code_runs(now):
     """Read live runs, pending user-input/approval requests, and recently completed runs from T3 Code."""
     db_path = os.path.join(HOME, ".t3", "userdata", "statev2.sqlite")
@@ -478,7 +495,9 @@ def scan_t3code_runs(now):
             rr_rows = con.execute(
                 """
                 SELECT rr.runtime_request_id, rr.thread_id, rr.kind, rr.created_at,
-                       t.default_provider, t.title, p.title, p.workspace_root
+                       t.default_provider, t.title, p.title, p.workspace_root,
+                       (SELECT i.payload_json FROM orchestration_v2_projection_turn_items i
+                        WHERE i.node_id = rr.node_id AND i.type = 'user_input_request' LIMIT 1)
                 FROM orchestration_v2_projection_runtime_requests rr
                 LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = rr.thread_id
                 LEFT JOIN projection_projects p ON p.project_id = t.project_id
@@ -492,7 +511,7 @@ def scan_t3code_runs(now):
         return [], [], []
 
     waiting_threads = set()
-    for rr_id, thread_id, kind, created_at, prov, t_title, p_title, ws_root in rr_rows:
+    for rr_id, thread_id, kind, created_at, prov, t_title, p_title, ws_root, payload in rr_rows:
         c_ts = ts(created_at) or 0.0
         if c_ts > 0 and now - c_ts > T3_LIVE_MAX_AGE:
             continue
@@ -505,6 +524,7 @@ def scan_t3code_runs(now):
         if len(label) > 48:
             label = label[:45].rstrip() + "..."
         waiting_threads.add(thread_id)
+        questions, answerable = compact_questions(payload)
         needs_input.append({
             "src": "t3:" + fam,
             "family": fam,
@@ -514,6 +534,8 @@ def scan_t3code_runs(now):
             "kind": str(kind or "user_input"),
             "session": thread_id,
             "requestId": rr_id,
+            "questions": questions,
+            "answerable": answerable and kind == "user_input",
             "createdAt": c_ts or now,
         })
 

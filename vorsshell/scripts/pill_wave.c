@@ -54,7 +54,7 @@
 
 #define MAX_CLIENTS 8
 #define NUM_BUFFERS 2
-#define MAX_SURFACES 2
+#define MAX_SURFACES 4
 #define PILL_W 300
 #define PILL_H 40
 #define MAX_COLORS 8
@@ -1466,7 +1466,7 @@ static void surface_cleanup(Surface *sf) {
 
 int main(int argc, char **argv) {
   if (argc < 3) {
-    fprintf(stderr, "usage: %s <socket_path> <state_file> [menu_socket menu_w menu_h menu_r]\n", argv[0]);
+    fprintf(stderr, "usage: %s <socket_path> <state_file> [extra_socket w h r ...]\n", argv[0]);
     return 1;
   }
   const char *sock_path = argv[1];
@@ -1486,15 +1486,18 @@ int main(int argc, char **argv) {
   }
   n_surfaces = 1;
 
-  if (argc >= 7 && argv[3][0] != '\0') {
-    int mw = atoi(argv[4]);
-    int mh = atoi(argv[5]);
-    float mr = strtof(argv[6], NULL);
+  for (int argi = 3; argi + 3 < argc && n_surfaces < MAX_SURFACES; argi += 4) {
+    if (argv[argi][0] == '\0') {
+      continue;
+    }
+    int mw = atoi(argv[argi + 1]);
+    int mh = atoi(argv[argi + 2]);
+    float mr = strtof(argv[argi + 3], NULL);
     if (mw >= 40 && mw <= 1200 && mh >= 40 && mh <= 1200) {
-      if (surface_init(&surfaces[1], argv[3], mw, mh, clampf(mr, 0.0f, 64.0f), true) == 0) {
-        n_surfaces = 2;
+      if (surface_init(&surfaces[n_surfaces], argv[argi], mw, mh, clampf(mr, 0.0f, 64.0f), true) == 0) {
+        n_surfaces++;
       } else {
-        surface_cleanup(&surfaces[1]);
+        surface_cleanup(&surfaces[n_surfaces]);
       }
     }
   }

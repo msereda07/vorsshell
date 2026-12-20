@@ -1,9 +1,11 @@
 --!nonstrict
 -- Utilities tab view: Keep Awake timers, Night Light & Kelvin temperature override,
--- URL Cleaner & Clipboard tools, Text Snippets, and Quick System Actions.
+-- URL Cleaner & Clipboard tools, Text Snippets, Quick System Actions, and Gaming Mode.
+-- `section` limits the view to one card (the hub shows one at a time); nil shows all.
 
 local common = require("./common.luau")
 local ui_h = require("./ui_helpers.luau")
+local gamingMod = require("./tab_gaming.luau")
 
 local M = {}
 
@@ -22,9 +24,13 @@ function M.create(onRedraw: () -> ())
     end
   end)
 
+  local gaming = gamingMod.create(onRedraw)
   local api = {}
 
-  function api.onOpen()
+  function api.onOpen(section: string?)
+    if section == nil or section == "gaming" then
+      gaming.onOpen()
+    end
     state.keepAwake = noctalia.state.get("keep_awake") or state.keepAwake
     state.nl = noctalia.nightlight.state()
     if state.nl.currentTemperature and state.nl.currentTemperature > 1000 then
@@ -56,6 +62,9 @@ function M.create(onRedraw: () -> ())
 
   function api.subtitle(): string
     local parts = {}
+    if gaming.isActive() then
+      table.insert(parts, "Gaming mode on")
+    end
     if state.keepAwake.active then
       table.insert(parts, "Keep awake on")
     end
@@ -65,11 +74,16 @@ function M.create(onRedraw: () -> ())
     if #parts > 0 then
       return table.concat(parts, " · ")
     end
-    return "Keep awake, night light, clipboard & snippets"
+    return "Keep awake, night light, clipboard, snippets & gaming"
   end
 
-  function api.build()
+  function api.build(section: string?)
     local sections = {}
+    local function add(id: string, card: any)
+      if section == nil or section == id then
+        table.insert(sections, card)
+      end
+    end
     local now = noctalia.nowMs()
     local nl = state.nl or noctalia.nightlight.state()
 
@@ -87,7 +101,7 @@ function M.create(onRedraw: () -> ())
       kaBadge = ui_h.badge("Off", "surface_container_high", "on_surface_variant")
     end
 
-    table.insert(sections, ui_h.card("Keep Awake", {
+    add("awake", ui_h.card("Keep Awake", {
       key = "util-ka",
       glyph = "coffee",
       glyphColor = if state.keepAwake.active then "#30D158" else "primary",
@@ -143,7 +157,7 @@ function M.create(onRedraw: () -> ())
     local curK = if hasOverride then nl.temperatureOverride elseif (tonumber(nl.currentTemperature) or -1) > 0 then nl.currentTemperature else state.tempDraft
     local nlBadge = if nl.active then ui_h.badge(tostring(curK) .. "K", "#FF9F0A28", "#FF9F0A") else ui_h.badge("Off", "surface_container_high", "on_surface_variant")
 
-    table.insert(sections, ui_h.card("Night Light & Display Warmth", {
+    add("night", ui_h.card("Night Light & Display Warmth", {
       key = "util-nl",
       glyph = if nl.active then "moon" else "sun",
       glyphColor = if nl.active then "#FF9F0A" else "primary",
@@ -218,7 +232,7 @@ function M.create(onRedraw: () -> ())
       table.insert(hintParts, "BT sleep-off active")
     end
 
-    table.insert(sections, ui_h.card("Clipboard & Quick Actions", {
+    add("clipboard", ui_h.card("Clipboard & Quick Actions", {
       key = "util-quick",
       glyph = "bolt",
     }, {
@@ -332,10 +346,12 @@ function M.create(onRedraw: () -> ())
         color = "on_surface_variant",
       }))
     end
-    table.insert(sections, ui_h.card("Text Snippets", {
+    add("snippets", ui_h.card("Text Snippets", {
       key = "util-snippets",
       glyph = "scissors",
     }, snipChildren))
+
+    add("gaming", gaming.build())
 
     return ui.column({ gap = 10 }, sections)
   end

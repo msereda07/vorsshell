@@ -1,12 +1,12 @@
 id = "msereda07/vorsshell"
 name = "VorsShell"
-version = "2.1.0"
+version = "2.2.0"
 plugin_api = 60
 author = "msereda07"
 license = "GPL-3.0-or-later"
 icon = "sparkles"
-description = "Dynamic AI agent status center pill with customizable per-agent colors and Google/Apple-inspired animations (wave around, pulse, stretch, ocean wave, static outline, comet, aurora), plus the complete VorsShell tweak suite embedded in Noctalia Control Center."
-tags = ["bar", "service", "panel", "launcher", "agents", "ai", "system", "hardware", "sound", "windows", "utilities", "tools"]
+description = "Dynamic AI agent status center pill with customizable per-agent colors and Google/Apple-inspired animations (wave around, pulse, stretch, ocean wave, static outline, comet, aurora), notification and connection effects, and answering agents from the pill, plus the VorsShell tweak suite embedded in Noctalia Control Center."
+tags = ["bar", "service", "panel", "launcher", "agents", "ai", "system", "hardware", "gaming", "notifications", "utilities", "tools"]
 dependencies = ["python3"]
 
 # ── Agent Monitoring & Center Pill Light Settings ────────────────────────────
@@ -191,11 +191,27 @@ max = 2.5
 step = 0.1
 
 [[setting]]
+key = "agent_popup_enabled"
+type = "bool"
+label_key = "settings.agent_popup_enabled.label"
+description_key = "settings.agent_popup_enabled.description"
+default = true
+
+[[setting]]
 key = "menu_glow"
 type = "bool"
 label_key = "settings.menu_glow.label"
 description_key = "settings.menu_glow.description"
 default = true
+visible_when = { key = "agent_popup_enabled", values = ["true"] }
+
+[[setting]]
+key = "panel_glow"
+type = "bool"
+label_key = "settings.panel_glow.label"
+description_key = "settings.panel_glow.description"
+default = true
+visible_when = { key = "agent_popup_enabled", values = ["false"] }
 
 [[setting]]
 key = "fast_poll_ms"
@@ -267,7 +283,143 @@ description_key = "settings.extra_codex_homes.description"
 default = ""
 advanced = true
 
-# ── Hardware, Sound, Utilities & Tools Settings ──────────────────────────────
+# ── Pill: Notifications & Connections ───────────────────────────────────────
+
+[[setting]]
+key = "notif_pill_enabled"
+type = "bool"
+label_key = "settings.notif_pill_enabled.label"
+description_key = "settings.notif_pill_enabled.description"
+default = true
+
+[[setting]]
+key = "notif_pill_show_text"
+type = "bool"
+label_key = "settings.notif_pill_show_text.label"
+description_key = "settings.notif_pill_show_text.description"
+default = true
+visible_when = { key = "notif_pill_enabled", values = ["true"] }
+
+[[setting]]
+key = "notif_pill_seconds"
+type = "int"
+label_key = "settings.notif_pill_seconds.label"
+description_key = "settings.notif_pill_seconds.description"
+default = 6
+min = 3
+max = 30
+step = 1
+visible_when = { key = "notif_pill_enabled", values = ["true"] }
+
+[[setting]]
+key = "anim_notification"
+type = "select"
+label_key = "settings.anim_notification.label"
+description_key = "settings.anim_notification.description"
+default = "stretch"
+options = [
+  { value = "pulse", label_key = "settings.anim.options.pulse" },
+  { value = "wave_around", label_key = "settings.anim.options.wave_around" },
+  { value = "stretch", label_key = "settings.anim.options.stretch" },
+  { value = "ocean_wave", label_key = "settings.anim.options.ocean_wave" },
+  { value = "static_outline", label_key = "settings.anim.options.static_outline" },
+  { value = "orbit_comet", label_key = "settings.anim.options.orbit_comet" },
+  { value = "aurora_sweep", label_key = "settings.anim.options.aurora_sweep" },
+  { value = "wavy_line", label_key = "settings.anim.options.wavy_line" },
+  { value = "wavy_line_voice", label_key = "settings.anim.options.wavy_line_voice" },
+  { value = "wavy_line_pulse", label_key = "settings.anim.options.wavy_line_pulse" },
+  { value = "wavy_line_stretch", label_key = "settings.anim.options.wavy_line_stretch" },
+  { value = "wavy_line_outline", label_key = "settings.anim.options.wavy_line_outline" },
+  { value = "wavy_line_static", label_key = "settings.anim.options.wavy_line_static" },
+  { value = "player_wave", label_key = "settings.anim.options.player_wave" },
+  { value = "wiggly_outline", label_key = "settings.anim.options.wiggly_outline" },
+]
+visible_when = { key = "notif_pill_enabled", values = ["true"] }
+
+[[setting]]
+key = "color_notification"
+type = "color"
+label_key = "settings.color_notification.label"
+description_key = "settings.color_notification.description"
+default = "#0A84FF"
+visible_when = { key = "notif_pill_enabled", values = ["true"] }
+
+[[setting]]
+key = "notif_ignore_apps"
+type = "string"
+label_key = "settings.notif_ignore_apps.label"
+description_key = "settings.notif_ignore_apps.description"
+default = ""
+visible_when = { key = "notif_pill_enabled", values = ["true"] }
+
+[[setting]]
+key = "conn_pill_enabled"
+type = "bool"
+label_key = "settings.conn_pill_enabled.label"
+description_key = "settings.conn_pill_enabled.description"
+default = true
+
+[[setting]]
+key = "conn_pill_network"
+type = "bool"
+label_key = "settings.conn_pill_network.label"
+description_key = "settings.conn_pill_network.description"
+default = true
+visible_when = { key = "conn_pill_enabled", values = ["true"] }
+
+[[setting]]
+key = "conn_pill_bluetooth"
+type = "bool"
+label_key = "settings.conn_pill_bluetooth.label"
+description_key = "settings.conn_pill_bluetooth.description"
+default = true
+visible_when = { key = "conn_pill_enabled", values = ["true"] }
+
+[[setting]]
+key = "conn_pill_seconds"
+type = "int"
+label_key = "settings.conn_pill_seconds.label"
+description_key = "settings.conn_pill_seconds.description"
+default = 4
+min = 3
+max = 30
+step = 1
+visible_when = { key = "conn_pill_enabled", values = ["true"] }
+
+[[setting]]
+key = "anim_connection"
+type = "select"
+label_key = "settings.anim_connection.label"
+description_key = "settings.anim_connection.description"
+default = "pulse"
+options = [
+  { value = "pulse", label_key = "settings.anim.options.pulse" },
+  { value = "wave_around", label_key = "settings.anim.options.wave_around" },
+  { value = "stretch", label_key = "settings.anim.options.stretch" },
+  { value = "ocean_wave", label_key = "settings.anim.options.ocean_wave" },
+  { value = "static_outline", label_key = "settings.anim.options.static_outline" },
+  { value = "orbit_comet", label_key = "settings.anim.options.orbit_comet" },
+  { value = "aurora_sweep", label_key = "settings.anim.options.aurora_sweep" },
+  { value = "wavy_line", label_key = "settings.anim.options.wavy_line" },
+  { value = "wavy_line_voice", label_key = "settings.anim.options.wavy_line_voice" },
+  { value = "wavy_line_pulse", label_key = "settings.anim.options.wavy_line_pulse" },
+  { value = "wavy_line_stretch", label_key = "settings.anim.options.wavy_line_stretch" },
+  { value = "wavy_line_outline", label_key = "settings.anim.options.wavy_line_outline" },
+  { value = "wavy_line_static", label_key = "settings.anim.options.wavy_line_static" },
+  { value = "player_wave", label_key = "settings.anim.options.player_wave" },
+  { value = "wiggly_outline", label_key = "settings.anim.options.wiggly_outline" },
+]
+visible_when = { key = "conn_pill_enabled", values = ["true"] }
+
+[[setting]]
+key = "color_connection"
+type = "color"
+label_key = "settings.color_connection.label"
+description_key = "settings.color_connection.description"
+default = "#06B6D4"
+visible_when = { key = "conn_pill_enabled", values = ["true"] }
+
+# ── Hardware, Utilities & Tools Settings ─────────────────────────────────────
 
 [[setting]]
 key = "fan_control_enabled"
@@ -460,13 +612,6 @@ default = ""
 advanced = true
 
 [[setting]]
-key = "sound_boost"
-type = "bool"
-label_key = "settings.sound_boost.label"
-description_key = "settings.sound_boost.description"
-default = true
-
-[[setting]]
 key = "auto_clean_url"
 type = "bool"
 label_key = "settings.auto_clean_url.label"
@@ -559,12 +704,11 @@ hover_highlight = false
   type = "select"
   label_key = "widget.click_action.label"
   description_key = "widget.click_action.description"
-  default = "menu"
+  default = "hub"
   options = [
-    { value = "menu", label_key = "widget.click_action.options.menu" },
+    { value = "hub", label_key = "widget.click_action.options.hub" },
     { value = "auto", label_key = "widget.click_action.options.auto" },
     { value = "control_center", label_key = "widget.click_action.options.control_center" },
-    { value = "hub", label_key = "widget.click_action.options.hub" },
   ]
 
   [[widget.setting]]
@@ -637,6 +781,10 @@ position = "auto"
 open_near_click = true
 keyboard_focus = "on_demand"
 
+[[shortcut]]
+id = "gaming"
+entry = "shortcut_gaming.luau"
+
 [[launcher_provider]]
 id = "launcher"
 entry = "launcher.luau"
@@ -647,9 +795,31 @@ include_in_global_search = false
 [[panel]]
 id = "menu"
 entry = "panel_menu.luau"
-width = 440
-height = 400
+width = 360
+height = 360
 placement = "floating"
 position = "auto"
 open_near_click = true
 keyboard_focus = "on_demand"
+
+[[layer]]
+id = "shelf_strip"
+entry = "layer_shelf_strip.luau"
+layer = "overlay"
+anchors = ["right"]
+width = 6
+height = 200
+exclusive_zone = 0
+keyboard = "none"
+output = "all"
+
+[[layer]]
+id = "shelf_card"
+entry = "layer_shelf_card.luau"
+layer = "overlay"
+anchors = ["right"]
+width = 328
+height = 220
+exclusive_zone = 0
+keyboard = "on_demand"
+output = "focused"

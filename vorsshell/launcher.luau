@@ -6,13 +6,20 @@
 local common = require("./lib/common.luau")
 
 local ACTIONS = {
-  { id = "hub:agents", title = "VorsShell: Agents", subtitle = "Live AI agents, light preview & API usage", glyph = "sparkles" },
-  { id = "hub:system", title = "VorsShell: Hardware & Fans", subtitle = "Telemetry, fan curves, GPU tuning & DDC", glyph = "cpu" },
-  { id = "hub:sound", title = "VorsShell: Sound & Mixer", subtitle = "Devices, per-app volume & output routing", glyph = "volume" },
-  { id = "hub:windows", title = "VorsShell: Windows & Layout", subtitle = "Live Umbriel windows, snap & monitors", glyph = "layout-2" },
-  { id = "hub:utilities", title = "VorsShell: Utilities", subtitle = "Keep awake, night light, clipboard & snippets", glyph = "bolt" },
+  { id = "hub:agents", title = "VorsShell: Agents", subtitle = "Running agents, waiting questions & plan limits", glyph = "sparkles" },
+  { id = "hub:pill", title = "VorsShell: Pill", subtitle = "Agent, notification & connection effects, clock & size", glyph = "capsule-horizontal" },
+  { id = "hub:system", title = "VorsShell: Hardware", subtitle = "Fan curves, GPU tuning, lighting & monitors", glyph = "cpu" },
   { id = "hub:shelf", title = "VorsShell: Quick Shelf", subtitle = "Parked files, links, ZIP & KDE Connect", glyph = "box" },
-  { id = "hub:tools", title = "VorsShell: Tools & Cleaner", subtitle = "Capture, record, media, ports & Nix GC", glyph = "tool" },
+  { id = "hub:awake", title = "VorsShell: Keep Awake", subtitle = "Prevent idle sleep", glyph = "coffee" },
+  { id = "hub:night", title = "VorsShell: Night Light", subtitle = "Display warmth", glyph = "moon" },
+  { id = "hub:clipboard", title = "VorsShell: Clipboard", subtitle = "URL cleaner & quick actions", glyph = "clipboard" },
+  { id = "hub:snippets", title = "VorsShell: Snippets", subtitle = "Reusable text", glyph = "scissors" },
+  { id = "hub:gaming", title = "VorsShell: Gaming Mode", subtitle = "Toggle and options", glyph = "device-gamepad-2" },
+  { id = "hub:capture", title = "VorsShell: Capture", subtitle = "Screenshots & screen recording", glyph = "camera" },
+  { id = "hub:media", title = "VorsShell: Media Tools", subtitle = "Convert and compress with ffmpeg", glyph = "movie" },
+  { id = "hub:ports", title = "VorsShell: Ports", subtitle = "Listening ports", glyph = "plug" },
+  { id = "hub:cleaner", title = "VorsShell: Cleaner", subtitle = "Nix store, journal & old downloads", glyph = "trash" },
+  { id = "hub:packages", title = "VorsShell: Packages", subtitle = "Nix profile & Flatpak apps", glyph = "package" },
   { id = "cmd:settings", title = "VorsShell Settings", subtitle = "Configure animations, agent colors, cuts & options", glyph = "settings" },
   { id = "cmd:refresh_agents", title = "Refresh AI Agents", subtitle = "Rescan active sessions and usage logs", glyph = "refresh" },
   { id = "cmd:test_done", title = "Test Agent Finish Animation", subtitle = "Trigger completion animation on the center pill", glyph = "circle-check" },
@@ -21,7 +28,8 @@ local ACTIONS = {
   { id = "cmd:gaming_on", title = "Enable Gaming Mode", subtitle = "Apply Gaming Mode performance tweaks", glyph = "device-gamepad-2" },
   { id = "cmd:gaming_off", title = "Disable Gaming Mode", subtitle = "Restore previous cooling, Docker, animations & DND state", glyph = "device-gamepad-2" },
   { id = "cmd:keep_awake_toggle", title = "Toggle Keep Awake", subtitle = "Prevent idle sleep with systemd-inhibit", glyph = "coffee" },
-  { id = "cmd:shelf_add_clipboard", title = "Park Clipboard to Shelf", subtitle = "Save current clipboard text to Quick Shelf", glyph = "pin" },
+  { id = "cmd:shelf_overlay_toggle", title = "Toggle Minimal Shelf Overlay", subtitle = "Open or close the hover Shelf card", glyph = "box" },
+  { id = "cmd:shelf_add_clipboard", title = "Park Clipboard to Shelf", subtitle = "Save current clipboard files, images, or text to Shelf", glyph = "pin" },
   { id = "fan:auto", title = "Fan Profile: Auto (BIOS)", subtitle = "Return fan control to motherboard", glyph = "propeller" },
   { id = "fan:silent", title = "Fan Profile: Silent", subtitle = "Quiet curve via sys-fanctl", glyph = "propeller" },
   { id = "fan:balanced", title = "Fan Profile: Balanced", subtitle = "Balanced curve via sys-fanctl", glyph = "propeller" },
@@ -77,16 +85,7 @@ function onActivate(id)
   if id == "cmd:settings" then
     noctalia.openSettings()
   elseif string.sub(id, 1, 4) == "hub:" then
-    local tab = string.sub(id, 5)
-    local prev = noctalia.state.get("hub_requested_tab")
-    local seq = (if type(prev) == "table" and type(prev.seq) == "number" then prev.seq else 0) + 1
-    noctalia.state.set("hub_requested_tab", { seq = seq, tab = tab })
-    local extraId = common.mountedExtraTabId()
-    if extraId ~= nil then
-      noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
-    else
-      noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "msereda07/vorsshell:hub", tab })
-    end
+    common.openHub(string.sub(id, 5))
   elseif string.sub(id, 1, 4) == "cmd:" then
     common.sendServiceCmd(string.sub(id, 5))
   elseif string.sub(id, 1, 4) == "fan:" then

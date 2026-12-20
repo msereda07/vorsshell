@@ -15,7 +15,7 @@ end)
 
 render = function()
   panel.render(ui.column({ gap = 10, flexGrow = 1 }, {
-    ui_h.panelHeader("Hardware & Fans", view.subtitle(), "cpu", view.headerActions()),
+    ui_h.panelHeader("Hardware", view.subtitle(), "cpu", view.headerActions()),
     ui.scroll({ key = "system-scroll", flexGrow = 1, gap = 10 }, {
       view.build(),
     }),
@@ -37,7 +37,6 @@ end
 
 function update()
   if isOpen then
-    view.tick()
     render()
   end
 end

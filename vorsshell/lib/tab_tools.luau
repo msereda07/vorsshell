@@ -2,6 +2,7 @@
 -- Tools tab view: Capture/OCR/Color Pick/Screen Record (gpu-screen-recorder),
 -- Media Tools (ffmpeg), Listening Ports manager, System Cleaner (caches, Nix GC,
 -- journal vacuum, messaging downloads), and Packages overview.
+-- `section` limits the view to one card (the hub shows one at a time); nil shows all.
 
 local common = require("./common.luau")
 local ui_h = require("./ui_helpers.luau")
@@ -187,17 +188,26 @@ function M.create(onRedraw: () -> ())
 
   local api = {}
 
-  function api.onOpen()
-    checkRecording()
-    scanPorts()
-    probePackages()
+  function api.onOpen(section: string?)
+    if section == nil or section == "capture" then
+      checkRecording()
+    end
+    if section == nil or section == "ports" then
+      scanPorts()
+    end
+    if section == nil or section == "packages" then
+      probePackages()
+    end
   end
 
   function api.onClose()
     state.confirmGc = false
   end
 
-  function api.headerActions()
+  function api.headerActions(section: string?)
+    if section ~= nil and section ~= "ports" and section ~= "packages" then
+      return {}
+    end
     return {
       ui.button({
         key = "tools-refresh",
@@ -225,8 +235,13 @@ function M.create(onRedraw: () -> ())
     return "Capture, recording, media, ports & cleaner"
   end
 
-  function api.build()
+  function api.build(section: string?)
     local sections = {}
+    local function add(id: string, card: any)
+      if section == nil or section == id then
+        table.insert(sections, card)
+      end
+    end
     local isUmbriel = noctalia.compositor.name() == "umbriel"
 
     -- ── Capture, OCR & Screen Record Card ──
@@ -302,7 +317,7 @@ function M.create(onRedraw: () -> ())
       }))
     end
 
-    table.insert(sections, ui_h.card("Capture & Screen Recording", {
+    add("capture", ui_h.card("Capture & Screen Recording", {
       key = "tools-capture",
       glyph = "camera",
       right = if state.recording then ui_h.badge("REC", "error_container", "error") else nil,
@@ -310,7 +325,7 @@ function M.create(onRedraw: () -> ())
 
     -- ── Media Tools Card (ffmpeg) ──
     if noctalia.commandExists("ffmpeg") then
-      table.insert(sections, ui_h.card("Media Tools (ffmpeg)", {
+      add("media", ui_h.card("Media Tools (ffmpeg)", {
         key = "tools-media",
         glyph = "video",
       }, {
@@ -407,7 +422,7 @@ function M.create(onRedraw: () -> ())
         }))
       end
     end
-    table.insert(sections, ui_h.card("Listening Ports", {
+    add("ports", ui_h.card("Listening Ports", {
       key = "tools-ports",
       glyph = "plug",
       right = ui.button({
@@ -509,7 +524,7 @@ function M.create(onRedraw: () -> ())
       ))
     end
 
-    table.insert(sections, ui_h.card("System Cleaner", {
+    add("cleaner", ui_h.card("System Cleaner", {
       key = "tools-cleaner",
       glyph = "trash",
     }, cleanChildren))
@@ -551,10 +566,16 @@ function M.create(onRedraw: () -> ())
       if #pkgBtns > 0 then
         table.insert(pkgChildren, ui.row({ gap = 6 }, pkgBtns))
       end
-      table.insert(sections, ui_h.card("Packages", {
+      add("packages", ui_h.card("Packages", {
         key = "tools-pkgs",
         glyph = "package",
       }, pkgChildren))
+    end
+
+    if #sections == 0 then
+      table.insert(sections, ui_h.card(nil, {}, {
+        ui_h.emptyState("tool", "Nothing to show here", if section == "media" then "Install ffmpeg to use the media tools." else "No Nix profile or Flatpak apps were found."),
+      }))
     end
 
     return ui.column({ gap = 10 }, sections)

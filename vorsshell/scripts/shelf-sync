@@ -1,0 +1,1696 @@
+#!/usr/bin/env python3
+"""VorsShell TwinDesk-style secure P2P Shelf Pairing & Sync daemon/CLI.
+
+Run with `python3 -I`. Python 3 stdlib only (no pip deps, no `openssl` binary: the shell's PATH may not
+have one, so the identity is generated through the libcrypto that the ssl module already links).
+
+Security model (inspired by TwinDesk):
+  - Per-device persistent ECDSA P-256 X.509 identity certificate (<data>/sync/device.{key,crt}).
+  - Local LAN discovery via UDP broadcast (default port 47851), plus direct IP[:port] pairing
+    for client-isolated Wi-Fi, Tailscale, WireGuard, or VPN networks.
+  - Commit-reveal 6-digit SAS pairing over TLS:
+      * Requester commits sha256(nonce_a || cert_a_der) before seeing responder's nonce_b.
+      * Both sides derive the identical 6-digit code over both certificates and both nonces and
+        require explicit user confirmation. Key possession is proven by every later mTLS handshake.
+  - All shelf synchronization runs over Mutual TLS (mTLS) pinned strictly to paired peer
+    certificates (OpenSSL verification against trusted_peers.pem + explicit DER SHA-256 pin
+    check). Unauthenticated sockets can NEVER invoke sync or file commands.
+  - Off until the user enables it: no socket is opened before that.
+  - Remote file paths are NEVER trusted; synced files are SHA-256 verified, size-capped, and
+    written with sanitized basenames (0600) strictly inside <data>/shelf-store/synced/.
+
+Usage:
+  shelf-sync daemon --data-dir DIR [--port 47850] [--discovery-port 47851] [--bind 0.0.0.0]
+  shelf-sync ctl DIR JSON_CMD
+  shelf-sync status DIR
+"""
+import asyncio
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import re
+import secrets
+import select
+import signal
+import socket
+import ssl
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+PROTO_TAG = "vorsshell-shelf-1"
+DEFAULT_PORT = 47850
+DEFAULT_DISCOVERY_PORT = 47851
+PAIR_TIMEOUT_S = 60.0
+PEER_STALE_S = 18.0
+TOMBSTONE_TTL_MS = 7 * 24 * 3600 * 1000
+MAX_LINE_BYTES = 2 * 1024 * 1024
+FILE_CHUNK_BYTES = 128 * 1024
+MAX_ITEMS = 100  # keep equal to SHELF_MAX_ITEMS in service.luau
+MAX_NEARBY = 32
+KINDS = ("text", "link", "file", "image")
+RECONNECT_S = 15.0
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def private_dir(path: str) -> None:
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+def atomic_write(path: str, data: str, mode: int = 0o600) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    private_dir(parent)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".tmp-")
+    try:
+        os.chmod(tmp, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def sanitize_filename(name: str) -> str:
+    base = os.path.basename((name or "").replace("\\", "/")).strip()
+    base = re.sub(r"[\x00-\x1f\x7f/\\]+", "_", base)
+    base = base.lstrip(".")
+    if not base or base in (".", ".."):
+        base = "file"
+    if len(base) > 120:
+        stem, ext = os.path.splitext(base)
+        base = stem[: max(1, 120 - len(ext))] + ext[:20]
+    return base
+
+
+def sha256_file(path: str, max_bytes: Optional[int] = None) -> Tuple[str, int]:
+    h = hashlib.sha256()
+    total = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise ValueError("file exceeds size limit")
+            h.update(chunk)
+    return h.hexdigest(), total
+
+
+def local_lan_ips() -> List[str]:
+    ips: List[str] = []
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("10.255.255.255", 1))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                ips.append(ip)
+        finally:
+            s.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and ip not in ips:
+                ips.append(ip)
+    except OSError:
+        pass
+    return ips or ["127.0.0.1"]
+
+
+def parse_host_port(raw: str, default_port: int) -> Tuple[str, int]:
+    s = (raw or "").strip()
+    if not s:
+        raise ValueError("empty address")
+    if s.startswith("["):
+        m = re.match(r"^\[([^\]]+)\](?::(\d+))?$", s)
+        if not m:
+            raise ValueError("invalid IPv6 address")
+        host = m.group(1)
+        port = int(m.group(2)) if m.group(2) else default_port
+    elif s.count(":") == 1:
+        host, p = s.rsplit(":", 1)
+        port = int(p)
+    else:
+        host = s
+        port = default_port
+    if not host or not (1 <= port <= 65535):
+        raise ValueError("invalid host or port")
+    return host, port
+
+
+# ── Cryptography helpers (libcrypto via ctypes + hashlib) ────────────────────
+
+def cert_pem_to_der(cert_pem: str) -> bytes:
+    """Decode and validate one PEM certificate (raises ValueError)."""
+    der = ssl.PEM_cert_to_DER_cert(cert_pem)
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=der)
+    except ssl.SSLError as e:
+        raise ValueError("invalid X.509 certificate") from e
+    return der
+
+
+def generate_identity(cn: str) -> Tuple[bytes, bytes]:
+    """Return (key_pem, cert_pem): a fresh P-256 key and its 10-year self-signed certificate."""
+    import _ssl
+
+    lib = ctypes.CDLL(_ssl.__file__)
+    ptr, num, txt = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
+
+    def call(name: str, restype: Any, *args: Tuple[Any, Any]) -> Any:
+        f = getattr(lib, name)
+        f.restype, f.argtypes = restype, [t for t, _ in args]
+        r = f(*[v for _, v in args])
+        if not r:
+            raise RuntimeError(f"libcrypto {name} failed")
+        return r
+
+    def to_pem(write: str, *args: Tuple[Any, Any]) -> bytes:
+        bio = call("BIO_new", ptr, (ptr, call("BIO_s_mem", ptr)))
+        call(write, num, (ptr, bio), *args)
+        buf = ctypes.create_string_buffer(16384)
+        n = call("BIO_read", num, (ptr, bio), (txt, ctypes.cast(buf, txt)), (num, len(buf)))
+        lib.BIO_free.argtypes = [ptr]
+        lib.BIO_free(bio)
+        return buf.raw[:n]
+
+    key = call("EVP_PKEY_Q_keygen", ptr, (ptr, None), (txt, None), (txt, b"EC"), (txt, b"P-256"))
+    crt = call("X509_new", ptr)
+    call("X509_set_version", num, (ptr, crt), (ctypes.c_long, 2))
+    serial = call("X509_get_serialNumber", ptr, (ptr, crt))
+    call("ASN1_INTEGER_set_uint64", num, (ptr, serial), (ctypes.c_uint64, secrets.randbits(63) | 1))
+    # Backdated a day so a peer with a slightly slow clock still accepts it.
+    for field, offset in (("X509_getm_notBefore", -86400), ("X509_getm_notAfter", 3650 * 86400)):
+        call("X509_gmtime_adj", ptr, (ptr, call(field, ptr, (ptr, crt))), (ctypes.c_long, offset))
+    call("X509_set_pubkey", num, (ptr, crt), (ptr, key))
+    name = call("X509_get_subject_name", ptr, (ptr, crt))
+    call("X509_NAME_add_entry_by_txt", num, (ptr, name), (txt, b"CN"), (num, 0x1001), (txt, cn.encode("ascii")),
+         (num, -1), (num, -1), (num, 0))
+    call("X509_set_issuer_name", num, (ptr, crt), (ptr, name))
+    for nid, value in (
+        (87, b"critical,CA:FALSE"),  # basicConstraints
+        (83, b"critical,digitalSignature,keyEncipherment"),  # keyUsage
+        (126, b"serverAuth,clientAuth"),  # extendedKeyUsage
+    ):
+        ext = call("X509V3_EXT_conf_nid", ptr, (ptr, None), (ptr, None), (num, nid), (txt, value))
+        call("X509_add_ext", num, (ptr, crt), (ptr, ext), (num, -1))
+    call("X509_sign", num, (ptr, crt), (ptr, key), (ptr, call("EVP_sha256", ptr)))
+    # ponytail: key/cert structs are not freed; this runs once per install.
+    key_pem = to_pem("PEM_write_bio_PrivateKey", (ptr, key), (ptr, None), (ptr, None), (num, 0), (ptr, None), (ptr, None))
+    return key_pem, to_pem("PEM_write_bio_X509", (ptr, crt))
+
+
+def cert_fingerprint_der(der: bytes) -> str:
+    return hashlib.sha256(der).hexdigest()
+
+
+def ensure_identity(sync_dir: str) -> Dict[str, Any]:
+    private_dir(sync_dir)
+    key_path = os.path.join(sync_dir, "device.key")
+    crt_path = os.path.join(sync_dir, "device.crt")
+    if not (os.path.isfile(key_path) and os.path.isfile(crt_path)):
+        key_pem, crt_pem = generate_identity(f"vorsshell-{secrets.token_hex(6)}")
+        atomic_write(key_path, key_pem.decode("ascii"))
+        atomic_write(crt_path, crt_pem.decode("ascii"))
+    os.chmod(key_path, 0o600)
+    with open(crt_path, "r", encoding="utf-8") as f:
+        cert_pem = f.read()
+    cert_der = cert_pem_to_der(cert_pem)
+    fp = cert_fingerprint_der(cert_der)
+    return {
+        "keyPath": key_path,
+        "certPath": crt_path,
+        "certPem": cert_pem,
+        "certDer": cert_der,
+        "fingerprint": fp,
+        "deviceId": fp[:16],
+    }
+
+
+def compute_commit(nonce_a: bytes, cert_a_der: bytes) -> str:
+    return hashlib.sha256(b"vorsshell-commit-v1:" + nonce_a + cert_a_der).hexdigest()
+
+
+def compute_sas_code(fp_a: str, fp_b: str, nonce_a: bytes, nonce_b: bytes) -> str:
+    lo, hi = (fp_a, fp_b) if fp_a <= fp_b else (fp_b, fp_a)
+    digest = hashlib.sha256(
+        b"vorsshell-sas-v1:"
+        + lo.encode("ascii")
+        + b":"
+        + hi.encode("ascii")
+        + b":"
+        + nonce_a
+        + b":"
+        + nonce_b
+    ).digest()
+    num = int.from_bytes(digest[:4], "big") % 1_000_000
+    return f"{num:06d}"
+
+
+def format_sas(code: str) -> str:
+    return f"{code[:3]} {code[3:]}" if len(code) == 6 else code
+
+
+# ── Deterministic CRDT / LWW Shelf Merge ─────────────────────────────────────
+
+def clean_name(name: Any, fallback: str = "Device") -> str:
+    """Peer-supplied names end up in notifications: keep plain characters only."""
+    return re.sub(r"[^\w .()'-]", "", str(name or "")).strip()[:40] or fallback
+
+
+def clean_remote_items(raw: Any) -> List[Dict[str, Any]]:
+    """Validate a peer's item list: known fields, known kinds, sane types. Bad entries are dropped."""
+    out = []
+    for it in raw if isinstance(raw, list) else []:
+        if not isinstance(it, dict) or not isinstance(it.get("id"), str) or not 0 < len(it["id"]) <= 128:
+            continue
+        if it.get("kind") not in KINDS:
+            continue
+        try:
+            item = {k: int(it.get(k) or 0) for k in ("addedAt", "updatedAt", "fileSize")}
+        except (TypeError, ValueError, OverflowError):
+            continue
+        value = str(it.get("value") or "")
+        kind = it["kind"]
+        if kind == "link" and not re.match(r"https?://", value, re.I):
+            kind = "text"  # links are handed to xdg-open; never let a peer pick the scheme
+        item.update({
+            "id": it["id"],
+            "kind": kind,
+            "value": value,
+            "label": str(it.get("label") or "")[:200],
+            "pinned": it.get("pinned") is True,
+            "originDevice": str(it.get("originDevice") or "")[:64],
+            "originName": clean_name(it.get("originName"), ""),
+        })
+        if kind in ("file", "image"):
+            item["fileName"] = sanitize_filename(str(it.get("fileName") or ""))
+            item["fileSha256"] = str(it.get("fileSha256") or "")
+        else:
+            del item["fileSize"]
+        out.append(item)
+    return out
+
+
+def clean_tombstones(raw: Any) -> Dict[str, Dict[str, Any]]:
+    out = {}
+    for tid, t in raw.items() if isinstance(raw, dict) else []:
+        try:
+            out[str(tid)[:128]] = {"updatedAt": int(t["updatedAt"]), "originDevice": str(t.get("originDevice") or "")[:64]}
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            continue
+    return out
+
+
+def sort_items(items: Any) -> List[Dict[str, Any]]:
+    return sorted(
+        items,
+        key=lambda x: (
+            0 if x.get("pinned") else 1,
+            -int(x.get("addedAt") or x.get("updatedAt") or 0),
+            str(x.get("id") or ""),
+        ),
+    )[:MAX_ITEMS]
+
+
+def _version_tuple(obj: Dict[str, Any]) -> Tuple[int, str]:
+    ts = int(obj.get("updatedAt") or obj.get("addedAt") or 0)
+    org = str(obj.get("originDevice") or "")
+    return (ts, org)
+
+
+def merge_shelf_states(
+    local_items: List[Dict[str, Any]],
+    local_tombs: Dict[str, Dict[str, Any]],
+    remote_items: List[Dict[str, Any]],
+    remote_tombs: Dict[str, Dict[str, Any]],
+    remote_trusted: bool = False,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]], List[Dict[str, Any]], bool]:
+    """Deterministically merge local and remote shelf states.
+
+    remote_trusted: the "remote" side is this device too (daemon vs. shelf.json), so paths are kept.
+
+    Returns (merged_items, merged_tombstones, remote_files_needed, changed).
+    """
+    cutoff = now_ms() - TOMBSTONE_TTL_MS
+    by_id: Dict[str, Dict[str, Any]] = {}
+    tombs: Dict[str, Dict[str, Any]] = {}
+
+    for side in (clean_tombstones(local_tombs), clean_tombstones(remote_tombs)):
+        for sid, t in side.items():
+            if t["updatedAt"] >= cutoff and (sid not in tombs or _version_tuple(t) > _version_tuple(tombs[sid])):
+                tombs[sid] = t
+
+    local_map: Dict[str, Dict[str, Any]] = {}
+    for it in local_items or []:
+        if isinstance(it, dict) and it.get("id"):
+            local_map[str(it["id"])] = dict(it)
+
+    remote_map: Dict[str, Dict[str, Any]] = {}
+    for it in remote_items or []:
+        if isinstance(it, dict) and it.get("id"):
+            remote_map[str(it["id"])] = dict(it)
+
+    all_ids = set(local_map.keys()) | set(remote_map.keys())
+    files_needed: List[Dict[str, Any]] = []
+
+    for sid in all_ids:
+        loc = local_map.get(sid)
+        rem = remote_map.get(sid)
+        tomb = tombs.get(sid)
+
+        winner: Optional[Dict[str, Any]] = None
+        from_remote = False
+        if loc is not None and rem is not None:
+            if _version_tuple(rem) > _version_tuple(loc):
+                winner = dict(rem)
+                from_remote = True
+                # Preserve existing local file path if SHA-256 matches
+                if (
+                    winner.get("kind") in ("file", "image")
+                    and loc.get("fileSha256")
+                    and loc.get("fileSha256") == winner.get("fileSha256")
+                    and loc.get("value")
+                    and os.path.isfile(str(loc["value"]))
+                ):
+                    winner["value"] = loc["value"]
+                    from_remote = False
+            else:
+                winner = dict(loc)
+        elif loc is not None:
+            winner = dict(loc)
+        elif rem is not None:
+            winner = dict(rem)
+            from_remote = True
+
+        if winner is None:
+            continue
+        if tomb is not None and _version_tuple(tomb) >= _version_tuple(winner):
+            continue
+
+        kind = str(winner.get("kind") or "text")
+        if from_remote and not remote_trusted and kind in ("file", "image"):
+            # NEVER trust remote path! Require SHA-256 download into local synced store.
+            winner["value"] = ""
+            if winner.get("fileSha256"):
+                files_needed.append(winner)
+            if loc is None:
+                continue
+            winner = dict(loc)  # keep what we have until the newer payload arrives
+
+        by_id[sid] = winner
+
+    merged = sort_items(by_id.values())
+
+    def _sig(items: List[Dict[str, Any]], ts: Dict[str, Dict[str, Any]]) -> str:
+        by = sorted(items, key=lambda x: str(x.get("id") or ""))
+        return json.dumps({"i": by, "t": ts}, sort_keys=True)
+
+    changed = _sig(merged, tombs) != _sig(list(local_map.values()), clean_tombstones(local_tombs))
+    return merged, tombs, files_needed, changed
+
+
+# ── JSON line framing over asyncio streams ───────────────────────────────────
+
+async def send_msg(writer: asyncio.StreamWriter, obj: Dict[str, Any]) -> None:
+    line = (json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8", "replace")
+    writer.write(line)
+    await writer.drain()
+
+
+async def recv_msg(reader: asyncio.StreamReader, timeout: float = 20.0) -> Optional[Dict[str, Any]]:
+    try:
+        raw = await asyncio.wait_for(reader.readline(), timeout=timeout)
+    except (asyncio.TimeoutError, ValueError, OSError):  # ValueError: line over the stream limit
+        return None
+    if not raw or len(raw) > MAX_LINE_BYTES:
+        return None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        return None
+
+
+# ── UDP LAN Discovery Protocol ───────────────────────────────────────────────
+
+class DiscoveryProtocol(asyncio.DatagramProtocol):
+    def __init__(self, daemon: "ShelfSyncDaemon"):
+        self.daemon = daemon
+        self.transport: Optional[asyncio.DatagramTransport] = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport  # type: ignore[assignment]
+
+    def datagram_received(self, data: bytes, addr: Tuple[str, int]) -> None:
+        if len(data) > 2048:
+            return
+        try:
+            msg = json.loads(data.decode("utf-8"))
+        except ValueError:
+            return
+        if not isinstance(msg, dict) or msg.get("proto") != PROTO_TAG:
+            return
+        pid = str(msg.get("id") or "")
+        if not pid or pid == self.daemon.identity["deviceId"]:
+            return
+        port = msg.get("port")
+        if not re.fullmatch(r"[0-9a-f]{16}", pid) or not isinstance(port, int) or not 1 <= port <= 65535:
+            return
+        self.daemon.on_discovery_beacon(pid, clean_name(msg.get("name")), addr[0], port)
+
+
+# ── Main Sync Daemon ─────────────────────────────────────────────────────────
+
+class ShelfSyncDaemon:
+    def __init__(
+        self,
+        data_dir: str,
+        bind_host: str = "0.0.0.0",
+        port_override: Optional[int] = None,
+        discovery_port_override: Optional[int] = None,
+        enable_discovery: bool = True,
+        emit_stdout: bool = True,
+    ):
+        self.data_dir = os.path.abspath(data_dir)
+        self.sync_dir = os.path.join(self.data_dir, "sync")
+        self.store_dir = os.path.join(self.data_dir, "shelf-store")
+        self.synced_files_dir = os.path.join(self.store_dir, "synced")
+        private_dir(self.sync_dir)
+        private_dir(self.store_dir)
+        private_dir(self.synced_files_dir)
+
+        self.bind_host = bind_host
+        self.enable_discovery = enable_discovery
+        self.emit_stdout = emit_stdout
+
+        self.config_path = os.path.join(self.sync_dir, "config.json")
+        self.peers_path = os.path.join(self.sync_dir, "peers.json")
+        self.trusted_pem_path = os.path.join(self.sync_dir, "trusted_peers.pem")
+        self.control_sock_path = os.path.join(self.sync_dir, "control.sock")
+        self.tombs_path = os.path.join(self.sync_dir, "tombstones.json")
+
+        self.identity = ensure_identity(self.sync_dir)
+        self.config = self._load_config(port_override, discovery_port_override)
+        self.peers: Dict[str, Dict[str, Any]] = self._load_peers()
+        self._rebuild_trusted_pem()
+
+        self.items: List[Dict[str, Any]] = []
+        self.tombstones: Dict[str, Dict[str, Any]] = {}
+
+        self.discovered: Dict[str, Dict[str, Any]] = {}
+        self.connected_peers: Dict[str, asyncio.StreamWriter] = {}
+        self.peer_errors: Dict[str, str] = {}
+        self.pending_pair: Optional[Dict[str, Any]] = None
+        self.pair_decision_fut: Optional[asyncio.Future] = None
+        self.pair_rate: Dict[str, List[float]] = {}
+
+        self.tcp_server: Optional[asyncio.base_events.Server] = None
+        self.ctl_server: Optional[asyncio.base_events.Server] = None
+        self.ctl_sock_ino: int = 0
+        self.udp_transport: Optional[asyncio.DatagramTransport] = None
+        self.actual_port: int = int(self.config["port"])
+        self.net_error = ""
+        self._last_status = ""
+        self.stop_event = asyncio.Event()
+        self._bg_tasks: List[asyncio.Task] = []
+        self._events_hook: Optional[Any] = None
+
+    def _load_config(self, port_override: Optional[int], disc_override: Optional[int]) -> Dict[str, Any]:
+        cfg = {
+            "enabled": False,
+            "deviceName": clean_name(socket.gethostname()),
+            "port": DEFAULT_PORT,
+            "discoveryPort": DEFAULT_DISCOVERY_PORT,
+            "autoSync": True,
+            "syncFiles": True,
+            "maxFileMb": 25,
+        }
+        if os.path.isfile(self.config_path):
+            try:
+                loaded = json.loads(open(self.config_path, "r", encoding="utf-8").read())
+                if isinstance(loaded, dict):
+                    cfg.update(loaded)
+            except (OSError, ValueError):
+                pass
+        if port_override is not None:
+            cfg["port"] = int(port_override)
+        if disc_override is not None:
+            cfg["discoveryPort"] = int(disc_override)
+        return cfg
+
+    def _save_config(self) -> None:
+        atomic_write(self.config_path, json.dumps(self.config, indent=2))
+
+    def _load_peers(self) -> Dict[str, Dict[str, Any]]:
+        if os.path.isfile(self.peers_path):
+            try:
+                d = json.loads(open(self.peers_path, "r", encoding="utf-8").read())
+                if isinstance(d, dict):
+                    return d
+            except (OSError, ValueError):
+                pass
+        return {}
+
+    def _save_peers(self) -> None:
+        atomic_write(self.peers_path, json.dumps(self.peers, indent=2))
+        self._rebuild_trusted_pem()
+
+    def _rebuild_trusted_pem(self) -> None:
+        pems = [str(p.get("certPem", "")).strip() for p in self.peers.values() if p.get("certPem")]
+        content = ("\n".join(pems) + "\n") if pems else ""
+        atomic_write(self.trusted_pem_path, content, mode=0o600)
+
+    def _read_shelf(self) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+        """shelf.json / tombstones.json as the service wrote them, files hashed. Blocking."""
+        got: List[Any] = []
+        for path in (os.path.join(self.data_dir, "shelf.json"), self.tombs_path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    got.append(json.load(f))
+            except FileNotFoundError:
+                got.append(None)
+        items, tombs = got
+        return self._enrich_local_items(items if isinstance(items, list) else []), clean_tombstones(tombs)
+
+    async def reload_shelf(self) -> None:
+        """Take in the user's edits without losing anything merged from a peer in the meantime."""
+        items, tombs = await asyncio.to_thread(self._read_shelf)
+        self.items, self.tombstones, _, _ = merge_shelf_states(items, tombs, self.items, self.tombstones, remote_trusted=True)
+
+    def emit(self, event: str, payload: Dict[str, Any]) -> None:
+        msg = {"event": event, **payload}
+        if self._events_hook is not None:
+            self._events_hook(msg)
+        if self.emit_stdout:
+            print(json.dumps(msg, separators=(",", ":")), flush=True)
+
+    def status_snapshot(self) -> Dict[str, Any]:
+        now = time.time()
+        nearby = []
+        for pid, d in list(self.discovered.items()):
+            if now - d["lastSeen"] > PEER_STALE_S:
+                del self.discovered[pid]
+                continue
+            nearby.append({
+                "id": pid,
+                "name": d["name"],
+                "host": d["host"],
+                "port": d["port"],
+                "paired": pid in self.peers,
+            })
+
+        paired_list = []
+        for pid, p in self.peers.items():
+            disc = self.discovered.get(pid)
+            disc_online = disc is not None and (now - disc["lastSeen"]) <= PEER_STALE_S
+            last_sync = int(p.get("lastSyncAt") or 0)
+            recently_synced = last_sync > 0 and (now_ms() - last_sync) <= 3000 * RECONNECT_S
+            err = self.peer_errors.get(pid, "")
+            online = not err and (disc_online or recently_synced)
+            paired_list.append({
+                "id": pid,
+                "name": p.get("name") or pid,
+                "host": p.get("host") or "",
+                "port": int(p.get("port") or DEFAULT_PORT),
+                "fingerprint": str(p.get("fingerprint") or "")[:16],
+                "online": online,
+                "lastSyncAt": last_sync,
+                "error": err,
+            })
+        paired_list.sort(key=lambda x: (0 if x["online"] else 1, x["name"].lower()))
+
+        pending = None
+        if self.pending_pair is not None:
+            pending = {
+                "token": self.pending_pair["token"],
+                "peerId": self.pending_pair["peerId"],
+                "peerName": self.pending_pair["peerName"],
+                "peerHost": self.pending_pair["peerHost"],
+                "code": self.pending_pair["code"],
+                "codeFormatted": format_sas(self.pending_pair["code"]),
+                "direction": self.pending_pair["direction"],
+                "expiresAtMs": self.pending_pair["expiresAtMs"],
+            }
+
+        return {
+            "enabled": bool(self.config["enabled"]),
+            "listening": self.tcp_server is not None,
+            "error": self.net_error,
+            "deviceId": self.identity["deviceId"],
+            "deviceName": self.config.get("deviceName") or socket.gethostname(),
+            "fingerprint": self.identity["fingerprint"][:16],
+            "port": self.actual_port,
+            "discoveryPort": int(self.config.get("discoveryPort") or DEFAULT_DISCOVERY_PORT),
+            "addresses": local_lan_ips(),
+            "autoSync": bool(self.config.get("autoSync", True)),
+            "syncFiles": bool(self.config.get("syncFiles", True)),
+            "maxFileMb": int(self.config.get("maxFileMb") or 25),
+            "connectedCount": sum(1 for x in paired_list if x["online"]),
+            "pairedCount": len(self.peers),
+            "paired": paired_list,
+            "nearby": nearby,
+            "pendingPair": pending,
+        }
+
+    def emit_status(self) -> None:
+        snap = self.status_snapshot()
+        key = json.dumps(snap, sort_keys=True)
+        if key != self._last_status:
+            self._last_status = key
+            self.emit("status", {"status": snap})
+
+    def _build_server_ssl_context(self) -> ssl.SSLContext:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(self.identity["certPath"], self.identity["keyPath"])
+        if self.peers and os.path.isfile(self.trusted_pem_path) and os.path.getsize(self.trusted_pem_path) > 0:
+            ctx.load_verify_locations(cafile=self.trusted_pem_path)
+            ctx.verify_mode = ssl.CERT_OPTIONAL
+        else:
+            ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+    def _build_mtls_client_context(self, peer_cert_pem: str) -> ssl.SSLContext:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(cadata=peer_cert_pem)
+        ctx.load_cert_chain(self.identity["certPath"], self.identity["keyPath"])
+        return ctx
+
+    def _build_pairing_client_context(self) -> ssl.SSLContext:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+    async def start(self) -> None:
+        await self._start_control_socket()
+        try:
+            await self.reload_shelf()
+        except (OSError, ValueError) as e:
+            print(f"shelf-sync: cannot read shelf: {e}", file=sys.stderr)
+        if self.config["enabled"]:
+            await self._start_network()
+        self._bg_tasks = [
+            asyncio.create_task(self._discovery_loop()),
+            asyncio.create_task(self._reconnect_loop()),
+            asyncio.create_task(self._socket_guard_loop()),
+        ]
+        self.emit_status()
+
+    async def stop(self) -> None:
+        self.stop_event.set()
+        for t in self._bg_tasks:
+            t.cancel()
+        await self._stop_network()
+        if self.ctl_server is not None:
+            self.ctl_server.close()
+            self.ctl_server = None
+        try:
+            if self.ctl_sock_ino and os.stat(self.control_sock_path).st_ino == self.ctl_sock_ino:
+                os.unlink(self.control_sock_path)
+        except OSError:
+            pass
+
+    async def _start_control_socket(self) -> None:
+        try:
+            os.unlink(self.control_sock_path)
+        except OSError:
+            pass
+        self.ctl_server = await asyncio.start_unix_server(self._handle_control_client, path=self.control_sock_path)
+        os.chmod(self.control_sock_path, 0o600)
+        try:
+            self.ctl_sock_ino = os.stat(self.control_sock_path).st_ino
+        except OSError:
+            self.ctl_sock_ino = 0
+
+    async def _listen(self) -> None:
+        """(Re)open the TLS listener with the current set of trusted peers.
+
+        Never waits for old connections to finish: an idle or hostile one would block pairing and forget.
+        A busy port (the previous daemon during a shell reload) is reported and retried by the guard loop.
+        """
+        if self.tcp_server is not None:
+            self.tcp_server.close()
+            self.tcp_server = None
+        port = int(self.config["port"]) or (self.actual_port if self.net_error == "" else 0)
+        try:
+            self.tcp_server = await asyncio.start_server(
+                self._handle_tcp_client,
+                host=self.bind_host,
+                port=port,
+                ssl=self._build_server_ssl_context(),
+                reuse_address=True,
+                limit=MAX_LINE_BYTES,
+            )
+            self.actual_port = self.tcp_server.sockets[0].getsockname()[1]
+            self.net_error = ""
+        except OSError as e:
+            self.net_error = f"Cannot listen on port {port}: {os.strerror(e.errno) if e.errno else e}"
+
+    async def _start_network(self) -> None:
+        await self._stop_network()
+        await self._listen()
+        if self.enable_discovery:
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                for opt in (socket.SO_REUSEADDR, socket.SO_REUSEPORT, socket.SO_BROADCAST):
+                    sock.setsockopt(socket.SOL_SOCKET, opt, 1)
+                sock.bind(("0.0.0.0", int(self.config["discoveryPort"])))
+                transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(lambda: DiscoveryProtocol(self), sock=sock)
+                self.udp_transport = transport  # type: ignore[assignment]
+            except OSError:
+                self.udp_transport = None
+
+    async def _stop_network(self) -> None:
+        for pid, w in list(self.connected_peers.items()):
+            try:
+                w.close()
+            except Exception:
+                pass
+        self.connected_peers.clear()
+        if self.tcp_server is not None:
+            self.tcp_server.close()
+            self.tcp_server = None
+        self.net_error = ""
+        if self.udp_transport is not None:
+            self.udp_transport.close()
+            self.udp_transport = None
+
+    async def _socket_guard_loop(self) -> None:
+        """Exit when a newer daemon owns the control socket or the shell reading our stdout is gone."""
+        poller = select.poll()
+        if self.emit_stdout:
+            poller.register(sys.stdout.fileno(), 0)  # only POLLERR/POLLHUP
+        while not self.stop_event.is_set():
+            await asyncio.sleep(1.0)
+            try:
+                owned = os.stat(self.control_sock_path).st_ino == self.ctl_sock_ino
+            except OSError:
+                owned = False
+            if not owned or poller.poll(0):
+                self.stop_event.set()
+                return
+            if self.config["enabled"] and self.tcp_server is None:
+                await self._listen()
+                self.emit_status()
+
+    async def _discovery_loop(self) -> None:
+        while not self.stop_event.is_set():
+            if self.config["enabled"] and self.enable_discovery and self.udp_transport is not None:
+                beacon = json.dumps({
+                    "proto": PROTO_TAG,
+                    "id": self.identity["deviceId"],
+                    "name": self.config.get("deviceName") or socket.gethostname(),
+                    "port": self.actual_port,
+                }, separators=(",", ":")).encode("utf-8")
+                disc_port = int(self.config.get("discoveryPort") or DEFAULT_DISCOVERY_PORT)
+                try:
+                    self.udp_transport.sendto(beacon, ("255.255.255.255", disc_port))
+                except OSError:
+                    pass
+            # Prune stale discovered peers
+            now = time.time()
+            pruned = False
+            for pid in list(self.discovered.keys()):
+                if now - self.discovered[pid]["lastSeen"] > PEER_STALE_S:
+                    del self.discovered[pid]
+                    pruned = True
+            if pruned:
+                self.emit_status()
+            await asyncio.sleep(3.5)
+
+    def on_discovery_beacon(self, pid: str, name: str, host: str, port: int) -> None:
+        """Beacons are unauthenticated hints: they say where to dial, the pinned certificate decides who it is."""
+        prev = self.discovered.get(pid)
+        if prev is None and len(self.discovered) >= MAX_NEARBY:
+            return
+        seen = {"name": name, "host": host, "port": port}
+        self.discovered[pid] = {**seen, "lastSeen": time.time()}
+        p = self.peers.get(pid)
+        if p is not None and (p.get("host"), p.get("port")) != (host, port):
+            p.update(host=host, port=port)
+            self._save_peers()
+        if prev is None or any(prev[k] != v for k, v in seen.items()):
+            self.emit_status()
+
+    async def _reconnect_loop(self) -> None:
+        while not self.stop_event.is_set():
+            await asyncio.sleep(RECONNECT_S)
+            if not self.config["enabled"] or not self.config.get("autoSync", True):
+                continue
+            for pid, p in list(self.peers.items()):
+                if pid in self.connected_peers:
+                    continue
+                if p.get("host"):
+                    asyncio.create_task(self.sync_with_peer(pid, silent=True))
+
+    # ── Control socket commands ──────────────────────────────────────────────
+
+    async def _handle_control_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            if not raw:
+                return
+            cmd = json.loads(raw.decode("utf-8"))
+            resp = await self.handle_control_cmd(cmd)
+            writer.write((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+            await writer.drain()
+        except Exception as e:
+            try:
+                writer.write((json.dumps({"ok": False, "error": str(e)}) + "\n").encode("utf-8"))
+                await writer.drain()
+            except Exception:
+                pass
+        finally:
+            writer.close()
+
+    async def handle_control_cmd(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
+        action = str(cmd.get("cmd") or "")
+        if action == "status":
+            return {"ok": True, "status": self.status_snapshot()}
+
+        if action == "set_config":
+            restart_net = False
+            was_enabled = bool(self.config["enabled"])
+            old_port = int(self.config.get("port") or DEFAULT_PORT)
+            old_disc = int(self.config.get("discoveryPort") or DEFAULT_DISCOVERY_PORT)
+            for k in ("enabled", "deviceName", "port", "discoveryPort", "autoSync", "syncFiles", "maxFileMb"):
+                if k in cmd and cmd[k] is not None:
+                    self.config[k] = cmd[k]
+            self.config["enabled"] = self.config["enabled"] is True
+            self.config["deviceName"] = clean_name(self.config.get("deviceName"), clean_name(socket.gethostname()))
+            self.config["port"] = max(1024, min(65535, int(self.config.get("port") or DEFAULT_PORT)))
+            self.config["discoveryPort"] = max(1024, min(65535, int(self.config.get("discoveryPort") or DEFAULT_DISCOVERY_PORT)))
+            self.config["maxFileMb"] = max(1, min(500, int(self.config.get("maxFileMb") or 25)))
+            self._save_config()
+
+            now_enabled = bool(self.config["enabled"])
+            if not now_enabled:
+                await self._stop_network()
+            elif (not was_enabled) or (int(self.config["port"]) != old_port) or (int(self.config["discoveryPort"]) != old_disc):
+                restart_net = True
+            if restart_net:
+                await self.reload_shelf()  # edits are not pushed to us while sync is off
+                await self._start_network()
+            self.emit_status()
+            return {"ok": True, "status": self.status_snapshot()}
+
+        if action == "reload":
+            await self.reload_shelf()
+            if self.config["enabled"] and self.config.get("autoSync", True):
+                asyncio.create_task(self.sync_all_peers())
+            return {"ok": True}
+
+        if action == "sync_now":
+            pid = str(cmd.get("peerId") or "")
+            if pid:
+                ok, err = await self.sync_with_peer(pid)
+                return {"ok": ok, "error": err}
+            await self.sync_all_peers()
+            return {"ok": True}
+
+        if action == "pair_start":
+            if not self.config["enabled"]:
+                return {"ok": False, "error": "Turn Sync on first"}
+            if self.pending_pair is not None:
+                return {"ok": False, "error": "Another pairing request is already in progress"}
+            addr = str(cmd.get("address") or "")
+            peer_id = str(cmd.get("peerId") or "")
+            if not addr and peer_id and peer_id in self.discovered:
+                d = self.discovered[peer_id]
+                addr = f"{d['host']}:{d['port']}"
+            try:
+                host, port = parse_host_port(addr, DEFAULT_PORT)
+            except ValueError as e:
+                return {"ok": False, "error": str(e)}
+            asyncio.create_task(self.initiate_pairing(host, port))
+            return {"ok": True}
+
+        if action == "pair_confirm":
+            token = str(cmd.get("token") or "")
+            if self.pending_pair is None or self.pair_decision_fut is None:
+                return {"ok": False, "error": "No pending pairing request"}
+            if token and token != self.pending_pair["token"]:
+                return {"ok": False, "error": "Pairing token mismatch"}
+            if not self.pair_decision_fut.done():
+                self.pair_decision_fut.set_result(True)
+            return {"ok": True}
+
+        if action == "pair_reject":
+            token = str(cmd.get("token") or "")
+            if self.pending_pair is None or self.pair_decision_fut is None:
+                return {"ok": False, "error": "No pending pairing request"}
+            if token and token != self.pending_pair["token"]:
+                return {"ok": False, "error": "Pairing token mismatch"}
+            if not self.pair_decision_fut.done():
+                self.pair_decision_fut.set_result(False)
+            return {"ok": True}
+
+        if action == "forget":
+            pid = str(cmd.get("peerId") or "")
+            if pid not in self.peers:
+                return {"ok": False, "error": "Unknown peer"}
+            del self.peers[pid]
+            self.peer_errors.pop(pid, None)
+            w = self.connected_peers.pop(pid, None)
+            if w is not None:
+                try:
+                    w.close()
+                except Exception:
+                    pass
+            self._save_peers()
+            await self._listen()
+            self.emit_status()
+            return {"ok": True}
+
+        return {"ok": False, "error": f"unknown cmd: {action}"}
+
+    def _enrich_local_items(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        max_bytes = int(self.config.get("maxFileMb") or 25) * 1024 * 1024
+        out = []
+        known = {it["id"]: it for it in self.items}
+        for raw in items:
+            if not isinstance(raw, dict) or not raw.get("id"):
+                continue
+            it = dict(raw)
+            prev = known.get(it["id"], {})
+            if prev.get("value") == it.get("value"):
+                for k in ("fileSha256", "_mtimeNs"):
+                    if k in prev:
+                        it[k] = prev[k]
+            it.setdefault("originDevice", self.identity["deviceId"])
+            it.setdefault("originName", self.config.get("deviceName") or socket.gethostname())
+            it.setdefault("addedAt", now_ms())
+            it.setdefault("updatedAt", it["addedAt"])
+            kind = str(it.get("kind") or "text")
+            if kind in ("file", "image"):
+                val = str(it.get("value") or "")
+                if val and os.path.isfile(val):
+                    try:
+                        st = os.stat(val)
+                        it["fileName"] = sanitize_filename(it.get("fileName") or os.path.basename(val))
+                        it["fileSize"] = st.st_size
+                        if st.st_size <= max_bytes:
+                            if not it.get("fileSha256") or it.get("_mtimeNs") != st.st_mtime_ns:
+                                digest, sz = sha256_file(val, max_bytes=max_bytes)
+                                it["fileSha256"] = digest
+                                it["fileSize"] = sz
+                                it["_mtimeNs"] = st.st_mtime_ns
+                    except (OSError, ValueError):
+                        pass
+            out.append(it)
+        return out
+
+    def _wire_items(self) -> List[Dict[str, Any]]:
+        out = []
+        budget = MAX_LINE_BYTES // 2
+        for it in self.items:
+            w = {
+                "id": it["id"],
+                "kind": it.get("kind", "text"),
+                "label": it.get("label", ""),
+                "pinned": bool(it.get("pinned", False)),
+                "addedAt": int(it.get("addedAt") or 0),
+                "updatedAt": int(it.get("updatedAt") or it.get("addedAt") or 0),
+                "originDevice": it.get("originDevice") or self.identity["deviceId"],
+                "originName": it.get("originName") or self.config.get("deviceName") or "",
+            }
+            if w["kind"] in ("file", "image"):
+                w["value"] = ""  # never leak local filesystem paths across devices
+                w["fileName"] = sanitize_filename(it.get("fileName") or os.path.basename(str(it.get("value") or "")) or "file")
+                w["fileSize"] = int(it.get("fileSize") or 0)
+                w["fileSha256"] = str(it.get("fileSha256") or "")
+            else:
+                w["value"] = str(it.get("value") or "")
+            # ponytail: state travels as one line; notes past ~1 MB in total stay local. Chunk it if that bites.
+            budget -= len(json.dumps(w, ensure_ascii=False).encode("utf-8", "replace"))
+            if budget > 0:
+                out.append(w)
+        return out
+
+    # ── Incoming TCP (mTLS sync OR TLS pairing) ──────────────────────────────
+
+    def _identify_mtls_peer(self, writer: asyncio.StreamWriter) -> Optional[Tuple[str, Dict[str, Any]]]:
+        so = writer.get_extra_info("ssl_object")
+        if so is None:
+            return None
+        der = so.getpeercert(binary_form=True)
+        if not der:
+            return None
+        fp = cert_fingerprint_der(der)
+        for pid, p in self.peers.items():
+            if p.get("fingerprint") == fp:
+                return pid, p
+        return None
+
+    async def _handle_tcp_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        peer_addr = writer.get_extra_info("peername")
+        peer_host = peer_addr[0] if isinstance(peer_addr, tuple) and peer_addr else ""
+        mtls_peer = None
+        try:
+            first = await recv_msg(reader, timeout=15.0)
+            if first is None:
+                return
+            # After the wait, so a peer forgotten in the meantime no longer matches.
+            mtls_peer = self._identify_mtls_peer(writer)
+            mtype = str(first.get("type") or "")
+
+            if mtype == "pair_request":
+                await self._handle_incoming_pair(first, peer_host, reader, writer)
+                return
+
+            # STRICT ENFORCEMENT: ALL non-pairing commands require pinned mTLS!
+            if mtls_peer is None:
+                await send_msg(writer, {"type": "error", "error": "unauthenticated"})
+                return
+
+            pid, peer_rec = mtls_peer
+            if peer_host and peer_rec.get("host") != peer_host:
+                peer_rec["host"] = peer_host
+                self._save_peers()
+            self.peer_errors.pop(pid, None)
+            self.connected_peers[pid] = writer
+            self.emit_status()
+
+            await self._handle_sync_session(pid, first, reader, writer)
+        except (OSError, ValueError, TypeError):
+            pass  # peer went away or sent nonsense; nothing was applied
+        finally:
+            if mtls_peer is not None:
+                pid = mtls_peer[0]
+                if self.connected_peers.get(pid) is writer:
+                    self.connected_peers.pop(pid, None)
+                    self.emit_status()
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    # ── Pairing protocol (responder side) ────────────────────────────────────
+
+    async def _handle_incoming_pair(
+        self,
+        req: Dict[str, Any],
+        peer_host: str,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        # Rate limit pairing requests per source IP
+        now = time.time()
+        hist = [t for t in self.pair_rate.get(peer_host, []) if now - t < 60.0]
+        if len(hist) >= 6:
+            await send_msg(writer, {"type": "pair_error", "error": "rate_limited"})
+            return
+        hist.append(now)
+        self.pair_rate[peer_host] = hist
+
+        if self.pending_pair is not None:
+            await send_msg(writer, {"type": "pair_error", "error": "busy"})
+            return
+
+        cert_a_pem = str(req.get("certPem") or "")
+        commit_a = str(req.get("commitA") or "")
+        peer_name = clean_name(req.get("name"))
+        peer_port = int(req.get("port") or DEFAULT_PORT)
+
+        try:
+            cert_a_der = cert_pem_to_der(cert_a_pem)
+            cert_a_pem = ssl.DER_cert_to_PEM_cert(cert_a_der)
+        except ValueError:
+            await send_msg(writer, {"type": "pair_error", "error": "invalid_cert"})
+            return
+
+        fp_a = cert_fingerprint_der(cert_a_der)
+        peer_id = fp_a[:16]
+        if peer_id == self.identity["deviceId"]:
+            await send_msg(writer, {"type": "pair_error", "error": "cannot_pair_self"})
+            return
+        nonce_b = secrets.token_bytes(32)
+        await send_msg(writer, {
+            "type": "pair_challenge",
+            "deviceId": self.identity["deviceId"],
+            "name": self.config.get("deviceName") or socket.gethostname(),
+            "nonceB": base64.b64encode(nonce_b).decode("ascii"),
+        })
+
+        reveal = await recv_msg(reader, timeout=15.0)
+        if not reveal or reveal.get("type") != "pair_reveal":
+            return
+        try:
+            nonce_a = base64.b64decode(str(reveal.get("nonceA") or ""))
+        except ValueError:
+            await send_msg(writer, {"type": "pair_error", "error": "bad_encoding"})
+            return
+        if len(nonce_a) != 32:
+            await send_msg(writer, {"type": "pair_error", "error": "bad_nonce"})
+            return
+        if not secrets.compare_digest(compute_commit(nonce_a, cert_a_der), commit_a):
+            await send_msg(writer, {"type": "pair_error", "error": "commit_mismatch"})
+            return
+        if self.pending_pair is not None:  # another request got here first while we waited
+            await send_msg(writer, {"type": "pair_error", "error": "busy"})
+            return
+
+        sas = compute_sas_code(fp_a, self.identity["fingerprint"], nonce_a, nonce_b)
+        token = secrets.token_hex(8)
+        loop = asyncio.get_running_loop()
+        self.pair_decision_fut = loop.create_future()
+        self.pending_pair = {
+            "token": token,
+            "peerId": peer_id,
+            "peerName": peer_name,
+            "peerHost": peer_host,
+            "code": sas,
+            "direction": "incoming",
+            "expiresAtMs": now_ms() + int(PAIR_TIMEOUT_S * 1000),
+        }
+        self.emit("pairing_pending", {"pending": self.status_snapshot()["pendingPair"]})
+        self.emit_status()
+
+        try:
+            local_ok = False
+            try:
+                local_ok = bool(await asyncio.wait_for(self.pair_decision_fut, timeout=PAIR_TIMEOUT_S))
+            except asyncio.TimeoutError:
+                local_ok = False
+            await send_msg(writer, {"type": "pair_decision", "accept": local_ok})
+            if not local_ok:
+                self.emit("pairing_done", {"ok": False, "peerId": peer_id, "peerName": peer_name, "error": "Declined"})
+                return
+            remote_dec = await recv_msg(reader, timeout=PAIR_TIMEOUT_S)
+            if not remote_dec or remote_dec.get("type") != "pair_decision" or not remote_dec.get("accept"):
+                self.emit("pairing_done", {"ok": False, "peerId": peer_id, "peerName": peer_name, "error": "Peer declined"})
+                return
+
+            self.peers[peer_id] = {
+                "id": peer_id,
+                "name": peer_name,
+                "fingerprint": fp_a,
+                "certPem": cert_a_pem,
+                "host": peer_host,
+                "port": peer_port,
+                "pairedAt": now_ms(),
+                "lastSyncAt": 0,
+            }
+            self.peer_errors.pop(peer_id, None)
+            self._save_peers()
+            await self._listen()
+            self.emit("pairing_done", {"ok": True, "peerId": peer_id, "peerName": peer_name})
+        finally:
+            self.pending_pair = None
+            self.pair_decision_fut = None
+            self.emit_status()
+
+    # ── Pairing protocol (initiator side) ────────────────────────────────────
+
+    async def initiate_pairing(self, host: str, port: int) -> bool:
+        pctx = self._build_pairing_client_context()
+        writer: Optional[asyncio.StreamWriter] = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port, ssl=pctx, limit=MAX_LINE_BYTES),
+                timeout=10.0,
+            )
+            so = writer.get_extra_info("ssl_object")
+            cert_b_der = so.getpeercert(binary_form=True) if so else None
+            if not cert_b_der:
+                self.emit("pairing_done", {"ok": False, "error": "Peer provided no certificate"})
+                return False
+            fp_b = cert_fingerprint_der(cert_b_der)
+            peer_id = fp_b[:16]
+            if peer_id == self.identity["deviceId"]:
+                self.emit("pairing_done", {"ok": False, "error": "Cannot pair with this same device"})
+                return False
+            cert_b_pem = ssl.DER_cert_to_PEM_cert(cert_b_der)
+            nonce_a = secrets.token_bytes(32)
+            commit_a = compute_commit(nonce_a, self.identity["certDer"])
+            await send_msg(writer, {
+                "type": "pair_request",
+                "deviceId": self.identity["deviceId"],
+                "name": self.config.get("deviceName") or socket.gethostname(),
+                "port": self.actual_port,
+                "certPem": self.identity["certPem"],
+                "commitA": commit_a,
+            })
+
+            chal = await recv_msg(reader, timeout=15.0)
+            if not chal:
+                self.emit("pairing_done", {"ok": False, "error": "No response from peer"})
+                return False
+            if chal.get("type") == "pair_error":
+                self.emit("pairing_done", {"ok": False, "error": str(chal.get("error") or "Pair rejected")})
+                return False
+            if chal.get("type") != "pair_challenge":
+                self.emit("pairing_done", {"ok": False, "error": "Unexpected pairing reply"})
+                return False
+
+            peer_name = clean_name(chal.get("name"), host)
+            nonce_b = base64.b64decode(str(chal.get("nonceB") or ""))
+            if len(nonce_b) != 32:
+                self.emit("pairing_done", {"ok": False, "error": "Invalid peer challenge"})
+                return False
+
+            if self.pending_pair is not None:
+                self.emit("pairing_done", {"ok": False, "error": "Another pairing request is already in progress"})
+                return False
+            await send_msg(writer, {
+                "type": "pair_reveal",
+                "nonceA": base64.b64encode(nonce_a).decode("ascii"),
+            })
+
+            sas = compute_sas_code(self.identity["fingerprint"], fp_b, nonce_a, nonce_b)
+            token = secrets.token_hex(8)
+            loop = asyncio.get_running_loop()
+            self.pair_decision_fut = loop.create_future()
+            self.pending_pair = {
+                "token": token,
+                "peerId": peer_id,
+                "peerName": peer_name,
+                "peerHost": host,
+                "code": sas,
+                "direction": "outgoing",
+                "expiresAtMs": now_ms() + int(PAIR_TIMEOUT_S * 1000),
+            }
+            self.emit("pairing_pending", {"pending": self.status_snapshot()["pendingPair"]})
+            self.emit_status()
+
+            local_task = asyncio.ensure_future(self.pair_decision_fut)
+            remote_task = asyncio.ensure_future(recv_msg(reader, timeout=PAIR_TIMEOUT_S))
+            try:
+                local_ok = bool(await asyncio.wait_for(local_task, timeout=PAIR_TIMEOUT_S))
+            except asyncio.TimeoutError:
+                local_ok = False
+            await send_msg(writer, {"type": "pair_decision", "accept": local_ok})
+            if not local_ok:
+                remote_task.cancel()
+                try:
+                    await remote_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                self.emit("pairing_done", {"ok": False, "peerId": peer_id, "peerName": peer_name, "error": "Cancelled"})
+                return False
+            remote_dec = await remote_task
+            if not remote_dec or remote_dec.get("type") != "pair_decision" or not remote_dec.get("accept"):
+                self.emit("pairing_done", {"ok": False, "peerId": peer_id, "peerName": peer_name, "error": "Peer declined"})
+                return False
+
+            self.peers[peer_id] = {
+                "id": peer_id,
+                "name": peer_name,
+                "fingerprint": fp_b,
+                "certPem": cert_b_pem,
+                "host": host,
+                "port": port,
+                "pairedAt": now_ms(),
+                "lastSyncAt": 0,
+            }
+            self.peer_errors.pop(peer_id, None)
+            self._save_peers()
+            await self._listen()
+            self.emit("pairing_done", {"ok": True, "peerId": peer_id, "peerName": peer_name})
+            asyncio.create_task(self.sync_with_peer(peer_id, silent=True))
+            return True
+        except Exception as e:
+            self.emit("pairing_done", {"ok": False, "error": str(e)})
+            return False
+        finally:
+            self.pending_pair = None
+            self.pair_decision_fut = None
+            self.emit_status()
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+
+    # ── Sync session (over pinned mTLS) ──────────────────────────────────────
+
+    async def _send_file_to_peer(self, writer: asyncio.StreamWriter, req_id: str, sha: str) -> None:
+        target = None
+        for it in self.items:
+            if it.get("id") == req_id and it.get("fileSha256") == sha and it.get("kind") in ("file", "image"):
+                val = str(it.get("value") or "")
+                if val and os.path.isfile(val):
+                    target = val
+                    break
+        if not target:
+            await send_msg(writer, {"type": "file_missing", "id": req_id, "sha256": sha})
+            return
+        max_bytes = int(self.config.get("maxFileMb") or 25) * 1024 * 1024
+        try:
+            st = os.stat(target)
+            if st.st_size > max_bytes:
+                await send_msg(writer, {"type": "file_missing", "id": req_id, "sha256": sha, "reason": "too_large"})
+                return
+            with open(target, "rb") as f:
+                seq = 0
+                while True:
+                    chunk = f.read(FILE_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    await send_msg(writer, {
+                        "type": "file_chunk",
+                        "id": req_id,
+                        "sha256": sha,
+                        "seq": seq,
+                        "data": base64.b64encode(chunk).decode("ascii"),
+                    })
+                    seq += 1
+            await send_msg(writer, {"type": "file_end", "id": req_id, "sha256": sha})
+        except OSError:
+            await send_msg(writer, {"type": "file_missing", "id": req_id, "sha256": sha})
+
+    async def _fetch_file_from_peer(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        item: Dict[str, Any],
+    ) -> Optional[str]:
+        if not self.config.get("syncFiles", True):
+            return None
+        sha = str(item.get("fileSha256") or "")
+        if not re.match(r"^[0-9a-f]{64}$", sha):
+            return None
+        max_bytes = int(self.config.get("maxFileMb") or 25) * 1024 * 1024
+        declared = int(item.get("fileSize") or 0)
+        if declared > max_bytes:
+            return None
+
+        dest_dir = os.path.join(self.synced_files_dir, sha[:16])
+        private_dir(dest_dir)
+        fname = sanitize_filename(str(item.get("fileName") or "file"))
+        dest_path = os.path.join(dest_dir, fname)
+        if os.path.isfile(dest_path):
+            try:
+                cur_sha, _ = sha256_file(dest_path, max_bytes=max_bytes)
+                if cur_sha == sha:
+                    return dest_path
+            except (OSError, ValueError):
+                pass
+
+        await send_msg(writer, {"type": "file_get", "id": item["id"], "sha256": sha})
+        fd, tmp_path = tempfile.mkstemp(dir=dest_dir, prefix=".dl-")
+        h = hashlib.sha256()
+        total = 0
+        try:
+            os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                while True:
+                    msg = await recv_msg(reader, timeout=20.0)
+                    if not msg:
+                        raise IOError("stream closed during file transfer")
+                    mt = msg.get("type")
+                    if mt == "file_missing":
+                        raise FileNotFoundError("peer missing file")
+                    if mt == "file_chunk":
+                        if msg.get("id") != item["id"] or msg.get("sha256") != sha:
+                            raise ValueError("mismatched chunk")
+                        chunk = base64.b64decode(str(msg.get("data") or ""))
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError("received file exceeds maxFileMb")
+                        h.update(chunk)
+                        f.write(chunk)
+                    elif mt == "file_end":
+                        break
+                    else:
+                        raise ValueError(f"unexpected msg {mt}")
+            if h.hexdigest() != sha:
+                raise ValueError("sha256 mismatch")
+            os.replace(tmp_path, dest_path)
+            return dest_path
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            return None
+
+    async def _apply_remote_sync(
+        self,
+        pid: str,
+        remote_items: List[Dict[str, Any]],
+        remote_tombs: Dict[str, Dict[str, Any]],
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        remote_items, remote_tombs = clean_remote_items(remote_items), clean_tombstones(remote_tombs)
+        needed = merge_shelf_states(self.items, self.tombstones, remote_items, remote_tombs)[2]
+        paths = {f["id"]: await self._fetch_file_from_peer(reader, writer, f) for f in needed}
+        if pid not in self.peers:  # forgotten while files were in flight
+            return
+
+        # Merge again now that nothing awaits: the user may have edited the shelf during the transfer.
+        merged, tombs, needed, changed = merge_shelf_states(self.items, self.tombstones, remote_items, remote_tombs)
+        fetched = {f["id"]: {**f, "value": paths[f["id"]]} for f in needed if paths.get(f["id"])}
+        if fetched:
+            merged = sort_items({**{it["id"]: it for it in merged}, **fetched}.values())
+            changed = True
+
+        self.peers[pid]["lastSyncAt"] = now_ms()
+        if changed:
+            self.items = merged
+            self.tombstones = tombs
+            self._save_peers()
+            self.emit("items_merged", {"items": self.items, "tombstones": self.tombstones, "fromPeer": pid})
+        self.emit_status()
+
+    async def _handle_sync_session(
+        self,
+        pid: str,
+        first: Dict[str, Any],
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        # Responder handles client's sync_hello, sends our state back, serves any file_get,
+        # then requests any files we need before closing cleanly.
+        if first.get("type") != "sync_state":
+            return
+        remote_items = first.get("items") if isinstance(first.get("items"), list) else []
+        remote_tombs = first.get("tombstones") if isinstance(first.get("tombstones"), dict) else {}
+
+        # Send our current state back
+        await send_msg(writer, {
+            "type": "sync_state",
+            "deviceId": self.identity["deviceId"],
+            "name": self.config.get("deviceName") or socket.gethostname(),
+            "items": self._wire_items(),
+            "tombstones": self.tombstones,
+        })
+
+        # Serve any file_get requests from initiator until initiator sends sync_ready
+        while True:
+            msg = await recv_msg(reader, timeout=20.0)
+            if not msg:
+                return
+            mt = msg.get("type")
+            if mt == "file_get":
+                await self._send_file_to_peer(writer, str(msg.get("id") or ""), str(msg.get("sha256") or ""))
+            elif mt == "sync_ready":
+                break
+            else:
+                return
+
+        # Now apply remote state & request any files we need from initiator
+        await self._apply_remote_sync(pid, remote_items, remote_tombs, reader, writer)
+        await send_msg(writer, {"type": "sync_done"})
+
+    async def sync_with_peer(self, pid: str, silent: bool = False) -> Tuple[bool, str]:
+        peer = self.peers.get(pid)
+        if not peer:
+            return False, "Unknown peer"
+        host = peer.get("host")
+        port = int(peer.get("port") or DEFAULT_PORT)
+        if not host:
+            return False, "No address known for peer"
+        cert_pem = str(peer.get("certPem") or "")
+        expected_fp = str(peer.get("fingerprint") or "")
+        writer: Optional[asyncio.StreamWriter] = None
+        try:
+            cctx = self._build_mtls_client_context(cert_pem)
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port, ssl=cctx, limit=MAX_LINE_BYTES),
+                timeout=8.0,
+            )
+            so = writer.get_extra_info("ssl_object")
+            der = so.getpeercert(binary_form=True) if so else None
+            if not der or cert_fingerprint_der(der) != expected_fp:
+                self.peer_errors[pid] = "Certificate changed — forget & re-pair"
+                self.emit_status()
+                return False, "Certificate mismatch"
+
+            self.peer_errors.pop(pid, None)
+            self.connected_peers[pid] = writer
+            self.emit_status()
+
+            await send_msg(writer, {
+                "type": "sync_state",
+                "deviceId": self.identity["deviceId"],
+                "name": self.config.get("deviceName") or socket.gethostname(),
+                "items": self._wire_items(),
+                "tombstones": self.tombstones,
+            })
+
+            reply = await recv_msg(reader, timeout=15.0)
+            if not reply or reply.get("type") != "sync_state":
+                return False, "Peer refused the sync — it may have forgotten this device"
+            remote_items = reply.get("items") if isinstance(reply.get("items"), list) else []
+            remote_tombs = reply.get("tombstones") if isinstance(reply.get("tombstones"), dict) else {}
+
+            # Fetch any files we need from responder, then signal sync_ready
+            await self._apply_remote_sync(pid, remote_items, remote_tombs, reader, writer)
+            await send_msg(writer, {"type": "sync_ready"})
+
+            # Serve any file_get requests responder sends back until sync_done
+            while True:
+                msg = await recv_msg(reader, timeout=20.0)
+                if not msg or msg.get("type") == "sync_done":
+                    break
+                if msg.get("type") == "file_get":
+                    await self._send_file_to_peer(writer, str(msg.get("id") or ""), str(msg.get("sha256") or ""))
+                else:
+                    break
+
+            return True, ""
+        except ssl.SSLError as e:
+            msg = "Certificate mismatch — forget & re-pair" if "CERTIFICATE_VERIFY_FAILED" in str(e) else f"TLS error: {e}"
+            self.peer_errors[pid] = msg
+            if not silent:
+                self.emit_status()
+            return False, msg
+        except Exception as e:
+            if not silent:
+                self.peer_errors[pid] = str(e)
+                self.emit_status()
+            return False, str(e)
+        finally:
+            if self.connected_peers.get(pid) is writer:
+                self.connected_peers.pop(pid, None)
+                self.emit_status()
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+
+    async def sync_all_peers(self) -> None:
+        if not self.config["enabled"]:
+            return
+        tasks = [self.sync_with_peer(pid, silent=True) for pid in list(self.peers.keys())]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+# ── CLI Entrypoints ──────────────────────────────────────────────────────────
+
+async def run_daemon(data_dir: str, bind_host: str, port: Optional[int], discovery_port: Optional[int]) -> None:
+    d = ShelfSyncDaemon(data_dir, bind_host=bind_host, port_override=port, discovery_port_override=discovery_port)
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, d.stop_event.set)
+        except NotImplementedError:
+            pass
+    await d.start()
+    try:
+        await d.stop_event.wait()
+    finally:
+        await d.stop()
+
+
+def cmd_ctl(data_dir: str, payload_json: str) -> None:
+    sock_path = os.path.join(os.path.abspath(data_dir), "sync", "control.sock")
+    if not os.path.exists(sock_path):
+        print(json.dumps({"ok": False, "error": "sync daemon not running"}))
+        return
+    try:
+        obj = json.loads(payload_json)
+    except ValueError as e:
+        print(json.dumps({"ok": False, "error": f"bad json: {e}"}))
+        return
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(12.0)
+    try:
+        s.connect(sock_path)
+        s.sendall((json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"))
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        print(buf.decode("utf-8", "replace").strip() or json.dumps({"ok": False, "error": "empty response"}))
+    except OSError as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+    finally:
+        s.close()
+
+
+def cmd_status(data_dir: str) -> None:
+    cmd_ctl(data_dir, json.dumps({"cmd": "status"}))
+
+
+def main(argv: List[str]) -> int:
+    if not argv:
+        print(__doc__)
+        return 1
+    sub = argv[0]
+    if sub == "daemon":
+        data_dir = ""
+        bind_host = "0.0.0.0"
+        port = None
+        disc_port = None
+        i = 1
+        while i < len(argv):
+            a = argv[i]
+            if a == "--data-dir" and i + 1 < len(argv):
+                data_dir = argv[i + 1]
+                i += 2
+            elif a == "--bind" and i + 1 < len(argv):
+                bind_host = argv[i + 1]
+                i += 2
+            elif a == "--port" and i + 1 < len(argv):
+                port = int(argv[i + 1])
+                i += 2
+            elif a == "--discovery-port" and i + 1 < len(argv):
+                disc_port = int(argv[i + 1])
+                i += 2
+            else:
+                i += 1
+        if not data_dir:
+            print(json.dumps({"ok": False, "error": "--data-dir required"}))
+            return 1
+        asyncio.run(run_daemon(data_dir, bind_host, port, disc_port))
+        return 0
+    if sub == "ctl" and len(argv) >= 3:
+        cmd_ctl(argv[1], argv[2])
+        return 0
+    if sub == "status" and len(argv) >= 2:
+        cmd_status(argv[1])
+        return 0
+    print(__doc__)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

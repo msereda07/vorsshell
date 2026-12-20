@@ -1,29 +1,22 @@
 --!nonstrict
--- VorsShell Extended Pill Menu panel (Noctalia v5).
+-- VorsShell Minimal Quick Agents & Limits popup (Noctalia v5).
 --
--- Opened directly from the center pill (`click_action = "menu"`). On shells
--- with Dynamic Island pill-morph, this floating panel expands smoothly out of
--- the bar pill and optionally keeps the active agent glowing outline flowing
--- around its outer border via the companion's synchronized menu stream.
+-- Optional floating popup opened when clicking the center pill while an agent
+-- is working, waiting for input, or finished (`agent_popup_enabled = true`).
+-- Waiting agents can be answered right here; below them, active/finished agents and
+-- compact plan limit bars.
 
 local common = require("./lib/common.luau")
 local ui_h = require("./lib/ui_helpers.luau")
+local questionCard = require("./lib/question_card.luau")
 
-local PANEL_W = 440
-local PANEL_H = 400
+local PANEL_W = 360
 local PANEL_PAD = 14
 local INNER_W = PANEL_W - 2 * PANEL_PAD
+-- Fixed on purpose: a `height = "content"` panel clips to its padding and cuts the glow off.
+-- Keep equal to plugin.toml and to the menu surface in service.luau.
+local PANEL_H = 360
 local INNER_H = PANEL_H - 2 * PANEL_PAD
-
-local QUICK_TABS = {
-  { id = "agents", label = "Agents", glyph = "sparkles" },
-  { id = "sound", label = "Sound", glyph = "volume" },
-  { id = "shelf", label = "Shelf", glyph = "box" },
-  { id = "tools", label = "Tools", glyph = "tool" },
-  { id = "system", label = "Hardware", glyph = "cpu" },
-  { id = "windows", label = "Windows", glyph = "layout-2" },
-  { id = "utilities", label = "Utilities", glyph = "bolt" },
-}
 
 local isOpen = false
 local menuWaveSocket: string = noctalia.state.get("menu_wave_socket") or ""
@@ -33,16 +26,17 @@ local visualsState: { [string]: any } = noctalia.state.get("agent_visuals") or {
   colors = { "#4285F4" },
   needsInputColor = "#FF9F0A",
   finishColor = "#30D158",
-  animWorking = "wave_around",
-  colorMode = "smooth_gradient",
   menuGlow = true,
 }
 local usageState: { [string]: any }? = noctalia.state.get("agents_usage")
 local finishState: { [string]: any }? = noctalia.state.get("agent_finish")
-local awakeState: { [string]: any } = noctalia.state.get("keep_awake") or { active = false }
-local gamingState: { [string]: any } = noctalia.state.get("gaming_status") or { active = false, busy = false }
 
 local render
+local questions = questionCard.create(function()
+  if isOpen then
+    render()
+  end
+end)
 
 local function activeCount(): number
   if type(liveState) ~= "table" then
@@ -103,19 +97,38 @@ local function isGlowEnabled(): boolean
   return noctalia.getConfig("menu_glow") ~= false
 end
 
-local function openHubSection(tabId: string?)
-  if tabId ~= nil and tabId ~= "" then
-    local prev = noctalia.state.get("hub_requested_tab")
-    local seq = (if type(prev) == "table" and type(prev.seq) == "number" then prev.seq else 0) + 1
-    noctalia.state.set("hub_requested_tab", { seq = seq, tab = tabId })
+local function winTitle(w: { [string]: any }): string
+  if w.kind == "session" then
+    local mins = tonumber(w.minutes)
+    if mins ~= nil and mins > 0 then
+      return tostring(math.floor(mins / 60 + 0.5)) .. "h window"
+    end
+    return "5h window"
+  elseif w.kind == "weekly" then
+    return "Weekly"
   end
-  local extraId = common.mountedExtraTabId()
-  if extraId ~= nil then
-    panel.close()
-    noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
-  else
-    noctalia.togglePanel(common.PLUGIN_ID .. ":hub")
+  return tostring(w.label or "Limit")
+end
+
+local function limitColor(used: number): string
+  if used >= 90 then
+    return "error"
+  elseif used >= 70 then
+    return "#F59E0B"
   end
+  return "primary"
+end
+
+local function limitProviders(): { any }
+  local out = {}
+  if type(usageState) == "table" and type(usageState.cards) == "table" then
+    for _, c in ipairs(usageState.cards) do
+      if type(c.windows) == "table" and #c.windows > 0 then
+        table.insert(out, c)
+      end
+    end
+  end
+  return out
 end
 
 local function todaySummary(): (number, number)
@@ -132,13 +145,17 @@ local function todaySummary(): (number, number)
   return cost, tok
 end
 
-local function animLabel(id: string): string
-  for _, opt in ipairs(common.ANIM_OPTIONS) do
-    if opt.id == id then
-      return opt.label
-    end
+local function openMainPanel()
+  local prev = noctalia.state.get("hub_requested_tab")
+  local seq = (if type(prev) == "table" and type(prev.seq) == "number" then prev.seq else 0) + 1
+  noctalia.state.set("hub_requested_tab", { seq = seq, tab = "agents" })
+  local extraId = common.mountedExtraTabId()
+  if extraId ~= nil then
+    panel.close()
+    noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
+  else
+    noctalia.togglePanel(common.PLUGIN_ID .. ":hub")
   end
-  return id
 end
 
 local function buildHeader(count: number, inCount: number, finished: boolean, glowOn: boolean)
@@ -150,7 +167,7 @@ local function buildHeader(count: number, inCount: number, finished: boolean, gl
 
   local iconName = "sparkles"
   local iconCol = "primary"
-  local title = "VorsShell"
+  local title = "Agents & Limits"
   if finished and finishState ~= nil then
     iconName = "circle-check"
     iconCol = finColor
@@ -158,55 +175,35 @@ local function buildHeader(count: number, inCount: number, finished: boolean, gl
   elseif inCount > 0 then
     iconName = "help-circle"
     iconCol = inColor
-    title = if inCount == 1 then "1 agent needs input" else (tostring(inCount) .. " agents need input")
+    title = if inCount == 1 then "1 agent waiting" else (tostring(inCount) .. " agents waiting")
   elseif count > 0 then
     iconName = "sparkles"
     iconCol = primaryAgentColor
     title = if count == 1 then "1 agent working" else (tostring(count) .. " agents working")
   end
 
-  local subtitle = noctalia.formatTime("{:%H:%M · %a, %b %d}")
-
   return ui.row({
     key = "menu-hdr",
     align = "center",
     gap = 8,
   }, {
-    ui.column({
-      width = 30,
-      height = 30,
-      radius = 15,
-      fill = "surface_container_high",
-      align = "center",
-      justify = "center",
-    }, {
-      ui.glyph({ name = iconName, size = 16, color = iconCol }),
+    ui.glyph({ name = iconName, size = 15, color = iconCol }),
+    ui.label({
+      text = common.truncate(title, 26),
+      fontSize = 13,
+      fontWeight = "semibold",
+      color = "on_surface",
+      flexGrow = 1,
+      maxLines = 1,
     }),
-    ui.column({ gap = 1, flexGrow = 1 }, {
-      ui.label({
-        text = common.truncate(title, 26),
-        fontSize = 14,
-        fontWeight = "bold",
-        color = "on_surface",
-        maxLines = 1,
-      }),
-      ui.label({
-        text = subtitle,
-        fontSize = 11,
-        color = "on_surface_variant",
-        maxLines = 1,
-      }),
-    }),
-    ui.row({ align = "center", gap = 4 }, {
+    ui.row({ align = "center", gap = 2 }, {
       ui.button({
         key = "menu-glow-toggle",
         glyph = "sparkles",
-        glyphSize = 14,
+        glyphSize = 13,
         variant = if glowOn then "secondary" else "ghost",
         controlSize = "sm",
-        tooltip = if glowOn
-          then "Menu glowing outline: ON (click to hide)"
-          else "Menu glowing outline: OFF (click to show)",
+        tooltip = if glowOn then "Popup glowing border: ON" else "Popup glowing border: OFF",
         onClick = function()
           common.sendServiceCmd("set_menu_glow", { enabled = not glowOn })
         end,
@@ -214,10 +211,10 @@ local function buildHeader(count: number, inCount: number, finished: boolean, gl
       ui.button({
         key = "menu-refresh",
         glyph = "refresh",
-        glyphSize = 14,
+        glyphSize = 13,
         variant = "ghost",
         controlSize = "sm",
-        tooltip = "Refresh agent status",
+        tooltip = "Refresh agents & limits",
         onClick = function()
           common.sendServiceCmd("refresh_agents")
         end,
@@ -225,49 +222,36 @@ local function buildHeader(count: number, inCount: number, finished: boolean, gl
       ui.button({
         key = "menu-open-hub",
         glyph = "layout-2",
-        glyphSize = 14,
+        glyphSize = 13,
         variant = "ghost",
         controlSize = "sm",
-        tooltip = "Open full VorsShell hub",
-        onClick = function()
-          openHubSection("agents")
-        end,
-      }),
-      ui.button({
-        key = "menu-settings",
-        glyph = "settings",
-        glyphSize = 14,
-        variant = "ghost",
-        controlSize = "sm",
-        tooltip = "VorsShell settings",
-        onClick = function()
-          noctalia.openSettings()
-        end,
+        tooltip = "Open VorsShell panel",
+        onClick = openMainPanel,
       }),
     }),
   })
 end
 
-local function buildBody(now: number, count: number, inCount: number, finished: boolean)
+local function buildBody(now: number, count: number, inCount: number, finished: boolean): { any }
   local m = ui_h.metrics()
   local sections = {}
   local finCol = tostring(visualsState.finishColor or "#30D158")
   local inCol = tostring(visualsState.needsInputColor or "#FF9F0A")
 
-  -- ── Finish banner ──
+  -- ── Finished agent ──
   if finished and finishState ~= nil then
     table.insert(sections, ui.row({
       key = "menu-finish",
       align = "center",
       gap = 8,
       paddingH = 10,
-      paddingV = 8,
+      paddingV = 7,
       radius = m.itemRadius,
       fill = finCol .. "22",
       border = finCol .. "66",
       borderWidth = 1,
     }, {
-      ui.glyph({ name = "circle-check", size = 16, color = finCol }),
+      ui.glyph({ name = "circle-check", size = 15, color = finCol }),
       ui.column({ gap = 1, flexGrow = 1 }, {
         ui.label({
           text = tostring(finishState.message or "Agent finished"),
@@ -287,7 +271,7 @@ local function buildBody(now: number, count: number, inCount: number, finished: 
       ui.button({
         key = "menu-finish-dismiss",
         glyph = "x",
-        glyphSize = 13,
+        glyphSize = 12,
         variant = "ghost",
         controlSize = "sm",
         tooltip = "Dismiss",
@@ -298,54 +282,17 @@ local function buildBody(now: number, count: number, inCount: number, finished: 
     }))
   end
 
-  -- ── Needs input items ──
+  -- ── Waiting / Needs input agents ──
   if inCount > 0 then
     local inItems = displayInputItems()
-    local rows = {}
-    for idx, item in ipairs(inItems) do
-      table.insert(rows, ui.row({
-        key = "menu-in-" .. tostring(item.session or idx),
-        align = "center",
-        gap = 8,
-        paddingH = 10,
-        paddingV = 7,
-        radius = m.itemRadius,
-        fill = inCol .. "20",
-        border = inCol .. "55",
-        borderWidth = 1,
-      }, {
-        ui.glyph({ name = "help-circle", size = 15, color = inCol }),
-        ui.column({ gap = 1, flexGrow = 1 }, {
-          ui.label({
-            text = tostring(item.project or item.who or "Agent"),
-            fontSize = 12,
-            fontWeight = "semibold",
-            color = "on_surface",
-            maxLines = 1,
-          }),
-          ui.label({
-            text = tostring(item.who or "Agent") .. " · " .. common.truncate(tostring(item.title or "Waiting for input"), 36),
-            fontSize = 11,
-            color = "on_surface_variant",
-            maxLines = 1,
-          }),
-        }),
-      }))
+    for _, item in ipairs(inItems) do
+      table.insert(sections, questions.build(item, inCol))
     end
-    table.insert(sections, ui_h.card("Needs Input", {
-      key = "menu-in-card",
-      glyph = "help-circle",
-      glyphColor = inCol,
-      padding = 10,
-      gap = 6,
-      right = ui_h.badge(tostring(inCount), inCol .. "28", inCol),
-    }, rows))
   end
 
-  -- ── Active working agents ──
+  -- ── Working agents ──
   local liveItems = displayLiveItems()
   if count > 0 and #liveItems > 0 then
-    local rows = {}
     local cols = if type(visualsState.colors) == "table" and #visualsState.colors > 0 then visualsState.colors else { "#4285F4" }
     for idx, item in ipairs(liveItems) do
       local dotCol = tostring(item.color or cols[((idx - 1) % #cols) + 1] or "#4285F4")
@@ -353,9 +300,13 @@ local function buildBody(now: number, count: number, inCount: number, finished: 
       local who = tostring(item.who or "Agent")
       local title = tostring(item.title or "")
       local head = if proj ~= "" then (who .. " · " .. proj) else who
-      local age = if tonumber(item.age) ~= nil then common.formatDuration(tonumber(item.age)) else nil
+      local started = tonumber(item.start)
+      local elapsed = if started ~= nil and started > 0
+        then common.formatDuration((now / 1000) - started)
+        elseif item.last ~= nil then common.formatAgo(tonumber(item.last))
+        else nil
 
-      table.insert(rows, ui.row({
+      table.insert(sections, ui.row({
         key = "menu-live-" .. tostring(item.session or idx),
         align = "center",
         gap = 8,
@@ -365,196 +316,140 @@ local function buildBody(now: number, count: number, inCount: number, finished: 
         fill = "surface_container_high/0.72",
       }, {
         ui.box({
-          width = 8,
-          height = 8,
+          width = 7,
+          height = 7,
           radius = 4,
           fill = dotCol,
         }),
         ui.column({ gap = 1, flexGrow = 1 }, {
           ui.label({
-            text = common.truncate(head, 32),
+            text = common.truncate(head, 30),
             fontSize = 12,
             fontWeight = "semibold",
             color = "on_surface",
             maxLines = 1,
           }),
-          if title ~= "" then ui.label({
-            text = common.truncate(title, 40),
+          if title ~= "" and title ~= proj then ui.label({
+            text = common.truncate(title, 36),
             fontSize = 11,
             color = "on_surface_variant",
             maxLines = 1,
           }) else nil,
         }),
-        if age ~= nil then ui.label({
-          text = age,
+        if elapsed ~= nil then ui.label({
+          text = elapsed,
           fontSize = 11,
-          color = "on_surface_variant",
+          fontWeight = "medium",
+          color = dotCol,
           maxLines = 1,
         }) else nil,
       }))
     end
+  end
 
-    local badgeTxt = if liveState.demo == true then (tostring(count) .. " preview") else (tostring(count) .. " active")
-    table.insert(sections, ui_h.card("Working Agents", {
-      key = "menu-live-card",
-      glyph = "sparkles",
-      padding = 10,
-      gap = 6,
-      right = ui_h.badge(badgeTxt),
-    }, rows))
-  elseif inCount == 0 and not finished then
-    local cost, tok = todaySummary()
-    local sub = if tok > 0 or cost > 0
-      then ("Today: " .. common.formatMoney(cost) .. " · " .. common.formatTokens(tok) .. " tokens")
-      else "No active AI agent sessions right now."
-    table.insert(sections, ui_h.card(nil, {
-      key = "menu-idle-card",
-      padding = 12,
-      gap = 4,
-    }, {
-      ui.row({ align = "center", gap = 10 }, {
-        ui.glyph({ name = "circle-check", size = 18, color = "on_surface_variant" }),
-        ui.column({ gap = 2, flexGrow = 1 }, {
+  -- ── Plan Limits (minimal) ──
+  local providers = limitProviders()
+  if #providers > 0 then
+    local limRows = {}
+    for _, c in ipairs(providers) do
+      local headTxt = tostring(c.name or c.id)
+      local planTxt = if type(c.plan) == "string" and c.plan ~= "" then tostring(c.plan) else nil
+      local winNodes = {
+        ui.row({ align = "center", gap = 6 }, {
           ui.label({
-            text = "All agents idle",
-            fontSize = 13,
+            text = headTxt,
+            fontSize = 11,
             fontWeight = "semibold",
             color = "on_surface",
-          }),
-          ui.label({
-            text = sub,
-            fontSize = 11,
-            color = "on_surface_variant",
+            flexGrow = 1,
             maxLines = 1,
           }),
+          if planTxt ~= nil then ui.label({
+            text = planTxt,
+            fontSize = 10,
+            fontWeight = "medium",
+            color = "on_surface_variant",
+            maxLines = 1,
+          }) else nil,
         }),
-      }),
+      }
+      for wi, w in ipairs(c.windows) do
+        local usedPct = common.clamp(tonumber(w.used) or 0, 0, 100)
+        table.insert(winNodes, ui.column({ key = "lim-" .. tostring(c.id) .. "-" .. tostring(wi), gap = 3 }, {
+          ui.row({ align = "center", gap = 6 }, {
+            ui.label({
+              text = winTitle(w) .. " · " .. tostring(math.floor(usedPct + 0.5)) .. "%",
+              fontSize = 11,
+              color = "on_surface_variant",
+              flexGrow = 1,
+              maxLines = 1,
+            }),
+            ui.label({
+              text = common.formatResetUntil(w.resets),
+              fontSize = 10,
+              color = "on_surface_variant",
+              maxLines = 1,
+            }),
+          }),
+          ui.progress({
+            progress = usedPct / 100.0,
+            fill = limitColor(usedPct),
+            track = "surface_container_highest",
+            height = 5,
+            radius = 3,
+          }),
+        }))
+      end
+      table.insert(limRows, ui.column({
+        key = "lim-prov-" .. tostring(c.id),
+        gap = 5,
+        paddingH = 10,
+        paddingV = 8,
+        radius = m.itemRadius,
+        fill = "surface_container_high/0.55",
+      }, winNodes))
+    end
+    for _, r in ipairs(limRows) do
+      table.insert(sections, r)
+    end
+  elseif count == 0 and inCount == 0 and not finished then
+    local cost, tok = todaySummary()
+    table.insert(sections, ui.label({
+      text = if tok > 0 or cost > 0
+        then ("Idle · Today " .. common.formatMoney(cost) .. " · " .. common.formatTokens(tok) .. " tok")
+        else "All agents idle · No plan limits reported",
+      fontSize = 12,
+      color = "on_surface_variant",
+      maxLines = 1,
     }))
-  end
-
-  -- ── Quick Hub Sections ──
-  local chipRow1 = {}
-  local chipRow2 = {}
-  for idx, sec in ipairs(QUICK_TABS) do
-    local sid = sec.id
-    local btn = ui.button({
-      key = "menu-sec-" .. sid,
-      text = sec.label,
-      glyph = sec.glyph,
-      glyphSize = 13,
-      variant = "secondary",
-      controlSize = "sm",
-      flexGrow = 1,
-      onClick = function()
-        openHubSection(sid)
-      end,
-    })
-    if idx <= 4 then
-      table.insert(chipRow1, btn)
-    else
-      table.insert(chipRow2, btn)
+  else
+    local cost, tok = todaySummary()
+    if tok > 0 or cost > 0 then
+      table.insert(sections, ui.row({
+        key = "menu-today-mini",
+        align = "center",
+        paddingH = 10,
+        paddingV = 6,
+        radius = m.itemRadius,
+        fill = "surface_container_high/0.45",
+      }, {
+        ui.label({
+          text = "Today",
+          fontSize = 11,
+          color = "on_surface_variant",
+          flexGrow = 1,
+        }),
+        ui.label({
+          text = common.formatMoney(cost) .. " · " .. common.formatTokens(tok) .. " tok",
+          fontSize = 11,
+          fontWeight = "medium",
+          color = "on_surface",
+        }),
+      }))
     end
   end
-  table.insert(sections, ui_h.card("Jump to Section", {
-    key = "menu-sec-card",
-    glyph = "layout-2",
-    padding = 10,
-    gap = 6,
-  }, {
-    ui.row({ gap = 6 }, chipRow1),
-    ui.row({ gap = 6 }, chipRow2),
-  }))
 
-  -- ── Today stats + Quick Actions ──
-  local cost, tok = todaySummary()
-  local awakeOn = type(awakeState) == "table" and awakeState.active == true
-  local gamingOn = type(gamingState) == "table" and gamingState.active == true
-  local gamingBusy = type(gamingState) == "table" and gamingState.busy == true
-  local curAnim = tostring(visualsState.animWorking or "wave_around")
-  local anyPreview = liveState.demo == true or inputState.demo == true or visualsState.previewAnim == true or visualsState.previewColorMode == true
-
-  table.insert(sections, ui.row({
-    key = "menu-quick-actions",
-    gap = 6,
-    align = "center",
-  }, {
-    ui.button({
-      key = "menu-gaming-btn",
-      text = if gamingBusy then "Gaming…" elseif gamingOn then "Gaming On" else "Gaming",
-      glyph = "device-gamepad-2",
-      glyphSize = 13,
-      variant = if gamingOn then "primary" else "secondary",
-      controlSize = "sm",
-      flexGrow = 1,
-      enabled = not gamingBusy,
-      onClick = function()
-        common.sendServiceCmd("gaming_toggle")
-      end,
-    }),
-    ui.button({
-      key = "menu-awake-btn",
-      text = if awakeOn then "Awake On" else "Keep Awake",
-      glyph = "coffee",
-      glyphSize = 13,
-      variant = if awakeOn then "primary" else "secondary",
-      controlSize = "sm",
-      flexGrow = 1,
-      onClick = function()
-        common.sendServiceCmd("keep_awake_toggle")
-      end,
-    }),
-    ui.button({
-      key = "menu-clean-url",
-      text = "Clean URL",
-      glyph = "link",
-      glyphSize = 13,
-      variant = "secondary",
-      controlSize = "sm",
-      flexGrow = 1,
-      onClick = function()
-        common.sendServiceCmd("clean_url")
-      end,
-    }),
-    if anyPreview then ui.button({
-      key = "menu-clear-preview",
-      text = "Clear",
-      glyph = "x",
-      glyphSize = 13,
-      variant = "outline",
-      controlSize = "sm",
-      tooltip = "Clear active preview overrides",
-      onClick = function()
-        common.sendServiceCmd("clear_previews")
-      end,
-    }) else nil,
-  }))
-
-  local footerLeft = if tok > 0 or cost > 0
-    then ("Today " .. common.formatMoney(cost) .. " · " .. common.formatTokens(tok))
-    else ("Style: " .. animLabel(curAnim))
-
-  local footer = ui.row({
-    key = "menu-footer",
-    align = "center",
-    gap = 8,
-  }, {
-    ui.label({
-      text = footerLeft,
-      fontSize = 11,
-      color = "on_surface_variant",
-      flexGrow = 1,
-      maxLines = 1,
-    }),
-    ui.label({
-      text = "Style: " .. animLabel(curAnim),
-      fontSize = 11,
-      color = "on_surface_variant",
-      maxLines = 1,
-      visible = (tok > 0 or cost > 0),
-    }),
-  })
-
-  return sections, footer
+  return sections
 end
 
 render = function()
@@ -566,16 +461,15 @@ render = function()
   local radiusScale = tonumber(noctalia.getSetting("shell.corner_radius_scale")) or 1.0
   local panelRadius = common.clamp(math.floor(12 * radiusScale + 0.5), 0, 32)
 
-  local sections, footer = buildBody(now, count, inCount, finished)
+  local sections = buildBody(now, count, inCount, finished)
 
   local contentChildren = {
     buildHeader(count, inCount, finished, glowOn),
     ui.scroll({
       key = "menu-scroll",
       flexGrow = 1,
-      gap = 8,
+      gap = 6,
     }, sections),
-    footer,
   }
 
   if glowOn and menuWaveSocket ~= "" then
@@ -672,24 +566,6 @@ noctalia.state.watch("agent_finish", function(val)
   end
 end)
 
-noctalia.state.watch("keep_awake", function(val)
-  if type(val) == "table" then
-    awakeState = val
-    if isOpen then
-      render()
-    end
-  end
-end)
-
-noctalia.state.watch("gaming_status", function(val)
-  if type(val) == "table" then
-    gamingState = val
-    if isOpen then
-      render()
-    end
-  end
-end)
-
 function onOpen(_context)
   isOpen = true
   menuWaveSocket = noctalia.state.get("menu_wave_socket") or menuWaveSocket
@@ -698,8 +574,6 @@ function onOpen(_context)
   visualsState = noctalia.state.get("agent_visuals") or visualsState
   usageState = noctalia.state.get("agents_usage") or usageState
   finishState = noctalia.state.get("agent_finish")
-  awakeState = noctalia.state.get("keep_awake") or awakeState
-  gamingState = noctalia.state.get("gaming_status") or gamingState
   panel.setWantsSecondTicks(true)
   render()
 end

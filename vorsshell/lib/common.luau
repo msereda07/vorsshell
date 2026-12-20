@@ -84,17 +84,21 @@ function M.stripHash(hex: string): string
   return (string.gsub(hex, "^#", ""))
 end
 
+-- Characters, or bytes when the text is not valid UTF-8.
+function M.len(s: string): number
+  return utf8.len(s) or #s
+end
+
 function M.truncate(s: string?, maxLen: number): string
   if type(s) ~= "string" then
     return ""
   end
-  if #s <= maxLen then
+  if M.len(s) <= maxLen then
     return s
   end
-  if maxLen <= 3 then
-    return string.sub(s, 1, maxLen)
-  end
-  return string.sub(s, 1, maxLen - 1) .. "…"
+  -- Cut on a character boundary; half a multi-byte character renders as garbage.
+  local cut = if utf8.len(s) then utf8.offset(s, maxLen) else maxLen
+  return string.sub(s, 1, (cut or maxLen) - 1) .. "…"
 end
 
 function M.formatTokens(n: number?): string
@@ -188,16 +192,6 @@ function M.formatBytes(bytes: number?): string
     return string.format("%.0f KiB", n / 1024)
   end
   return tostring(math.floor(n)) .. " B"
-end
-
-function M.formatRate(bps: number?): string
-  local n = tonumber(bps) or 0
-  if n >= 1024 ^ 2 then
-    return string.format("%.1f MB/s", n / (1024 ^ 2))
-  elseif n >= 1024 then
-    return string.format("%.0f KB/s", n / 1024)
-  end
-  return tostring(math.floor(n)) .. " B/s"
 end
 
 -- Tracking parameters stripped by URL Cleaner
@@ -295,6 +289,19 @@ function M.mountedExtraTabId(): string?
     end
   end
   return nil
+end
+
+-- Opens the hub on a tab: in Control Center when it is mounted there, else standalone.
+function M.openHub(tab: string)
+  local prev = noctalia.state.get("hub_requested_tab")
+  local seq = (if type(prev) == "table" and type(prev.seq) == "number" then prev.seq else 0) + 1
+  noctalia.state.set("hub_requested_tab", { seq = seq, tab = tab })
+  local extraId = M.mountedExtraTabId()
+  if extraId ~= nil then
+    noctalia.runAsync({ "noctalia", "msg", "panel-open", "control-center", extraId })
+  else
+    noctalia.runAsync({ "noctalia", "msg", "panel-open", M.PLUGIN_ID .. ":hub", tab })
+  end
 end
 
 function M.hasMountedExtraTabs(): boolean

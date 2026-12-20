@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Helper for the center pill.
+
+  pill-tool events                          stream notification / connection events as JSON lines
+  pill-tool answer <thread> <request> <txt> answer a pending T3 Code question
+  pill-tool focus <src> <project>           focus the window an agent runs in (Umbriel)
+"""
+import html
+import json
+import os
+import re
+import selectors
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+T3_DB = os.path.join(HOME, ".t3", "userdata", "statev2.sqlite")
+T3_APP_ID = "com.t3tools.T3Code"
+NET_KINDS = {
+    "802-11-wireless": "wifi", "802-3-ethernet": "ethernet",
+    "vpn": "vpn", "wireguard": "vpn", "tun": "vpn",
+}
+
+
+def run(argv, timeout=5, **kw):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, **kw)
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(argv, 127, "", str(e))
+
+
+# ---------- events ----------
+def clean(text, limit):
+    text = html.unescape(re.sub(r"<[^>]*>", "", str(text or "")))
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def parse_notify(line):
+    """One `busctl --json=short monitor` line -> event, or None when it is not worth showing."""
+    try:
+        msg = json.loads(line)
+        if msg.get("member") != "Notify":
+            return None
+        app, _replaces, _icon, summary, body, _actions, hints, _timeout = msg["payload"]["data"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if any("private-synchronous" in h for h in hints):  # volume / brightness OSDs
+        return None
+    title = clean(summary, 80)
+    if not title:
+        return None
+    return {"t": "notify", "app": clean(app, 40), "title": title, "body": clean(body, 120)}
+
+
+def parse_nmcli(out):
+    """`nmcli -t -f NAME,TYPE,STATE connection show --active` -> {(kind, name)}"""
+    found = set()
+    for line in out.splitlines():
+        parts = [re.sub(r"\\(.)", r"\1", p) for p in re.split(r"(?<!\\):", line)]
+        if len(parts) == 3 and parts[2] == "activated" and parts[1] in NET_KINDS:
+            found.add((NET_KINDS[parts[1]], parts[0]))
+    return found
+
+
+def parse_bluetooth(out):
+    """`bluetoothctl devices Connected` -> {("bluetooth", name)}"""
+    return {("bluetooth", m.group(1).strip()) for m in re.finditer(r"^Device [0-9A-F:]{17} (.+)$", out, re.M)}
+
+
+def diff(prev, cur):
+    gone = [{"t": "conn", "kind": k, "name": n, "up": False} for k, n in sorted(prev - cur)]
+    return gone + [{"t": "conn", "kind": k, "name": n, "up": True} for k, n in sorted(cur - prev)]
+
+
+def snapshot(kind):
+    """Current connections, or None when the tool failed (so a hiccup is not a disconnect)."""
+    env = dict(os.environ, LC_ALL="C")
+    if kind == "net":
+        r = run(["nmcli", "-t", "-f", "NAME,TYPE,STATE", "connection", "show", "--active"], env=env)
+        return parse_nmcli(r.stdout) if r.returncode == 0 else None
+    r = run(["bluetoothctl", "devices", "Connected"], env=env)
+    return parse_bluetooth(r.stdout) if r.returncode == 0 else None
+
+
+def dnd_on():
+    return run(["noctalia", "msg", "notification-dnd-status"], timeout=2).stdout.strip() == "on"
+
+
+def emit(event):
+    print(json.dumps(event, separators=(",", ":")), flush=True)
+
+
+def events():
+    match = "type='method_call',interface='org.freedesktop.Notifications',member='Notify'"
+    sources = {
+        "notify": ["busctl", "--user", "--json=short", "monitor", "--match=" + match],
+        "net": ["nmcli", "monitor"],
+        "bt": ["bluetoothctl"],  # stays interactive, and keeps printing changes, while stdin is open
+    }
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    sel, procs, state = selectors.DefaultSelector(), [], {}
+    for name, argv in sources.items():
+        try:
+            p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="C"))
+        except OSError:
+            continue
+        procs.append(p)
+        sel.register(p.stdout, selectors.EVENT_READ, [name, b""])
+        if name != "notify":
+            state[name] = snapshot(name)
+    due = {}
+    try:
+        while sel.get_map():
+            wait = max(0.0, min(due.values()) - time.monotonic()) if due else None
+            for key, _ in sel.select(wait):
+                name, buf = key.data
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                *lines, key.data[1] = (buf + chunk).split(b"\n")
+                for line in lines:
+                    if name == "notify":
+                        ev = parse_notify(line)
+                        if ev and not dnd_on():
+                            emit(ev)
+                    elif name == "net" or b"Connected:" in line:
+                        due[name] = time.monotonic() + 0.6  # let a burst of changes settle
+            for name in [n for n, t in due.items() if t <= time.monotonic()]:
+                del due[name]
+                cur = snapshot(name)
+                if cur is None:
+                    continue
+                if state[name] is not None:
+                    for ev in diff(state[name], cur):
+                        emit(ev)
+                state[name] = cur
+    finally:
+        for p in procs:
+            p.terminate()
+
+
+# ---------- answer ----------
+def is_pending(db, thread, request):
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=2.0)
+        try:
+            rows = con.execute(
+                "SELECT runtime_request_id FROM orchestration_v2_projection_runtime_requests"
+                " WHERE thread_id = ? AND status = 'pending' AND resolved_at IS NULL", (thread,)).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False
+    return [r[0] for r in rows] == [request]
+
+
+def answer(thread, request, text, db=T3_DB, t3=None):
+    # `t3 thread send` starts a new turn when nothing is pending, so a question that was
+    # already answered elsewhere must not get this far.
+    if not text.strip():
+        return "The answer is empty."
+    if not is_pending(db, thread, request):
+        return "This question is no longer waiting."
+    t3 = t3 or os.path.join(HOME, ".t3", "bin", "t3")
+    r = run([t3 if os.path.exists(t3) else "t3", "thread", "send", thread, "-"], timeout=45, input=text)
+    if r.returncode != 0:
+        lines = (r.stderr or r.stdout).strip().splitlines()
+        return lines[-1] if lines else "T3 Code did not accept the answer."
+    return None
+
+
+# ---------- focus ----------
+def proc_table():
+    """{pid: (ppid, argv, cwd)} for this user's processes."""
+    table = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open("/proc/%s/stat" % pid) as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                argv = f.read().decode("utf-8", "replace").split("\0")
+            try:
+                cwd = os.readlink("/proc/%s/cwd" % pid)
+            except OSError:
+                cwd = ""
+            table[int(pid)] = (ppid, argv, cwd)
+        except (OSError, ValueError, IndexError):
+            continue
+    return table
+
+
+def pick_window(src, project, windows, procs):
+    """Window id to focus for an agent, or None."""
+    if src.startswith("t3:"):
+        return next((w["id"] for w in windows if w.get("app_id") == T3_APP_ID), None)
+    name = src.split(":")[0].split("-")[0].lower()
+    by_pid = {}
+    for w in windows:
+        by_pid.setdefault(w.get("pid"), []).append(w)
+    fallback = None
+    for pid, (_, argv, cwd) in procs.items():
+        if not any(os.path.basename(a).lower().lstrip(".").startswith(name) for a in argv[:2] if a):
+            continue
+        seen = set()
+        while pid in procs and pid not in seen and pid not in by_pid:
+            seen.add(pid)
+            pid = procs[pid][0]
+        wins = by_pid.get(pid)
+        if not wins:
+            continue
+        if project and project.lower() in [p.lower() for p in cwd.split("/")]:
+            # A terminal can own several windows: prefer the one whose title names the project.
+            return next((w["id"] for w in wins if project.lower() in w.get("title", "").lower()), wins[0]["id"])
+        fallback = fallback or wins[0]["id"]
+    return fallback
+
+
+def focus(src, project):
+    # ponytail: Umbriel only; add the niri branch from sys-gaming if this ever runs there.
+    r = run(["umbriel", "windows", "--json"])
+    try:
+        windows = json.loads(r.stdout)
+    except ValueError:
+        return "Cannot list windows."
+    wid = pick_window(src, project, windows, proc_table())
+    if wid is None:
+        return "Could not find the agent's window."
+    r = run(["umbriel", "msg", "window-focus", str(wid)])
+    return None if r.returncode == 0 else "Could not focus the window."
+
+
+def main(argv):
+    if argv[:1] == ["events"]:
+        return events()
+    if argv[:1] == ["answer"] and len(argv) == 4:
+        err = answer(*argv[1:])
+    elif argv[:1] == ["focus"] and len(argv) == 3:
+        err = focus(*argv[1:])
+    else:
+        sys.exit(__doc__)
+    if err:
+        print(err)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

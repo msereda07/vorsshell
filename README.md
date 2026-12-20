@@ -10,15 +10,16 @@ A native **Noctalia v5** plugin (`msereda07/vorsshell`) centered around live **A
   - **Outline cuts / blend modes (`color_mode`)** to show each individual working agent in its own color: `mono`, `splits`, `mono_splits`, `splits_gradient`, `gradient`, `smooth_gradient`.
   - **Agent count display modes (`agent_display`)**: `full` (agent/project + count), `number` (compact count + dots), `none` (light animation only around the clock pill).
   - Tracks **T3 Code** (live runs + pending user-input requests), **Claude Code**, **Codex**, **OpenCode**, and **Copilot CLI**.
+  - **Notifications and connections**: the pill expands with a light effect when a notification arrives (silent during Do Not Disturb; click opens it) or when Wi-Fi, Ethernet, VPN or a Bluetooth device connects or disconnects.
+  - **Answer agents from the pill**: click it while an agent waits to see the question, its options and a field for your own answer. This works for single questions from T3 Code agents; anything else (approvals, several questions, terminal agents) opens the agent's window instead (Umbriel).
 - **Control Center Embedded Suite (`msereda07/vorsshell:hub`)**:
   - Mounts as a single `[[control_center.extra_tabs]]` entry (`context = "embedded"`) and provides a **second thin vertical pill rail** matching Noctalia's compact sidebar with a bottom **Settings** gear button (`noctalia.openSettings()`):
-    - **Agents** — live working sessions, needs-input alerts, Center Pill Light live preview studio, API usage/cost & plan limits.
-    - **Hardware** — **Gaming Mode** one-click performance toggle (cooling profile, stop Docker containers/service, disable Umbriel & Noctalia animations + blur/shadows, DND, keep awake, hide desktop widgets, CPU governor, power profile, GPU RGB off, stop systemd services, close apps & custom hooks; restores previous state on exit), live CPU/RAM/GPU/network/disk rings & sparklines, hwmon PWM **Fan Control** (profiles + per-fan manual % override via `sys-fanctl`), **NVIDIA GPU tuning** & **OpenRGB lighting** (`sys-gcc`), **Monitor DDC/CI**, and **Public IP / Speedtest**.
-    - **Sound** — master output/mic switchers & sliders (0–150% boost), plus **per-app volume mixer & PipeWire output routing** (`wpctl`, `pw-dump`, `pw-metadata`).
-    - **Windows** — live **Umbriel** window switcher with real app icons, search filter, snap/region/floating/maximize/tabbed/monitor actions, and close/kill.
-    - **Utilities** — **Keep Awake** timers (`systemd-inhibit`), **Night Light + Kelvin temperature slider**, **URL Cleaner** (manual & auto), **Clipboard auto-clear**, **Text Snippets**, Lock Screen, and Bluetooth-on-sleep.
+    - **Agents** — running agents, agents waiting for you (answer here), and plan limits.
+    - **Pill** — every pill setting, grouped: General, Agents, Notifications, Connections, each with preview buttons.
+    - **Hardware** — hwmon PWM **Fan Control** (profiles + per-fan manual % override via `sys-fanctl`), **NVIDIA GPU tuning** & **OpenRGB lighting** (`sys-gcc`), and **Monitor DDC/CI**.
     - **Shelf** — park files, links, and text; pin favorites; copy, open, reveal in file manager, **ZIP parked files** (`shelf-tool`), and share via **KDE Connect**.
-    - **Tools** — **Capture / OCR / Color Pick / Screen Recording** (`gpu-screen-recorder`), **Media Tools** (`ffmpeg`), **Listening Ports** manager, **System Cleaner / Nix GC / Journal vacuum**, and **Packages**.
+    - **Tools** — drops down into one smaller icon per tool: **Keep Awake**, **Night Light**, **Clipboard** (URL cleaner, auto-clear), **Snippets**, **Gaming Mode**, **Capture** (OCR, color pick, recording), **Media** (`ffmpeg`), **Ports**, **Cleaner** (Nix GC, journal), and **Packages**.
+- **Gaming Mode tile (`msereda07/vorsshell:gaming`)** — one-click toggle in Control Center: cooling profile, stop Docker, disable animations/blur, DND, keep awake and more, all restored on exit. Right click opens its options.
 - **Launcher Provider**: `/vs` in Noctalia's launcher for jumping straight to any VorsShell section, toggling Gaming Mode, fan profiles, or snippets.
 
 ## Installation & Configuration
@@ -46,6 +47,10 @@ title = "VorsShell"
 glyph = "sparkles"
 panel = "msereda07/vorsshell:hub"
 context = "embedded"
+
+# Gaming Mode tile. This list replaces the default tiles, so keep the ones you use.
+[[control_center.shortcuts]]
+type = "msereda07/vorsshell:gaming"
 ```
 
 ## IPC & Testing
@@ -55,6 +60,12 @@ context = "embedded"
 noctalia msg plugin msereda07/vorsshell:service all demo-working 3
 noctalia msg plugin msereda07/vorsshell:service all demo-working antigravity,claude,codex
 noctalia msg plugin msereda07/vorsshell:service all demo-working 0
+
+# Notification, connection and question previews
+noctalia msg plugin msereda07/vorsshell:service all test-notification
+noctalia msg plugin msereda07/vorsshell:service all test-connection
+noctalia msg plugin msereda07/vorsshell:service all test-connection off
+noctalia msg plugin msereda07/vorsshell:service all demo-input on
 
 # Preview animation variant & outline cut mode live
 noctalia msg plugin msereda07/vorsshell:service all preview-anim wave_around
