@@ -47,7 +47,8 @@ local function readCfg()
   if agentDisplay ~= "full" and agentDisplay ~= "number" and agentDisplay ~= "none" then
     agentDisplay = "full"
   end
-  local clickAction = tostring(noctalia.getConfig("click_action") or "menu")
+  local clickAction = tostring(noctalia.getConfig("click_action") or "hub")
+  local agentPopupEnabled = noctalia.getConfig("agent_popup_enabled") ~= false
   local idleW = common.clamp(tonumber(noctalia.getConfig("idle_width")) or 112, 44, 260)
   local activeW = common.clamp(tonumber(noctalia.getConfig("active_width")) or 236, 140, 420)
   local fmt = tostring(noctalia.getConfig("clock_format") or "")
@@ -60,6 +61,7 @@ local function readCfg()
     agentDisplay = agentDisplay,
     showProject = showProject == true,
     clickAction = clickAction,
+    agentPopupEnabled = agentPopupEnabled,
     idleWidth = idleW,
     activeWidth = activeW,
   }
@@ -598,29 +600,35 @@ function onConfigChanged()
 end
 
 function onClick()
-  if isFinishVisible(noctalia.nowMs()) then
-    common.sendServiceCmd("dismiss_finish")
-  end
+  local now = noctalia.nowMs()
   local cfg = readCfg()
-  local extraId = common.mountedExtraTabId()
-  if cfg.clickAction == "menu" then
-    -- Toggled from the bar widget itself, so a pill-morph capable shell grows the menu
-    -- straight out of this pill (floating + open_near_click panel).
+  local hasActivity = (activeCount() > 0) or (needsInputCount() > 0) or isFinishVisible(now)
+
+  if cfg.agentPopupEnabled and hasActivity then
+    -- Minimal Working Agents & Limits popup: only opens on click while an agent
+    -- is working, waiting for input, or finished. Keep finish banner intact so
+    -- the user can see the completed agent inside the popup.
     noctalia.togglePanel(common.PLUGIN_ID .. ":menu")
-  elseif cfg.clickAction == "control_center" then
+    return
+  end
+
+  local extraId = common.mountedExtraTabId()
+  if cfg.clickAction == "control_center" then
     if extraId ~= nil then
       noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
     else
       noctalia.togglePanel("control-center")
     end
-  elseif cfg.clickAction == "hub" then
-    noctalia.togglePanel("msereda07/vorsshell:hub")
-  else
+  elseif cfg.clickAction == "auto" then
     if extraId ~= nil then
       noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
     else
-      noctalia.togglePanel("msereda07/vorsshell:hub")
+      noctalia.togglePanel(common.PLUGIN_ID .. ":hub")
     end
+  else
+    -- Default ("hub", or legacy "menu"): morph standalone VorsShell Hub directly
+    -- out of the center pill so the optional main-panel border wraps it cleanly.
+    noctalia.togglePanel(common.PLUGIN_ID .. ":hub")
   end
 end
 

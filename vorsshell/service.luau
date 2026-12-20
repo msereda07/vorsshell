@@ -16,8 +16,12 @@ local pluginDir = noctalia.pluginDir() or "."
 local dataDir = noctalia.pluginDataDir() or "/tmp/vorsshell"
 local waveSockPath = dataDir .. "/pill-wave.sock"
 local menuWaveSockPath = dataDir .. "/menu-wave.sock"
+local hubWaveSockPath = dataDir .. "/hub-wave.sock"
 local waveStatePath = dataDir .. "/pill-state.txt"
 local shelfPath = dataDir .. "/shelf.json"
+local shelfStoreDir = dataDir .. "/shelf-store"
+local shelfPrefsPath = dataDir .. "/shelf-prefs.json"
+local shelfTombsPath = dataDir .. "/sync/tombstones.json"
 
 -- ── Runtime state ────────────────────────────────────────────────────────────
 
@@ -36,6 +40,7 @@ local demoInputItem: { [string]: any }? = nil
 local previewAnimWork: string? = nil
 local previewColorMode: string? = nil
 local menuGlowOverride: boolean? = nil
+local panelGlowOverride: boolean? = nil
 
 local liveData: { [string]: any } = { count = 0, effectiveCount = 0, items = {}, updatedAt = 0, demo = false }
 local inputData: { [string]: any } = { count = 0, effectiveCount = 0, items = {}, demo = false }
@@ -72,6 +77,46 @@ local gamingAwakePid: number? = nil
 local gamingPython = "python3"
 
 local shelfItems: { any } = {}
+local shelfTombstones: { [string]: any } = {}
+local shelfPrefs: { [string]: any } = {
+  hoverEnabled = true,
+  edge = "right",
+  position = "center",
+  stripLength = 200,
+  stripThickness = 4,
+  dwellMs = 120,
+  showBadge = true,
+  autoHide = true,
+  clearOnClose = false,
+}
+local shelfOverlayOpen = false
+local shelfOverlayOutput = ""
+local shelfOverlayTrigger = "click"
+local shelfKeepOpen = false
+local shelfSyncRunning = false
+local shelfSyncRetryAtMs = 0
+local shelfSyncStatus: { [string]: any } = {
+  enabled = false,
+  listening = false,
+  error = "",
+  deviceId = "",
+  deviceName = "",
+  fingerprint = "",
+  port = 47850,
+  discoveryPort = 47851,
+  addresses = {},
+  autoSync = true,
+  syncFiles = true,
+  maxFileMb = 25,
+  connectedCount = 0,
+  pairedCount = 0,
+  paired = {},
+  nearby = {},
+  pendingPair = nil,
+}
+local shelfIdSeq = 0
+local SHELF_MAX_ITEMS = 100 -- keep equal to MAX_ITEMS in scripts/shelf-sync
+local SHELF_TOMB_TTL_MS = 7 * 24 * 3600 * 1000
 
 local DEMO_FAMILIES_ORDER = { "antigravity", "claude", "codex", "opencode", "copilot", "default" }
 local DEMO_WHO_NAMES = {
@@ -122,7 +167,9 @@ local function readCfg()
     colorFinish = common.normalizeHex(noctalia.getConfig("color_finish"), "#30D158"),
     waveIntensity = common.clamp(tonumber(noctalia.getConfig("wave_intensity")) or 100, 30, 150) / 100.0,
     waveSpeed = common.clamp(tonumber(noctalia.getConfig("wave_speed")) or 1.0, 0.4, 2.5),
+    agentPopupEnabled = noctalia.getConfig("agent_popup_enabled") ~= false,
     menuGlow = noctalia.getConfig("menu_glow") ~= false,
+    panelGlow = noctalia.getConfig("panel_glow") ~= false,
     extraClaudeHomes = splitCsv(noctalia.getConfig("extra_claude_homes")),
     extraCodexHomes = splitCsv(noctalia.getConfig("extra_codex_homes")),
     fanEnabled = noctalia.getConfig("fan_control_enabled") ~= false,
@@ -245,7 +292,9 @@ local function writeWaveState()
     animNeedsInput = cfg.animNeedsInput,
     animFinish = cfg.animFinish,
     colorMode = effColorMode,
+    agentPopupEnabled = cfg.agentPopupEnabled,
     menuGlow = if menuGlowOverride ~= nil then menuGlowOverride else cfg.menuGlow,
+    panelGlow = if panelGlowOverride ~= nil then panelGlowOverride else cfg.panelGlow,
     previewAnim = previewAnimWork ~= nil,
     previewColorMode = previewColorMode ~= nil,
     palette = {
@@ -267,23 +316,29 @@ local function ensureWaveCompanion()
   writeWaveState()
   noctalia.state.set("wave_socket", waveSockPath)
   noctalia.state.set("menu_wave_socket", menuWaveSockPath)
+  noctalia.state.set("hub_wave_socket", hubWaveSockPath)
   local radiusScale = tonumber(noctalia.getSetting("shell.corner_radius_scale")) or 1.0
-  local menuRadius = common.clamp(math.floor(12 * radiusScale + 0.5), 0, 32)
+  local panelRadius = common.clamp(math.floor(12 * radiusScale + 0.5), 0, 32)
   local script = pluginDir .. "/scripts/pill-wave.py"
   local cmd = string.format(
-    "python3 -I %q %q %q %q %d %d %d",
+    "python3 -I %q %q %q %q %d %d %d %q %d %d %d",
     script,
     waveSockPath,
     waveStatePath,
     menuWaveSockPath,
-    440,
-    400,
-    menuRadius
+    360,
+    360,
+    panelRadius,
+    hubWaveSockPath,
+    680,
+    580,
+    panelRadius
   )
   noctalia.runStream(cmd, function(line)
     if line == "ready" then
       noctalia.state.set("wave_socket", waveSockPath)
       noctalia.state.set("menu_wave_socket", menuWaveSockPath)
+      noctalia.state.set("hub_wave_socket", hubWaveSockPath)
       writeWaveState()
     end
   end)
@@ -573,7 +628,283 @@ local function startKeepAwake(minutes: number?)
   end)
 end
 
--- ── Shelf persistence ────────────────────────────────────────────────────────
+-- ── Shelf persistence, hover overlay & TwinDesk-style P2P sync ───────────────
+
+local function sendShelfSyncCtl(cmdObj: { [string]: any }, cb: ((any) -> ())?)
+  local syncScript = pluginDir .. "/scripts/shelf-sync"
+  local payload = noctalia.json.encode(cmdObj)
+  if not payload then
+    return
+  end
+  noctalia.runAsync({ "python3", "-I", syncScript, "ctl", dataDir, payload }, function(res)
+    if cb ~= nil then
+      local parsed = if res.stdout and res.stdout ~= "" then noctalia.json.decode(res.stdout) else nil
+      cb(parsed)
+    end
+  end, 12000)
+end
+
+local function shelfAnchorsAndMargins(edge: string, position: string, isCard: boolean): ({ string }, { [string]: number })
+  local e = if edge == "left" or edge == "right" or edge == "top" or edge == "bottom" then edge else "right"
+  local p = if position == "start" or position == "end" then position else "center"
+  local anchors = { e }
+  local margins = { top = 0, right = 0, bottom = 0, left = 0 }
+  local endOffset = if isCard then 56 else 72
+  if e == "left" or e == "right" then
+    if p == "start" then
+      table.insert(anchors, "top")
+      margins.top = endOffset
+    elseif p == "end" then
+      table.insert(anchors, "bottom")
+      margins.bottom = endOffset
+    end
+  else
+    if p == "start" then
+      table.insert(anchors, "left")
+      margins.left = endOffset
+    elseif p == "end" then
+      table.insert(anchors, "right")
+      margins.right = endOffset
+    end
+  end
+  return anchors, margins
+end
+
+local function computeShelfCardHeight(nItems: number): number
+  -- Header and paddings, then one row per item; scrolls past six.
+  return 81 + common.clamp(nItems, 1, 6) * 53
+end
+
+local function publishShelfOverlay()
+  noctalia.state.set("shelf_overlay", {
+    open = shelfOverlayOpen,
+    output = shelfOverlayOutput,
+    trigger = shelfOverlayTrigger,
+    keepOpen = shelfKeepOpen,
+    openedAtMs = noctalia.nowMs(),
+  })
+end
+
+local function configureShelfStripLayer()
+  if type(noctalia.layer) ~= "table" then
+    return
+  end
+  if shelfPrefs.hoverEnabled ~= true then
+    noctalia.layer.hide("shelf_strip")
+    if shelfOverlayOpen then
+      shelfOverlayOpen = false
+      noctalia.layer.hide("shelf_card")
+      publishShelfOverlay()
+    end
+    return
+  end
+  local edge = tostring(shelfPrefs.edge or "right")
+  local pos = tostring(shelfPrefs.position or "center")
+  local anchors, margins = shelfAnchorsAndMargins(edge, pos, false)
+  local horiz = (edge == "top" or edge == "bottom")
+  local showBadge = (shelfPrefs.showBadge ~= false) and (#shelfItems > 0) and (not shelfOverlayOpen)
+  local w: number
+  local h: number
+  if showBadge then
+    if horiz then
+      w, h = 68, 28
+    else
+      w, h = 28, 68
+    end
+  else
+    local len = common.clamp(tonumber(shelfPrefs.stripLength) or 200, 60, 600)
+    local thick = common.clamp(tonumber(shelfPrefs.stripThickness) or 4, 2, 12)
+    if horiz then
+      w, h = len, thick
+    else
+      w, h = thick, len
+    end
+  end
+  noctalia.layer.configure("shelf_strip", {
+    anchors = anchors,
+    margins = margins,
+    width = w,
+    height = h,
+    exclusiveZone = 0,
+    keyboard = "none",
+    output = "all",
+  })
+  noctalia.layer.show("shelf_strip")
+end
+
+local function configureShelfCardLayer()
+  if type(noctalia.layer) ~= "table" or not shelfOverlayOpen then
+    return
+  end
+  local edge = tostring(shelfPrefs.edge or "right")
+  local pos = tostring(shelfPrefs.position or "center")
+  local anchors, margins = shelfAnchorsAndMargins(edge, pos, true)
+  local h = computeShelfCardHeight(#shelfItems)
+  noctalia.layer.configure("shelf_card", {
+    anchors = anchors,
+    margins = margins,
+    width = 332,
+    height = h,
+    exclusiveZone = 0,
+    keyboard = "on_demand",
+    output = if shelfOverlayOutput ~= "" then shelfOverlayOutput else "focused",
+  })
+end
+
+local function openShelfOverlay(outputName: string?, trigger: string?)
+  if type(noctalia.layer) ~= "table" then
+    return
+  end
+  shelfOverlayOutput = tostring(outputName or "")
+  shelfOverlayTrigger = tostring(trigger or "click")
+  shelfOverlayOpen = true
+  configureShelfCardLayer()
+  noctalia.layer.show("shelf_card")
+  publishShelfOverlay()
+  configureShelfStripLayer()
+end
+
+local function saveShelf(pushToSync: boolean?)
+  local now = noctalia.nowMs()
+  for id, t in pairs(shelfTombstones) do
+    if type(t) ~= "table" or now - (tonumber(t.updatedAt) or 0) > SHELF_TOMB_TTL_MS then
+      shelfTombstones[id] = nil
+    end
+  end
+  for path, value in pairs({ [shelfPath] = shelfItems, [shelfTombsPath] = shelfTombstones }) do
+    local encoded = noctalia.json.encode(value)
+    if encoded ~= nil then
+      noctalia.writeFile(path, encoded)
+    end
+  end
+  noctalia.state.set("shelf_items", shelfItems)
+  configureShelfStripLayer()
+  if shelfOverlayOpen then
+    configureShelfCardLayer()
+  end
+  if pushToSync ~= false and shelfSyncRunning and shelfSyncStatus.enabled == true then
+    sendShelfSyncCtl({ cmd = "reload" })
+  end
+end
+
+-- Replaces the list and deletes the private copies (shelf-store) nothing refers to any more.
+-- `shelf-tool rm` refuses every path outside the store, so the user's own files are never touched.
+local function setShelfItems(newItems: { any }, pushToSync: boolean?)
+  local inUse = {}
+  for _, item in ipairs(newItems) do
+    inUse[tostring(item.value)] = true
+  end
+  local argv = { "python3", "-I", pluginDir .. "/scripts/shelf-tool", "rm", shelfStoreDir }
+  local fixed = #argv
+  for _, item in ipairs(shelfItems) do
+    local v = tostring(item.value)
+    if (item.kind == "file" or item.kind == "image") and not inUse[v] and string.sub(v, 1, #shelfStoreDir + 1) == shelfStoreDir .. "/" then
+      table.insert(argv, v)
+    end
+  end
+  shelfItems = newItems
+  saveShelf(pushToSync)
+  if #argv > fixed then
+    noctalia.runAsync(argv)
+  end
+end
+
+-- A change must outrank the version it replaces even when that came from a device with a fast clock.
+local function nextVersion(item: { [string]: any }): number
+  return math.max(noctalia.nowMs(), (tonumber(item.updatedAt) or 0) + 1)
+end
+
+local function removeShelfItems(shouldRemove: ({ [string]: any }) -> boolean)
+  local kept = {}
+  for _, item in ipairs(shelfItems) do
+    if not shouldRemove(item) then
+      table.insert(kept, item)
+    elseif item.id then
+      shelfTombstones[tostring(item.id)] = { updatedAt = nextVersion(item), originDevice = tostring(shelfSyncStatus.deviceId or "") }
+    end
+  end
+  if #kept ~= #shelfItems then
+    setShelfItems(kept, true)
+  end
+end
+
+local function isUnpinned(item: { [string]: any }): boolean
+  return not item.pinned
+end
+
+-- The daemon's merge may predate an edit it has not read yet: keep newer and unknown local items.
+local function applyMergedShelf(items: { any }, tombs: { [string]: any })
+  local mergedAt = {}
+  for i, item in ipairs(items) do
+    mergedAt[tostring(item.id)] = i
+  end
+  for id, t in pairs(shelfTombstones) do
+    local other = tombs[id]
+    if type(other) ~= "table" or (tonumber(other.updatedAt) or 0) < (tonumber(t.updatedAt) or 0) then
+      tombs[id] = t
+    end
+  end
+  local out = {}
+  for _, item in ipairs(shelfItems) do
+    local i = mergedAt[tostring(item.id)]
+    if i == nil then
+      if tombs[tostring(item.id)] == nil then
+        table.insert(out, item)
+      end
+    elseif (tonumber(item.updatedAt) or 0) > (tonumber(items[i].updatedAt) or 0) then
+      items[i] = item
+    end
+  end
+  for _, item in ipairs(items) do
+    local t = tombs[tostring(item.id)]
+    if t == nil or (tonumber(t.updatedAt) or 0) < (tonumber(item.updatedAt) or 0) then
+      table.insert(out, item)
+    end
+  end
+  shelfTombstones = tombs
+  setShelfItems(out, false)
+end
+
+local function closeShelfOverlay(manualClose: boolean?)
+  if not shelfOverlayOpen then
+    return
+  end
+  shelfOverlayOpen = false
+  shelfKeepOpen = false
+  if type(noctalia.layer) == "table" then
+    noctalia.layer.hide("shelf_card")
+  end
+  if manualClose == true and shelfPrefs.clearOnClose == true then
+    removeShelfItems(isUnpinned)
+  end
+  publishShelfOverlay()
+  configureShelfStripLayer()
+end
+
+local function loadShelfPrefs()
+  local raw = noctalia.readFile(shelfPrefsPath)
+  if raw ~= nil and raw ~= "" then
+    local decoded = noctalia.json.decode(raw)
+    if type(decoded) == "table" then
+      for k, v in pairs(decoded) do
+        shelfPrefs[k] = v
+      end
+    end
+  end
+  noctalia.state.set("shelf_prefs", shelfPrefs)
+end
+
+local function saveShelfPrefs()
+  local encoded = noctalia.json.encode(shelfPrefs)
+  if encoded ~= nil then
+    noctalia.writeFile(shelfPrefsPath, encoded)
+  end
+  noctalia.state.set("shelf_prefs", shelfPrefs)
+  configureShelfStripLayer()
+  if shelfOverlayOpen then
+    configureShelfCardLayer()
+  end
+end
 
 local function loadShelf()
   local raw = noctalia.readFile(shelfPath)
@@ -583,15 +914,20 @@ local function loadShelf()
       shelfItems = decoded
     end
   end
+  local traw = noctalia.readFile(shelfTombsPath)
+  if traw ~= nil and traw ~= "" then
+    local tdec = noctalia.json.decode(traw)
+    if type(tdec) == "table" then
+      shelfTombstones = tdec
+    end
+  end
   noctalia.state.set("shelf_items", shelfItems)
 end
 
-local function saveShelf()
-  local encoded = noctalia.json.encode(shelfItems)
-  if encoded ~= nil then
-    noctalia.writeFile(shelfPath, encoded)
-  end
-  noctalia.state.set("shelf_items", shelfItems)
+local function nextShelfId(): string
+  shelfIdSeq += 1
+  local dev = tostring(shelfSyncStatus.deviceId or "local")
+  return string.format("%s-%d-%d", dev, noctalia.nowMs(), shelfIdSeq)
 end
 
 local function shelfAdd(text: string?, kind: string?)
@@ -607,28 +943,195 @@ local function shelfAdd(text: string?, kind: string?)
     if string.sub(trimmed, 1, 7) == "http://" or string.sub(trimmed, 1, 8) == "https://" then
       k = "link"
     elseif (string.sub(trimmed, 1, 1) == "/" or string.sub(trimmed, 1, 2) == "~/") and noctalia.fileExists(trimmed) then
-      k = "file"
       trimmed = noctalia.expandPath(trimmed)
+      local lower = string.lower(trimmed)
+      if string.match(lower, "%.png$") or string.match(lower, "%.jpe?g$") or string.match(lower, "%.webp$") or string.match(lower, "%.gif$") then
+        k = "image"
+      else
+        k = "file"
+      end
     else
       k = "text"
     end
   end
   local label = trimmed
-  if k == "file" then
-    label = string.match(trimmed, "([^/]+)$") or trimmed
+  local fileName: string? = nil
+  if k == "file" or k == "image" then
+    fileName = string.match(trimmed, "([^/]+)$") or trimmed
+    label = fileName
   end
+  local now = noctalia.nowMs()
   table.insert(shelfItems, 1, {
-    id = "sh-" .. tostring(noctalia.nowMs()) .. "-" .. tostring(#shelfItems + 1),
+    id = nextShelfId(),
     kind = k,
     value = trimmed,
     label = common.truncate(label, 64),
+    fileName = fileName,
     pinned = false,
-    addedAt = noctalia.nowMs(),
+    addedAt = now,
+    updatedAt = now,
+    originDevice = tostring(shelfSyncStatus.deviceId or ""),
+    originName = tostring(shelfSyncStatus.deviceName or ""),
   })
-  while #shelfItems > 40 do
-    table.remove(shelfItems)
+  local excess = #shelfItems - SHELF_MAX_ITEMS
+  if excess > 0 then
+    local evict = {}
+    for i = #shelfItems, 2, -1 do
+      if excess > 0 and not shelfItems[i].pinned then
+        evict[shelfItems[i]] = true
+        excess -= 1
+      end
+    end
+    removeShelfItems(function(item)
+      return evict[item] == true
+    end)
   end
-  saveShelf()
+  saveShelf(true)
+end
+
+local function shelfAddClipboard()
+  local shelfTool = pluginDir .. "/scripts/shelf-tool"
+  noctalia.runAsync({ "python3", "-I", shelfTool, "clip", shelfStoreDir }, function(res)
+    if res.exitCode == 0 and res.stdout and res.stdout ~= "" then
+      local d = noctalia.json.decode(res.stdout)
+      if type(d) == "table" and not d.error then
+        if d.kind == "files" and type(d.paths) == "table" and #d.paths > 0 then
+          local argv = { "python3", "-I", shelfTool, "import", shelfStoreDir }
+          for _, p in ipairs(d.paths) do
+            table.insert(argv, tostring(p))
+          end
+          noctalia.runAsync(argv, function(ir)
+            local imported = if ir.exitCode == 0 and ir.stdout then noctalia.json.decode(ir.stdout) else nil
+            local added = 0
+            if type(imported) == "table" then
+              for _, entry in ipairs(imported) do
+                if type(entry) == "table" and entry.ok and type(entry.path) == "string" then
+                  shelfAdd(entry.path, nil)
+                  added += 1
+                end
+              end
+            end
+            if added > 0 then
+              noctalia.osd.show("pin", string.format("Parked %d file%s to Shelf", added, if added == 1 then "" else "s"))
+            end
+          end, 10000)
+          return
+        elseif d.kind == "image" and type(d.path) == "string" and d.path ~= "" then
+          shelfAdd(d.path, "image")
+          noctalia.osd.show("photo", "Parked image to Shelf")
+          return
+        elseif d.kind == "text" and type(d.text) == "string" and noctalia.string.trim(d.text) ~= "" then
+          shelfAdd(d.text, nil)
+          noctalia.osd.show("pin", "Saved to Shelf")
+          return
+        end
+      end
+    end
+    local clip = noctalia.clipboardText()
+    if clip and noctalia.string.trim(clip) ~= "" then
+      shelfAdd(clip, nil)
+      noctalia.osd.show("pin", "Saved to Shelf")
+    else
+      noctalia.osd.show("clipboard", "Clipboard is empty", { inactive = true })
+    end
+  end, 8000)
+end
+
+local function shelfCopyItem(item: { [string]: any })
+  local val = tostring(item.value or "")
+  if val == "" then
+    return
+  end
+  local shelfTool = pluginDir .. "/scripts/shelf-tool"
+  if item.kind == "image" and noctalia.fileExists(val) then
+    noctalia.runAsync({ "python3", "-I", shelfTool, "copy-image", val }, function(r)
+      if r.exitCode == 0 then
+        noctalia.osd.show("copy", "Copied image from Shelf")
+      else
+        noctalia.copyToClipboard(val, "text/plain")
+        noctalia.osd.show("copy", "Copied path from Shelf")
+      end
+    end, 5000)
+  elseif item.kind == "file" and noctalia.fileExists(val) then
+    noctalia.runAsync({ "python3", "-I", shelfTool, "copy-uri", val }, function(r)
+      if r.exitCode == 0 then
+        noctalia.osd.show("copy", "Copied file from Shelf")
+      else
+        noctalia.copyToClipboard(val, "text/plain")
+        noctalia.osd.show("copy", "Copied path from Shelf")
+      end
+    end, 5000)
+  else
+    noctalia.copyToClipboard(val, "text/plain")
+    noctalia.osd.show("copy", "Copied from Shelf")
+  end
+end
+
+function onShelfNotifyAction(actionId, _ctx)
+  if actionId == "open_shelf" then
+    local prev = noctalia.state.get("hub_requested_tab")
+    local seq = (if type(prev) == "table" and type(prev.seq) == "number" then prev.seq else 0) + 1
+    noctalia.state.set("hub_requested_tab", { seq = seq, tab = "shelf" })
+    local extraId = common.mountedExtraTabId()
+    if extraId ~= nil then
+      noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
+    else
+      noctalia.togglePanel("msereda07/vorsshell:hub")
+    end
+  end
+end
+
+local function ensureShelfSyncDaemon()
+  if shelfSyncRunning then
+    return
+  end
+  shelfSyncRunning = true
+  local syncScript = pluginDir .. "/scripts/shelf-sync"
+  local cmd = string.format("python3 -I %q daemon --data-dir %q; echo '{\"event\":\"exit\"}'", syncScript, dataDir)
+  noctalia.runStream(cmd, function(line)
+    if type(line) ~= "string" or line == "" then
+      return
+    end
+    local msg = noctalia.json.decode(line)
+    if type(msg) ~= "table" then
+      return
+    end
+    local ev = tostring(msg.event or "")
+    if ev == "exit" then
+      shelfSyncRunning = false
+      shelfSyncRetryAtMs = noctalia.nowMs() + 15000
+      shelfSyncStatus.listening = false
+      shelfSyncStatus.error = "Sync helper stopped, retrying"
+      noctalia.state.set("shelf_sync", shelfSyncStatus)
+    elseif ev == "status" and type(msg.status) == "table" then
+      shelfSyncStatus = msg.status
+      noctalia.state.set("shelf_sync", shelfSyncStatus)
+    elseif ev == "pairing_pending" and type(msg.pending) == "table" then
+      local pend = msg.pending
+      shelfSyncStatus.pendingPair = pend
+      noctalia.state.set("shelf_sync", shelfSyncStatus)
+      local codeTxt = tostring(pend.codeFormatted or pend.code or "")
+      local peerName = tostring(pend.peerName or "Device")
+      noctalia.notify(
+        "Shelf Pairing: " .. peerName,
+        "Verify 6-digit code " .. codeTxt .. " matches on both devices, then confirm in Shelf.",
+        {
+          actions = { { id = "open_shelf", label = "Open Shelf" } },
+          onAction = "onShelfNotifyAction",
+          context = "shelf",
+        }
+      )
+    elseif ev == "pairing_done" then
+      if msg.ok == true then
+        noctalia.osd.show("link", "Paired Shelf with " .. tostring(msg.peerName or "device"))
+      else
+        noctalia.notifyError("Shelf Pairing", tostring(msg.error or "Pairing failed"))
+      end
+    elseif ev == "items_merged" and type(msg.items) == "table" then
+      applyMergedShelf(msg.items, if type(msg.tombstones) == "table" then msg.tombstones else {})
+      noctalia.osd.show("box", "Shelf synced")
+    end
+  end)
 end
 
 -- ── Fan control helper bridge ────────────────────────────────────────────────
@@ -1273,6 +1776,14 @@ local function handleCommand(action: string, args: { [string]: any })
       menuGlowOverride = args.enabled == true
     end
     writeWaveState()
+  elseif action == "set_panel_glow" then
+    if args.enabled == nil then
+      local cur = if panelGlowOverride ~= nil then panelGlowOverride else cfg.panelGlow
+      panelGlowOverride = not cur
+    else
+      panelGlowOverride = args.enabled == true
+    end
+    writeWaveState()
   elseif action == "clear_previews" then
     demoWorkingCount = nil
     demoWorkingFamilies = nil
@@ -1280,6 +1791,7 @@ local function handleCommand(action: string, args: { [string]: any })
     previewAnimWork = nil
     previewColorMode = nil
     menuGlowOverride = nil
+    panelGlowOverride = nil
     dismissFinishPulse()
     publishLiveAndInput(cfg)
     writeWaveState()
@@ -1346,37 +1858,89 @@ local function handleCommand(action: string, args: { [string]: any })
   elseif action == "shelf_add" then
     shelfAdd(args.value, args.kind)
   elseif action == "shelf_add_clipboard" then
-    local clip = noctalia.clipboardText()
-    if clip and clip ~= "" then
-      shelfAdd(clip, nil)
-      noctalia.osd.show("pin", "Saved to Shelf")
+    shelfAddClipboard()
+  elseif action == "shelf_copy_item" then
+    for _, item in ipairs(shelfItems) do
+      if item.id == args.id then
+        shelfCopyItem(item)
+        break
+      end
     end
   elseif action == "shelf_toggle_pin" then
     for _, item in ipairs(shelfItems) do
       if item.id == args.id then
         item.pinned = not item.pinned
+        item.updatedAt = nextVersion(item)
         break
       end
     end
-    saveShelf()
+    saveShelf(true)
   elseif action == "shelf_remove" then
-    local kept = {}
-    for _, item in ipairs(shelfItems) do
-      if item.id ~= args.id then
-        table.insert(kept, item)
-      end
-    end
-    shelfItems = kept
-    saveShelf()
+    removeShelfItems(function(item)
+      return item.id == args.id
+    end)
   elseif action == "shelf_clear" then
-    local kept = {}
-    for _, item in ipairs(shelfItems) do
-      if item.pinned then
-        table.insert(kept, item)
+    removeShelfItems(isUnpinned)
+  elseif action == "shelf_set_pref" then
+    local k = tostring(args.key or "")
+    if k ~= "" then
+      shelfPrefs[k] = args.value
+      saveShelfPrefs()
+    end
+  elseif action == "shelf_overlay_open" then
+    openShelfOverlay(args.output, args.trigger)
+  elseif action == "shelf_overlay_close" then
+    closeShelfOverlay(args.manual == true)
+  elseif action == "shelf_overlay_toggle" then
+    if shelfOverlayOpen then
+      closeShelfOverlay(true)
+    else
+      openShelfOverlay(args.output, "click")
+    end
+  elseif action == "shelf_overlay_keep" then
+    if args.keep == nil then
+      shelfKeepOpen = not shelfKeepOpen
+    else
+      shelfKeepOpen = args.keep == true
+    end
+    publishShelfOverlay()
+  elseif action == "shelf_sync_config" then
+    local payload: { [string]: any } = { cmd = "set_config" }
+    for _, k in ipairs({ "enabled", "deviceName", "port", "discoveryPort", "autoSync", "syncFiles", "maxFileMb" }) do
+      if args[k] ~= nil then
+        payload[k] = args[k]
       end
     end
-    shelfItems = kept
-    saveShelf()
+    sendShelfSyncCtl(payload, function(r)
+      if type(r) == "table" and type(r.status) == "table" then
+        shelfSyncStatus = r.status
+        noctalia.state.set("shelf_sync", shelfSyncStatus)
+      end
+    end)
+  elseif action == "shelf_sync_pair" then
+    sendShelfSyncCtl({ cmd = "pair_start", peerId = args.peerId, address = args.address }, function(r)
+      if type(r) == "table" and r.ok == false and r.error then
+        noctalia.notifyError("Shelf Pairing", tostring(r.error))
+      end
+    end)
+  elseif action == "shelf_sync_confirm" then
+    sendShelfSyncCtl({ cmd = "pair_confirm", token = args.token })
+  elseif action == "shelf_sync_reject" then
+    sendShelfSyncCtl({ cmd = "pair_reject", token = args.token })
+  elseif action == "shelf_sync_forget" then
+    sendShelfSyncCtl({ cmd = "forget", peerId = args.peerId }, function(r)
+      if type(r) == "table" and r.ok == true then
+        noctalia.osd.show("link-off", "Forgot paired device", { inactive = true })
+      end
+    end)
+  elseif action == "shelf_sync_now" then
+    sendShelfSyncCtl({ cmd = "sync_now", peerId = args.peerId }, function(r)
+      if type(r) == "table" and r.ok == true then
+        noctalia.osd.show("refresh", "Shelf synced")
+      elseif type(r) == "table" and r.error and r.error ~= "" then
+        noctalia.notifyError("Shelf Sync", tostring(r.error))
+      end
+    end)
   end
 end
 
@@ -1438,6 +2002,10 @@ function update()
     end
   end
 
+  if not shelfSyncRunning and now >= shelfSyncRetryAtMs then
+    ensureShelfSyncDaemon()
+  end
+
   tickClipboard(now)
 end
 
@@ -1446,6 +2014,7 @@ function onConfigChanged()
   previewAnimWork = nil
   previewColorMode = nil
   menuGlowOverride = nil
+  panelGlowOverride = nil
   local newPluginGaming = pluginGamingPrefs(cfg)
   local ovChanged = false
   for _, k in ipairs(GAMING_PREF_KEYS) do
@@ -1556,6 +2125,21 @@ function onIpc(event, payload)
     else
       handleCommand("set_menu_glow", {})
     end
+  elseif event == "panel-glow" then
+    local p = noctalia.string.trim(tostring(payload or ""))
+    if p == "on" or p == "true" or p == "1" then
+      handleCommand("set_panel_glow", { enabled = true })
+    elseif p == "off" or p == "false" or p == "0" then
+      handleCommand("set_panel_glow", { enabled = false })
+    else
+      handleCommand("set_panel_glow", {})
+    end
+  elseif event == "shelf-toggle" then
+    handleCommand("shelf_overlay_toggle", {})
+  elseif event == "shelf-open" then
+    handleCommand("shelf_overlay_open", { trigger = "ipc" })
+  elseif event == "shelf-close" then
+    handleCommand("shelf_overlay_close", { manual = true })
   elseif event == "menu" then
     -- Ask the island widget to toggle its drop-down menu. Going through the bar widget (instead
     -- of `noctalia msg panel-toggle`) lets the shell grow the panel straight out of the pill.
@@ -1576,12 +2160,20 @@ function onExit(_signal, _reason)
   stopKeepAwake()
   stopGamingAwake()
   stopFanHelper()
+  if type(noctalia.layer) == "table" then
+    noctalia.layer.hide("shelf_card")
+    noctalia.layer.hide("shelf_strip")
+  end
 end
 
 -- ── Boot ─────────────────────────────────────────────────────────────────────
 
 noctalia.setUpdateInterval(1000)
+loadShelfPrefs()
 loadShelf()
+publishShelfOverlay()
+configureShelfStripLayer()
+ensureShelfSyncDaemon()
 loadGamingPrefs()
 publishKeepAwake()
 publishGamingStatus()

@@ -8,6 +8,7 @@
 -- all VorsShell tweak sections:
 --   Agents | Hardware | Sound | Windows | Utilities | Shelf | Tools
 
+local common = require("./lib/common.luau")
 local tabAgentsMod = require("./lib/tab_agents.luau")
 local tabSystemMod = require("./lib/tab_system.luau")
 local tabSoundMod = require("./lib/tab_sound.luau")
@@ -15,6 +16,12 @@ local tabWindowsMod = require("./lib/tab_windows.luau")
 local tabUtilitiesMod = require("./lib/tab_utilities.luau")
 local tabShelfMod = require("./lib/tab_shelf.luau")
 local tabToolsMod = require("./lib/tab_tools.luau")
+
+local PANEL_W = 680
+local PANEL_H = 580
+local PANEL_PAD = 14
+local INNER_W = PANEL_W - 2 * PANEL_PAD
+local INNER_H = PANEL_H - 2 * PANEL_PAD
 
 local SECTIONS = {
   { id = "agents", label = "Agents", glyph = "sparkles" },
@@ -30,6 +37,18 @@ local activeTab = "agents"
 local isOpen = false
 local isEmbedded = false
 local hoveredRailId: string? = nil
+
+local hubWaveSocket: string = noctalia.state.get("hub_wave_socket") or ""
+local visualsState: { [string]: any } = noctalia.state.get("agent_visuals") or {
+  colors = { "#4285F4" },
+  needsInputColor = "#FF9F0A",
+  finishColor = "#30D158",
+  agentPopupEnabled = true,
+  panelGlow = true,
+}
+local liveState: { [string]: any } = noctalia.state.get("agents_live") or { count = 0, effectiveCount = 0 }
+local inputState: { [string]: any } = noctalia.state.get("agents_input") or { count = 0, effectiveCount = 0 }
+local finishState: { [string]: any }? = noctalia.state.get("agent_finish")
 
 local render
 
@@ -75,6 +94,81 @@ noctalia.state.watch("hub_requested_tab", function(req)
     end
   end
 end)
+
+noctalia.state.watch("hub_wave_socket", function(val)
+  if type(val) == "string" and val ~= "" then
+    hubWaveSocket = val
+    if isOpen then
+      render()
+    end
+  end
+end)
+
+noctalia.state.watch("agent_visuals", function(val)
+  if type(val) == "table" then
+    visualsState = val
+    if isOpen then
+      render()
+    end
+  end
+end)
+
+noctalia.state.watch("agents_live", function(val)
+  if type(val) == "table" then
+    liveState = val
+    if isOpen then
+      render()
+    end
+  end
+end)
+
+noctalia.state.watch("agents_input", function(val)
+  if type(val) == "table" then
+    inputState = val
+    if isOpen then
+      render()
+    end
+  end
+end)
+
+noctalia.state.watch("agent_finish", function(val)
+  finishState = val
+  if isOpen then
+    render()
+  end
+end)
+
+local function isAgentPopupEnabled(): boolean
+  if type(visualsState) == "table" and type(visualsState.agentPopupEnabled) == "boolean" then
+    return visualsState.agentPopupEnabled
+  end
+  return noctalia.getConfig("agent_popup_enabled") ~= false
+end
+
+local function isPanelGlowEnabled(): boolean
+  if type(visualsState) == "table" and type(visualsState.panelGlow) == "boolean" then
+    return visualsState.panelGlow
+  end
+  return noctalia.getConfig("panel_glow") ~= false
+end
+
+local function activeBorderColor(now: number): string?
+  if type(finishState) == "table" and (tonumber(finishState.expiresAtMs) or 0) > now then
+    return tostring(visualsState.finishColor or "#30D158")
+  end
+  local inCount = tonumber(inputState.effectiveCount or inputState.count) or 0
+  if inCount > 0 then
+    return tostring(visualsState.needsInputColor or "#FF9F0A")
+  end
+  local count = tonumber(liveState.effectiveCount or liveState.count) or 0
+  if count > 0 then
+    if type(visualsState.colors) == "table" and visualsState.colors[1] then
+      return tostring(visualsState.colors[1])
+    end
+    return "#4285F4"
+  end
+  return nil
+end
 
 local function buildRailButton(id: string, glyph: string, label: string, selected: boolean, onActivate: () -> ())
   local hovered = (hoveredRailId == id)
@@ -188,6 +282,23 @@ render = function()
       table.insert(rightActions, item)
     end
   end
+  local popupEnabled = isAgentPopupEnabled()
+  local panelGlow = isPanelGlowEnabled()
+  if not popupEnabled then
+    table.insert(rightActions, ui.button({
+      key = "hub-glow-toggle",
+      glyph = "sparkles",
+      glyphSize = 15,
+      variant = if panelGlow then "secondary" else "ghost",
+      controlSize = "sm",
+      tooltip = if panelGlow
+        then "Main panel glowing outline: ON (click to hide)"
+        else "Main panel glowing outline: OFF (click to show)",
+      onClick = function()
+        common.sendServiceCmd("set_panel_glow", { enabled = not panelGlow })
+      end,
+    }))
+  end
   if not isEmbedded then
     table.insert(rightActions, ui.button({
       key = "hub-hdr-settings",
@@ -239,12 +350,11 @@ render = function()
     if #rightActions > 0 then ui.row({ align = "center", gap = 4 }, rightActions) else nil,
   })
 
-  panel.render(ui.row({
-    key = "hub-root",
-    gap = 10,
-    flexGrow = 1,
-    align = "stretch",
-  }, {
+  local radiusScale = tonumber(noctalia.getSetting("shell.corner_radius_scale")) or 1.0
+  local panelRadius = common.clamp(math.floor(12 * radiusScale + 0.5), 0, 32)
+  local showMainGlow = (not popupEnabled) and panelGlow
+
+  local hubBodyChildren = {
     buildVerticalRail(),
     ui.column({
       key = "hub-content",
@@ -260,13 +370,70 @@ render = function()
         cur.build(),
       }),
     }),
-  }))
+  }
+
+  if (not isEmbedded) and showMainGlow and hubWaveSocket ~= "" then
+    panel.render(ui.column({
+      key = "hub-glow-root",
+      width = INNER_W,
+      height = INNER_H,
+      gap = 0,
+    }, {
+      ui.row({
+        key = "hub-glow-wrap",
+        width = INNER_W,
+        height = PANEL_H,
+        gap = 0,
+      }, {
+        ui.pixelStream({
+          key = "hub-glow-stream",
+          path = hubWaveSocket,
+          width = PANEL_W,
+          height = PANEL_H,
+          radius = panelRadius,
+          translateX = -PANEL_PAD,
+          translateY = -PANEL_PAD,
+          fit = "stretch",
+        }),
+      }),
+      ui.row({
+        key = "hub-root",
+        width = INNER_W,
+        height = INNER_H,
+        translateY = -PANEL_H,
+        gap = 10,
+        align = "stretch",
+      }, hubBodyChildren),
+    }))
+  else
+    local rootProps: { [string]: any } = {
+      key = "hub-root",
+      gap = 10,
+      flexGrow = 1,
+      align = "stretch",
+    }
+    if isEmbedded and showMainGlow then
+      local accent = activeBorderColor(noctalia.nowMs())
+      if accent ~= nil then
+        rootProps.border = accent
+        rootProps.borderWidth = 2
+        rootProps.radius = panelRadius
+        rootProps.padding = 6
+      end
+    end
+    panel.render(ui.row(rootProps, hubBodyChildren))
+  end
 end
 
 function onOpen(context)
   isOpen = true
   isEmbedded = false
   hoveredRailId = nil
+  hubWaveSocket = noctalia.state.get("hub_wave_socket") or hubWaveSocket
+  visualsState = noctalia.state.get("agent_visuals") or visualsState
+  liveState = noctalia.state.get("agents_live") or liveState
+  inputState = noctalia.state.get("agents_input") or inputState
+  finishState = noctalia.state.get("agent_finish")
   if type(context) == "string" and context ~= "" then
     if context == "embedded" then
       isEmbedded = true

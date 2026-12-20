@@ -191,11 +191,27 @@ max = 2.5
 step = 0.1
 
 [[setting]]
+key = "agent_popup_enabled"
+type = "bool"
+label_key = "settings.agent_popup_enabled.label"
+description_key = "settings.agent_popup_enabled.description"
+default = true
+
+[[setting]]
 key = "menu_glow"
 type = "bool"
 label_key = "settings.menu_glow.label"
 description_key = "settings.menu_glow.description"
 default = true
+visible_when = { key = "agent_popup_enabled", values = ["true"] }
+
+[[setting]]
+key = "panel_glow"
+type = "bool"
+label_key = "settings.panel_glow.label"
+description_key = "settings.panel_glow.description"
+default = true
+visible_when = { key = "agent_popup_enabled", values = ["false"] }
 
 [[setting]]
 key = "fast_poll_ms"
@@ -559,12 +575,11 @@ hover_highlight = false
   type = "select"
   label_key = "widget.click_action.label"
   description_key = "widget.click_action.description"
-  default = "menu"
+  default = "hub"
   options = [
-    { value = "menu", label_key = "widget.click_action.options.menu" },
+    { value = "hub", label_key = "widget.click_action.options.hub" },
     { value = "auto", label_key = "widget.click_action.options.auto" },
     { value = "control_center", label_key = "widget.click_action.options.control_center" },
-    { value = "hub", label_key = "widget.click_action.options.hub" },
   ]
 
   [[widget.setting]]
@@ -647,9 +662,31 @@ include_in_global_search = false
 [[panel]]
 id = "menu"
 entry = "panel_menu.luau"
-width = 440
-height = 400
+width = 360
+height = 360
 placement = "floating"
 position = "auto"
 open_near_click = true
 keyboard_focus = "on_demand"
+
+[[layer]]
+id = "shelf_strip"
+entry = "layer_shelf_strip.luau"
+layer = "overlay"
+anchors = ["right"]
+width = 6
+height = 200
+exclusive_zone = 0
+keyboard = "none"
+output = "all"
+
+[[layer]]
+id = "shelf_card"
+entry = "layer_shelf_card.luau"
+layer = "overlay"
+anchors = ["right"]
+width = 328
+height = 220
+exclusive_zone = 0
+keyboard = "on_demand"
+output = "focused"
