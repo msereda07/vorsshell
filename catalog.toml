@@ -1,0 +1,11 @@
+[[plugin]]
+id = "msereda07/vorsshell"
+name = "VorsShell"
+version = "2.1.0"
+author = "msereda07"
+license = "GPL-3.0-or-later"
+icon = "sparkles"
+description = "Apple-inspired Dynamic Island AI agent status center pill with flowing depth-scaled blue wave and green completion pulse, plus Hardware, Utilities, and Tools tabs for Noctalia."
+plugin_api = 60
+tags = ["bar", "service", "panel", "launcher", "agents", "ai", "system", "hardware", "utilities", "tools"]
+dependencies = ["python3"]

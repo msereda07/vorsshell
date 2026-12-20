@@ -1,0 +1,100 @@
+--!nonstrict
+-- VorsShell launcher provider (prefix `vs` -> `/vs` in Noctalia Launcher).
+-- Fast access to all VorsShell sections, Agent controls, Fan profiles, Keep Awake,
+-- URL Cleaner, Shelf, Snippets, and Plugin Settings.
+
+local common = require("./lib/common.luau")
+
+local ACTIONS = {
+  { id = "hub:agents", title = "VorsShell: Agents", subtitle = "Live AI agents, light preview & API usage", glyph = "sparkles" },
+  { id = "hub:system", title = "VorsShell: Hardware & Fans", subtitle = "Telemetry, fan curves, GPU tuning & DDC", glyph = "cpu" },
+  { id = "hub:sound", title = "VorsShell: Sound & Mixer", subtitle = "Devices, per-app volume & output routing", glyph = "volume" },
+  { id = "hub:windows", title = "VorsShell: Windows & Layout", subtitle = "Live Umbriel windows, snap & monitors", glyph = "layout-2" },
+  { id = "hub:utilities", title = "VorsShell: Utilities", subtitle = "Keep awake, night light, clipboard & snippets", glyph = "bolt" },
+  { id = "hub:shelf", title = "VorsShell: Quick Shelf", subtitle = "Parked files, links, ZIP & KDE Connect", glyph = "box" },
+  { id = "hub:tools", title = "VorsShell: Tools & Cleaner", subtitle = "Capture, record, media, ports & Nix GC", glyph = "tool" },
+  { id = "cmd:settings", title = "VorsShell Settings", subtitle = "Configure animations, agent colors, cuts & options", glyph = "settings" },
+  { id = "cmd:refresh_agents", title = "Refresh AI Agents", subtitle = "Rescan active sessions and usage logs", glyph = "refresh" },
+  { id = "cmd:test_done", title = "Test Agent Finish Animation", subtitle = "Trigger completion animation on the center pill", glyph = "circle-check" },
+  { id = "cmd:clean_url", title = "Clean Clipboard URL", subtitle = "Strip tracking parameters from copied URL", glyph = "link" },
+  { id = "cmd:keep_awake_toggle", title = "Toggle Keep Awake", subtitle = "Prevent idle sleep with systemd-inhibit", glyph = "coffee" },
+  { id = "cmd:shelf_add_clipboard", title = "Park Clipboard to Shelf", subtitle = "Save current clipboard text to Quick Shelf", glyph = "pin" },
+  { id = "fan:auto", title = "Fan Profile: Auto (BIOS)", subtitle = "Return fan control to motherboard", glyph = "propeller" },
+  { id = "fan:silent", title = "Fan Profile: Silent", subtitle = "Quiet curve via sys-fanctl", glyph = "propeller" },
+  { id = "fan:balanced", title = "Fan Profile: Balanced", subtitle = "Balanced curve via sys-fanctl", glyph = "propeller" },
+  { id = "fan:performance", title = "Fan Profile: Performance", subtitle = "Aggressive cooling curve", glyph = "propeller" },
+  { id = "fan:full", title = "Fan Profile: Full Speed", subtitle = "100% PWM on all controlled fans", glyph = "propeller" },
+}
+
+function onQuery(text)
+  local q = noctalia.string.trim(text or "")
+  local items = {}
+
+  local function consider(entry)
+    if q == "" then
+      table.insert(items, entry)
+      return
+    end
+    local hay = entry.title .. " " .. (entry.subtitle or "")
+    local score = noctalia.fuzzyScore(q, hay)
+    if score ~= nil then
+      entry.score = score
+      table.insert(items, entry)
+    end
+  end
+
+  for _, act in ipairs(ACTIONS) do
+    consider({
+      id = act.id,
+      title = act.title,
+      subtitle = act.subtitle,
+      glyph = act.glyph,
+    })
+  end
+
+  local snippets = noctalia.getConfig("snippets_list")
+  if type(snippets) == "table" then
+    for k, tpl in pairs(snippets) do
+      consider({
+        id = "snip:" .. tostring(k),
+        title = "Snippet: " .. tostring(k),
+        subtitle = common.truncate(tostring(tpl or ""), 48),
+        glyph = "scissors",
+      })
+    end
+  end
+
+  launcher.setResults(text, items)
+end
+
+function onActivate(id)
+  if type(id) ~= "string" then
+    return
+  end
+  if id == "cmd:settings" then
+    noctalia.openSettings()
+  elseif string.sub(id, 1, 4) == "hub:" then
+    local tab = string.sub(id, 5)
+    local prev = noctalia.state.get("hub_requested_tab")
+    local seq = (if type(prev) == "table" and type(prev.seq) == "number" then prev.seq else 0) + 1
+    noctalia.state.set("hub_requested_tab", { seq = seq, tab = tab })
+    local extraId = common.mountedExtraTabId()
+    if extraId ~= nil then
+      noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
+    else
+      noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "msereda07/vorsshell:hub", tab })
+    end
+  elseif string.sub(id, 1, 4) == "cmd:" then
+    common.sendServiceCmd(string.sub(id, 5))
+  elseif string.sub(id, 1, 4) == "fan:" then
+    common.sendServiceCmd("fan_profile", { profile = string.sub(id, 5) })
+  elseif string.sub(id, 1, 5) == "snip:" then
+    local key = string.sub(id, 6)
+    local snippets = noctalia.getConfig("snippets_list")
+    if type(snippets) == "table" and snippets[key] ~= nil then
+      local expanded = common.expandSnippet(tostring(snippets[key]), noctalia.clipboardText())
+      noctalia.copyToClipboard(expanded, "text/plain")
+      noctalia.osd.show("copy", "Copied snippet: " .. key)
+    end
+  end
+end

@@ -1,0 +1,531 @@
+id = "msereda07/vorsshell"
+name = "VorsShell"
+version = "2.1.0"
+plugin_api = 60
+author = "msereda07"
+license = "GPL-3.0-or-later"
+icon = "sparkles"
+description = "Dynamic AI agent status center pill with customizable per-agent colors and Google/Apple-inspired animations (wave around, pulse, stretch, ocean wave, static outline, comet, aurora), plus the complete VorsShell tweak suite embedded in Noctalia Control Center."
+tags = ["bar", "service", "panel", "launcher", "agents", "ai", "system", "hardware", "sound", "windows", "utilities", "tools"]
+dependencies = ["python3"]
+
+# ── Agent Monitoring & Center Pill Light Settings ────────────────────────────
+
+[[setting]]
+key = "agents_enabled"
+type = "bool"
+label_key = "settings.agents_enabled.label"
+description_key = "settings.agents_enabled.description"
+default = true
+
+[[setting]]
+key = "track_t3code"
+type = "bool"
+label_key = "settings.track_t3code.label"
+description_key = "settings.track_t3code.description"
+default = true
+visible_when = { key = "agents_enabled", values = ["true"] }
+
+[[setting]]
+key = "anim_working"
+type = "select"
+label_key = "settings.anim_working.label"
+description_key = "settings.anim_working.description"
+default = "wave_around"
+options = [
+  { value = "wave_around", label_key = "settings.anim.options.wave_around" },
+  { value = "pulse", label_key = "settings.anim.options.pulse" },
+  { value = "stretch", label_key = "settings.anim.options.stretch" },
+  { value = "ocean_wave", label_key = "settings.anim.options.ocean_wave" },
+  { value = "static_outline", label_key = "settings.anim.options.static_outline" },
+  { value = "orbit_comet", label_key = "settings.anim.options.orbit_comet" },
+  { value = "aurora_sweep", label_key = "settings.anim.options.aurora_sweep" },
+  { value = "wavy_line", label_key = "settings.anim.options.wavy_line" },
+  { value = "wavy_line_voice", label_key = "settings.anim.options.wavy_line_voice" },
+  { value = "wavy_line_pulse", label_key = "settings.anim.options.wavy_line_pulse" },
+  { value = "wavy_line_stretch", label_key = "settings.anim.options.wavy_line_stretch" },
+  { value = "wavy_line_outline", label_key = "settings.anim.options.wavy_line_outline" },
+  { value = "wavy_line_static", label_key = "settings.anim.options.wavy_line_static" },
+  { value = "player_wave", label_key = "settings.anim.options.player_wave" },
+  { value = "wiggly_outline", label_key = "settings.anim.options.wiggly_outline" },
+]
+
+[[setting]]
+key = "anim_needs_input"
+type = "select"
+label_key = "settings.anim_needs_input.label"
+description_key = "settings.anim_needs_input.description"
+default = "pulse"
+options = [
+  { value = "pulse", label_key = "settings.anim.options.pulse" },
+  { value = "wave_around", label_key = "settings.anim.options.wave_around" },
+  { value = "stretch", label_key = "settings.anim.options.stretch" },
+  { value = "ocean_wave", label_key = "settings.anim.options.ocean_wave" },
+  { value = "static_outline", label_key = "settings.anim.options.static_outline" },
+  { value = "orbit_comet", label_key = "settings.anim.options.orbit_comet" },
+  { value = "aurora_sweep", label_key = "settings.anim.options.aurora_sweep" },
+  { value = "wavy_line", label_key = "settings.anim.options.wavy_line" },
+  { value = "wavy_line_voice", label_key = "settings.anim.options.wavy_line_voice" },
+  { value = "wavy_line_pulse", label_key = "settings.anim.options.wavy_line_pulse" },
+  { value = "wavy_line_stretch", label_key = "settings.anim.options.wavy_line_stretch" },
+  { value = "wavy_line_outline", label_key = "settings.anim.options.wavy_line_outline" },
+  { value = "wavy_line_static", label_key = "settings.anim.options.wavy_line_static" },
+  { value = "player_wave", label_key = "settings.anim.options.player_wave" },
+  { value = "wiggly_outline", label_key = "settings.anim.options.wiggly_outline" },
+]
+
+[[setting]]
+key = "anim_finish"
+type = "select"
+label_key = "settings.anim_finish.label"
+description_key = "settings.anim_finish.description"
+default = "pulse"
+options = [
+  { value = "pulse", label_key = "settings.anim.options.pulse" },
+  { value = "wave_around", label_key = "settings.anim.options.wave_around" },
+  { value = "stretch", label_key = "settings.anim.options.stretch" },
+  { value = "ocean_wave", label_key = "settings.anim.options.ocean_wave" },
+  { value = "static_outline", label_key = "settings.anim.options.static_outline" },
+  { value = "orbit_comet", label_key = "settings.anim.options.orbit_comet" },
+  { value = "aurora_sweep", label_key = "settings.anim.options.aurora_sweep" },
+  { value = "wavy_line", label_key = "settings.anim.options.wavy_line" },
+  { value = "wavy_line_voice", label_key = "settings.anim.options.wavy_line_voice" },
+  { value = "wavy_line_pulse", label_key = "settings.anim.options.wavy_line_pulse" },
+  { value = "wavy_line_stretch", label_key = "settings.anim.options.wavy_line_stretch" },
+  { value = "wavy_line_outline", label_key = "settings.anim.options.wavy_line_outline" },
+  { value = "wavy_line_static", label_key = "settings.anim.options.wavy_line_static" },
+  { value = "player_wave", label_key = "settings.anim.options.player_wave" },
+  { value = "wiggly_outline", label_key = "settings.anim.options.wiggly_outline" },
+]
+
+[[setting]]
+key = "color_mode"
+type = "select"
+label_key = "settings.color_mode.label"
+description_key = "settings.color_mode.description"
+default = "smooth_gradient"
+options = [
+  { value = "mono", label_key = "settings.color_mode.options.mono" },
+  { value = "splits", label_key = "settings.color_mode.options.splits" },
+  { value = "mono_splits", label_key = "settings.color_mode.options.mono_splits" },
+  { value = "splits_gradient", label_key = "settings.color_mode.options.splits_gradient" },
+  { value = "gradient", label_key = "settings.color_mode.options.gradient" },
+  { value = "smooth_gradient", label_key = "settings.color_mode.options.smooth_gradient" },
+]
+
+[[setting]]
+key = "color_antigravity"
+type = "color"
+label_key = "settings.color_antigravity.label"
+description_key = "settings.color_antigravity.description"
+default = "#4285F4"
+
+[[setting]]
+key = "color_claude"
+type = "color"
+label_key = "settings.color_claude.label"
+description_key = "settings.color_claude.description"
+default = "#D97757"
+
+[[setting]]
+key = "color_codex"
+type = "color"
+label_key = "settings.color_codex.label"
+description_key = "settings.color_codex.description"
+default = "#10A37F"
+
+[[setting]]
+key = "color_opencode"
+type = "color"
+label_key = "settings.color_opencode.label"
+description_key = "settings.color_opencode.description"
+default = "#06B6D4"
+
+[[setting]]
+key = "color_copilot"
+type = "color"
+label_key = "settings.color_copilot.label"
+description_key = "settings.color_copilot.description"
+default = "#A855F7"
+
+[[setting]]
+key = "color_default_agent"
+type = "color"
+label_key = "settings.color_default_agent.label"
+description_key = "settings.color_default_agent.description"
+default = "#0A84FF"
+advanced = true
+
+[[setting]]
+key = "color_needs_input"
+type = "color"
+label_key = "settings.color_needs_input.label"
+description_key = "settings.color_needs_input.description"
+default = "#FF9F0A"
+
+[[setting]]
+key = "color_finish"
+type = "color"
+label_key = "settings.color_finish.label"
+description_key = "settings.color_finish.description"
+default = "#30D158"
+
+[[setting]]
+key = "wave_intensity"
+type = "int"
+label_key = "settings.wave_intensity.label"
+description_key = "settings.wave_intensity.description"
+default = 100
+min = 30
+max = 150
+step = 5
+
+[[setting]]
+key = "wave_speed"
+type = "double"
+label_key = "settings.wave_speed.label"
+description_key = "settings.wave_speed.description"
+default = 1.0
+min = 0.4
+max = 2.5
+step = 0.1
+
+[[setting]]
+key = "menu_glow"
+type = "bool"
+label_key = "settings.menu_glow.label"
+description_key = "settings.menu_glow.description"
+default = true
+
+[[setting]]
+key = "fast_poll_ms"
+type = "int"
+label_key = "settings.fast_poll_ms.label"
+description_key = "settings.fast_poll_ms.description"
+default = 2000
+min = 1000
+max = 15000
+step = 500
+visible_when = { key = "agents_enabled", values = ["true"] }
+advanced = true
+
+[[setting]]
+key = "usage_poll_minutes"
+type = "int"
+label_key = "settings.usage_poll_minutes.label"
+description_key = "settings.usage_poll_minutes.description"
+default = 5
+min = 1
+max = 60
+step = 1
+visible_when = { key = "agents_enabled", values = ["true"] }
+advanced = true
+
+[[setting]]
+key = "finish_min_seconds"
+type = "int"
+label_key = "settings.finish_min_seconds.label"
+description_key = "settings.finish_min_seconds.description"
+default = 15
+min = 0
+max = 600
+step = 5
+visible_when = { key = "agents_enabled", values = ["true"] }
+
+[[setting]]
+key = "finish_display_seconds"
+type = "int"
+label_key = "settings.finish_display_seconds.label"
+description_key = "settings.finish_display_seconds.description"
+default = 9
+min = 3
+max = 30
+step = 1
+visible_when = { key = "agents_enabled", values = ["true"] }
+
+[[setting]]
+key = "notify_on_finish"
+type = "bool"
+label_key = "settings.notify_on_finish.label"
+description_key = "settings.notify_on_finish.description"
+default = false
+visible_when = { key = "agents_enabled", values = ["true"] }
+
+[[setting]]
+key = "extra_claude_homes"
+type = "string"
+label_key = "settings.extra_claude_homes.label"
+description_key = "settings.extra_claude_homes.description"
+default = ""
+advanced = true
+
+[[setting]]
+key = "extra_codex_homes"
+type = "string"
+label_key = "settings.extra_codex_homes.label"
+description_key = "settings.extra_codex_homes.description"
+default = ""
+advanced = true
+
+# ── Hardware, Sound, Utilities & Tools Settings ──────────────────────────────
+
+[[setting]]
+key = "fan_control_enabled"
+type = "bool"
+label_key = "settings.fan_control_enabled.label"
+description_key = "settings.fan_control_enabled.description"
+default = true
+
+[[setting]]
+key = "fan_profile"
+type = "select"
+label_key = "settings.fan_profile.label"
+description_key = "settings.fan_profile.description"
+default = "auto"
+visible_when = { key = "fan_control_enabled", values = ["true"] }
+options = [
+  { value = "auto", label_key = "settings.fan_profile.options.auto" },
+  { value = "silent", label_key = "settings.fan_profile.options.silent" },
+  { value = "balanced", label_key = "settings.fan_profile.options.balanced" },
+  { value = "performance", label_key = "settings.fan_profile.options.performance" },
+  { value = "full", label_key = "settings.fan_profile.options.full" },
+]
+
+[[setting]]
+key = "fan_crit_cpu"
+type = "int"
+label_key = "settings.fan_crit_cpu.label"
+description_key = "settings.fan_crit_cpu.description"
+default = 85
+min = 65
+max = 100
+step = 1
+advanced = true
+
+[[setting]]
+key = "fan_crit_gpu"
+type = "int"
+label_key = "settings.fan_crit_gpu.label"
+description_key = "settings.fan_crit_gpu.description"
+default = 90
+min = 70
+max = 105
+step = 1
+advanced = true
+
+[[setting]]
+key = "fan_pkexec_fallback"
+type = "bool"
+label_key = "settings.fan_pkexec_fallback.label"
+description_key = "settings.fan_pkexec_fallback.description"
+default = true
+advanced = true
+
+[[setting]]
+key = "gpu_control_enabled"
+type = "bool"
+label_key = "settings.gpu_control_enabled.label"
+description_key = "settings.gpu_control_enabled.description"
+default = true
+
+[[setting]]
+key = "ddc_control_enabled"
+type = "bool"
+label_key = "settings.ddc_control_enabled.label"
+description_key = "settings.ddc_control_enabled.description"
+default = true
+
+[[setting]]
+key = "sound_boost"
+type = "bool"
+label_key = "settings.sound_boost.label"
+description_key = "settings.sound_boost.description"
+default = true
+
+[[setting]]
+key = "auto_clean_url"
+type = "bool"
+label_key = "settings.auto_clean_url.label"
+description_key = "settings.auto_clean_url.description"
+default = false
+
+[[setting]]
+key = "clipboard_autoclear_seconds"
+type = "int"
+label_key = "settings.clipboard_autoclear_seconds.label"
+description_key = "settings.clipboard_autoclear_seconds.description"
+default = 0
+min = 0
+max = 600
+step = 10
+
+[[setting]]
+key = "bluetooth_sleep_off"
+type = "bool"
+label_key = "settings.bluetooth_sleep_off.label"
+description_key = "settings.bluetooth_sleep_off.description"
+default = false
+
+[[setting]]
+key = "snippets_list"
+type = "string_map"
+label_key = "settings.snippets_list.label"
+description_key = "settings.snippets_list.description"
+default = { "date" = "{date}", "now" = "{datetime}", "shrug" = "¯\\_(ツ)_/¯" }
+
+[[setting]]
+key = "downloads_retention_days"
+type = "int"
+label_key = "settings.downloads_retention_days.label"
+description_key = "settings.downloads_retention_days.description"
+default = 30
+min = 1
+max = 365
+step = 1
+advanced = true
+
+# ── Entries ──────────────────────────────────────────────────────────────────
+
+[[service]]
+id = "service"
+entry = "service.luau"
+
+[[widget]]
+id = "island"
+entry = "island.luau"
+hover_highlight = false
+
+  [[widget.setting]]
+  key = "show_clock"
+  type = "bool"
+  label_key = "widget.show_clock.label"
+  description_key = "widget.show_clock.description"
+  default = true
+
+  [[widget.setting]]
+  key = "clock_format"
+  type = "string"
+  label_key = "widget.clock_format.label"
+  description_key = "widget.clock_format.description"
+  default = "{:%H:%M:%S}"
+  visible_when = { key = "show_clock", values = ["true"] }
+
+  [[widget.setting]]
+  key = "agent_display"
+  type = "select"
+  label_key = "widget.agent_display.label"
+  description_key = "widget.agent_display.description"
+  default = "full"
+  options = [
+    { value = "full", label_key = "widget.agent_display.options.full" },
+    { value = "number", label_key = "widget.agent_display.options.number" },
+    { value = "none", label_key = "widget.agent_display.options.none" },
+  ]
+
+  [[widget.setting]]
+  key = "show_project"
+  type = "bool"
+  label_key = "widget.show_project.label"
+  description_key = "widget.show_project.description"
+  default = true
+  visible_when = { key = "agent_display", values = ["full"] }
+
+  [[widget.setting]]
+  key = "click_action"
+  type = "select"
+  label_key = "widget.click_action.label"
+  description_key = "widget.click_action.description"
+  default = "menu"
+  options = [
+    { value = "menu", label_key = "widget.click_action.options.menu" },
+    { value = "auto", label_key = "widget.click_action.options.auto" },
+    { value = "control_center", label_key = "widget.click_action.options.control_center" },
+    { value = "hub", label_key = "widget.click_action.options.hub" },
+  ]
+
+  [[widget.setting]]
+  key = "idle_width"
+  type = "int"
+  label_key = "widget.idle_width.label"
+  description_key = "widget.idle_width.description"
+  default = 112
+  min = 44
+  max = 260
+  step = 4
+
+  [[widget.setting]]
+  key = "active_width"
+  type = "int"
+  label_key = "widget.active_width.label"
+  description_key = "widget.active_width.description"
+  default = 236
+  min = 140
+  max = 420
+  step = 8
+
+[[panel]]
+id = "hub"
+entry = "panel_hub.luau"
+width = 680
+height = 580
+placement = "floating"
+position = "auto"
+open_near_click = true
+keyboard_focus = "on_demand"
+
+[[panel]]
+id = "agents"
+entry = "panel_agents.luau"
+width = 580
+height = 540
+placement = "floating"
+position = "auto"
+open_near_click = true
+keyboard_focus = "on_demand"
+
+[[panel]]
+id = "system"
+entry = "panel_system.luau"
+width = 580
+height = 540
+placement = "floating"
+position = "auto"
+open_near_click = true
+keyboard_focus = "on_demand"
+
+[[panel]]
+id = "utilities"
+entry = "panel_utilities.luau"
+width = 580
+height = 540
+placement = "floating"
+position = "auto"
+open_near_click = true
+keyboard_focus = "on_demand"
+
+[[panel]]
+id = "tools"
+entry = "panel_tools.luau"
+width = 580
+height = 540
+placement = "floating"
+position = "auto"
+open_near_click = true
+keyboard_focus = "on_demand"
+
+[[launcher_provider]]
+id = "launcher"
+entry = "launcher.luau"
+prefix = "vs"
+glyph = "sparkles"
+include_in_global_search = false
+
+[[panel]]
+id = "menu"
+entry = "panel_menu.luau"
+width = 440
+height = 400
+placement = "floating"
+position = "auto"
+open_near_click = true
+keyboard_focus = "on_demand"

@@ -1,0 +1,1158 @@
+--!nonstrict
+-- VorsShell background service for Noctalia v5.
+--
+-- Responsibilities:
+--   1. Fast AI agent liveness, needs-input, & completion tracking
+--      (T3 Code + Claude + Codex + OpenCode + Copilot)
+--   2. Full incremental usage, API cost & plan-limit aggregation
+--   3. Managing the pill-wave companion stream (multi-animation, per-agent colors,
+--      outline cut modes, needs-input & completion pulse)
+--   4. Fan control (sys-fanctl), Keep Awake (systemd-inhibit), Auto URL Cleaner,
+--      Clipboard Auto-Clear, Bluetooth-on-sleep, and Shelf persistence.
+
+local common = require("./lib/common.luau")
+
+local pluginDir = noctalia.pluginDir() or "."
+local dataDir = noctalia.pluginDataDir() or "/tmp/vorsshell"
+local waveSockPath = dataDir .. "/pill-wave.sock"
+local menuWaveSockPath = dataDir .. "/menu-wave.sock"
+local waveStatePath = dataDir .. "/pill-state.txt"
+local shelfPath = dataDir .. "/shelf.json"
+
+-- ── Runtime state ────────────────────────────────────────────────────────────
+
+local fastPollBusy = false
+local fullPollBusy = false
+local lastFullPollMs = 0
+local lastFastPollMs = 0
+
+local baselined = false
+local notifiedKeys: { [string]: boolean } = {}
+local pulseSeq = 0
+
+local demoWorkingCount: number? = nil
+local demoWorkingFamilies: { string }? = nil
+local demoInputItem: { [string]: any }? = nil
+local previewAnimWork: string? = nil
+local previewColorMode: string? = nil
+local menuGlowOverride: boolean? = nil
+
+local liveData: { [string]: any } = { count = 0, effectiveCount = 0, items = {}, updatedAt = 0, demo = false }
+local inputData: { [string]: any } = { count = 0, effectiveCount = 0, items = {}, demo = false }
+local usageData: { [string]: any }? = nil
+local activeFinish: { [string]: any }? = nil
+
+local lastClipboardSeen = ""
+local lastClipboardChangedMs = 0
+
+local keepAwakeActive = false
+local keepAwakeUntilMs = 0
+local keepAwakeLabel = ""
+local keepAwakePid: number? = nil
+
+local btTurnedOffByUs = false
+local waveRunning = false
+
+local fanProfile = "auto"
+local fanManualOverrides: { [string]: number } = {}
+local fanStatus: { [string]: any } = { available = false, profile = "auto", channels = {}, message = "Idle (BIOS Auto)" }
+local fanPidPath = dataDir .. "/fanctl.pid"
+
+local shelfItems: { any } = {}
+
+local DEMO_FAMILIES_ORDER = { "antigravity", "claude", "codex", "opencode", "copilot", "default" }
+local DEMO_WHO_NAMES = {
+  antigravity = "Antigravity",
+  claude = "Claude Code",
+  codex = "Codex",
+  opencode = "OpenCode",
+  copilot = "Copilot",
+  default = "Agent",
+}
+
+-- ── Config helpers ───────────────────────────────────────────────────────────
+
+local function splitCsv(s: any): { string }
+  local out = {}
+  if type(s) ~= "string" or s == "" then
+    return out
+  end
+  for part in string.gmatch(s, "[^,]+") do
+    local t = noctalia.string.trim(part)
+    if t ~= "" then
+      table.insert(out, t)
+    end
+  end
+  return out
+end
+
+local function readCfg()
+  return {
+    agentsEnabled = noctalia.getConfig("agents_enabled") ~= false,
+    trackT3Code = noctalia.getConfig("track_t3code") ~= false,
+    fastPollMs = common.clamp(tonumber(noctalia.getConfig("fast_poll_ms")) or 2000, 1000, 15000),
+    usagePollMs = common.clamp(tonumber(noctalia.getConfig("usage_poll_minutes")) or 5, 1, 60) * 60000,
+    finishMinSec = common.clamp(tonumber(noctalia.getConfig("finish_min_seconds")) or 15, 0, 600),
+    finishDisplaySec = common.clamp(tonumber(noctalia.getConfig("finish_display_seconds")) or 9, 3, 30),
+    notifyOnFinish = noctalia.getConfig("notify_on_finish") == true,
+    animWorking = tostring(noctalia.getConfig("anim_working") or "wave_around"),
+    animNeedsInput = tostring(noctalia.getConfig("anim_needs_input") or "pulse"),
+    animFinish = tostring(noctalia.getConfig("anim_finish") or "pulse"),
+    colorMode = tostring(noctalia.getConfig("color_mode") or "smooth_gradient"),
+    colorAntigravity = common.normalizeHex(noctalia.getConfig("color_antigravity"), "#4285F4"),
+    colorClaude = common.normalizeHex(noctalia.getConfig("color_claude"), "#D97757"),
+    colorCodex = common.normalizeHex(noctalia.getConfig("color_codex"), "#10A37F"),
+    colorOpencode = common.normalizeHex(noctalia.getConfig("color_opencode"), "#06B6D4"),
+    colorCopilot = common.normalizeHex(noctalia.getConfig("color_copilot"), "#A855F7"),
+    colorDefault = common.normalizeHex(noctalia.getConfig("color_default_agent"), "#0A84FF"),
+    colorNeedsInput = common.normalizeHex(noctalia.getConfig("color_needs_input"), "#FF9F0A"),
+    colorFinish = common.normalizeHex(noctalia.getConfig("color_finish"), "#30D158"),
+    waveIntensity = common.clamp(tonumber(noctalia.getConfig("wave_intensity")) or 100, 30, 150) / 100.0,
+    waveSpeed = common.clamp(tonumber(noctalia.getConfig("wave_speed")) or 1.0, 0.4, 2.5),
+    menuGlow = noctalia.getConfig("menu_glow") ~= false,
+    extraClaudeHomes = splitCsv(noctalia.getConfig("extra_claude_homes")),
+    extraCodexHomes = splitCsv(noctalia.getConfig("extra_codex_homes")),
+    fanEnabled = noctalia.getConfig("fan_control_enabled") ~= false,
+    fanProfileDefault = tostring(noctalia.getConfig("fan_profile") or "auto"),
+    fanCritCpu = common.clamp(tonumber(noctalia.getConfig("fan_crit_cpu")) or 85, 65, 100),
+    fanCritGpu = common.clamp(tonumber(noctalia.getConfig("fan_crit_gpu")) or 90, 70, 105),
+    fanPkexec = noctalia.getConfig("fan_pkexec_fallback") ~= false,
+    autoCleanUrl = noctalia.getConfig("auto_clean_url") == true,
+    clipClearSec = common.clamp(tonumber(noctalia.getConfig("clipboard_autoclear_seconds")) or 0, 0, 600),
+    btSleepOff = noctalia.getConfig("bluetooth_sleep_off") == true,
+  }
+end
+
+local function familyHex(cfg: { [string]: any }, family: any, who: any): string
+  local f = string.lower(tostring(family or ""))
+  local w = string.lower(tostring(who or ""))
+  if f == "antigravity" or string.find(w, "antigravity", 1, true) or string.find(w, "gemini", 1, true) then
+    return cfg.colorAntigravity
+  elseif f == "claude" or string.find(w, "claude", 1, true) then
+    return cfg.colorClaude
+  elseif f == "codex" or string.find(w, "codex", 1, true) or string.find(w, "openai", 1, true) then
+    return cfg.colorCodex
+  elseif f == "opencode" or string.find(w, "opencode", 1, true) then
+    return cfg.colorOpencode
+  elseif f == "copilot" or string.find(w, "copilot", 1, true) then
+    return cfg.colorCopilot
+  end
+  return cfg.colorDefault
+end
+
+local function collectActiveColors(cfg: { [string]: any }): { string }
+  local cols = {}
+  if demoWorkingCount ~= nil and demoWorkingCount > 0 then
+    local fams = demoWorkingFamilies
+    for i = 1, math.min(8, demoWorkingCount) do
+      local fam = if type(fams) == "table" and #fams > 0 then fams[((i - 1) % #fams) + 1] else DEMO_FAMILIES_ORDER[((i - 1) % #DEMO_FAMILIES_ORDER) + 1]
+      table.insert(cols, familyHex(cfg, fam, fam))
+    end
+  else
+    for _, item in ipairs(liveData.items or {}) do
+      if #cols >= 8 then
+        break
+      end
+      table.insert(cols, familyHex(cfg, item.family or item.src, item.who))
+    end
+  end
+  if #cols == 0 then
+    table.insert(cols, cfg.colorDefault)
+  end
+  return cols
+end
+
+-- ── Wave companion sync ──────────────────────────────────────────────────────
+
+local function writeWaveState()
+  local cfg = readCfg()
+  local effectiveCount = if demoWorkingCount ~= nil then demoWorkingCount else (liveData.count or 0)
+  local effectiveInput = if demoInputItem ~= nil then 1 else (inputData.count or 0)
+  local dark = if noctalia.isDarkMode() then 1 else 0
+
+  local effAnimWork = previewAnimWork or cfg.animWorking
+  local effColorMode = previewColorMode or cfg.colorMode
+
+  local aw = common.ANIM_INDEX[effAnimWork] or 0
+  local ai = common.ANIM_INDEX[cfg.animNeedsInput] or 1
+  local af = common.ANIM_INDEX[cfg.animFinish] or 1
+  local cm = common.COLOR_MODE_INDEX[effColorMode] or 5
+
+  local colors = collectActiveColors(cfg)
+  local hexParts = {}
+  for _, hx in ipairs(colors) do
+    table.insert(hexParts, common.stripHash(hx))
+  end
+
+  local line = string.format(
+    "%d %d %d %.2f %.3f %.3f %d %d %d %d %d %s %s %d %s\n",
+    effectiveCount,
+    effectiveInput,
+    pulseSeq,
+    cfg.finishDisplaySec,
+    cfg.waveIntensity,
+    cfg.waveSpeed,
+    dark,
+    aw,
+    ai,
+    af,
+    cm,
+    common.stripHash(cfg.colorNeedsInput),
+    common.stripHash(cfg.colorFinish),
+    #hexParts,
+    table.concat(hexParts, " ")
+  )
+
+  local tmp = waveStatePath .. ".tmp"
+  if noctalia.writeFile(tmp, line) then
+    noctalia.renameFile(tmp, waveStatePath)
+  else
+    noctalia.writeFile(waveStatePath, line)
+  end
+
+  noctalia.state.set("agent_visuals", {
+    colors = colors,
+    needsInputColor = cfg.colorNeedsInput,
+    finishColor = cfg.colorFinish,
+    animWorking = effAnimWork,
+    animNeedsInput = cfg.animNeedsInput,
+    animFinish = cfg.animFinish,
+    colorMode = effColorMode,
+    menuGlow = if menuGlowOverride ~= nil then menuGlowOverride else cfg.menuGlow,
+    previewAnim = previewAnimWork ~= nil,
+    previewColorMode = previewColorMode ~= nil,
+    palette = {
+      antigravity = cfg.colorAntigravity,
+      claude = cfg.colorClaude,
+      codex = cfg.colorCodex,
+      opencode = cfg.colorOpencode,
+      copilot = cfg.colorCopilot,
+      default = cfg.colorDefault,
+    },
+  })
+end
+
+local function ensureWaveCompanion()
+  if waveRunning then
+    return
+  end
+  waveRunning = true
+  writeWaveState()
+  noctalia.state.set("wave_socket", waveSockPath)
+  noctalia.state.set("menu_wave_socket", menuWaveSockPath)
+  local radiusScale = tonumber(noctalia.getSetting("shell.corner_radius_scale")) or 1.0
+  local menuRadius = common.clamp(math.floor(12 * radiusScale + 0.5), 0, 32)
+  local script = pluginDir .. "/scripts/pill-wave.py"
+  local cmd = string.format(
+    "python3 -I %q %q %q %q %d %d %d",
+    script,
+    waveSockPath,
+    waveStatePath,
+    menuWaveSockPath,
+    440,
+    400,
+    menuRadius
+  )
+  noctalia.runStream(cmd, function(line)
+    if line == "ready" then
+      noctalia.state.set("wave_socket", waveSockPath)
+      noctalia.state.set("menu_wave_socket", menuWaveSockPath)
+      writeWaveState()
+    end
+  end)
+end
+
+-- ── Agent Finish Pulse & Message ─────────────────────────────────────────────
+
+local function triggerFinishPulse(info: { [string]: any })
+  local cfg = readCfg()
+  local now = noctalia.nowMs()
+  pulseSeq += 1
+  local who = tostring(info.who or "Agent")
+  local proj = tostring(info.project or "")
+  local title = tostring(info.title or "")
+  local durStr = common.formatDuration(info.duration or 0)
+  local subject = if proj ~= "" then proj elseif title ~= "" then title else who
+  local shortMsg = string.format("%s finished · %s", common.truncate(subject, 20), durStr)
+  if info.completed == false then
+    shortMsg = string.format("%s stopped · %s", common.truncate(subject, 20), durStr)
+  end
+
+  activeFinish = {
+    seq = pulseSeq,
+    key = tostring(info.key or ("pulse-" .. tostring(pulseSeq))),
+    who = who,
+    project = proj,
+    title = title,
+    duration = tonumber(info.duration) or 0,
+    tokens = tonumber(info.tokens) or 0,
+    completed = info.completed ~= false,
+    message = shortMsg,
+    startedAtMs = now,
+    expiresAtMs = now + cfg.finishDisplaySec * 1000,
+  }
+  noctalia.state.set("agent_finish", activeFinish)
+  writeWaveState()
+
+  if cfg.notifyOnFinish then
+    local body = who .. " · " .. (if proj ~= "" then proj else (if title ~= "" then title else "task")) .. " (" .. durStr .. ")"
+    noctalia.notify(who .. " finished", body, {
+      actions = { { id = "open", label = "View Agents" } },
+      onAction = "onAgentNotifyAction",
+      context = "agents",
+    })
+  end
+end
+
+function onAgentNotifyAction(actionId, _ctx)
+  if actionId == "open" then
+    local extraId = common.mountedExtraTabId()
+    if extraId ~= nil then
+      noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
+    else
+      noctalia.togglePanel("msereda07/vorsshell:hub")
+    end
+  end
+end
+
+local function dismissFinishPulse()
+  if activeFinish ~= nil then
+    activeFinish = nil
+    noctalia.state.set("agent_finish", nil)
+  end
+end
+
+-- ── Agent Scanner ────────────────────────────────────────────────────────────
+
+local function buildAgentArgv(fast: boolean): { string }
+  local cfg = readCfg()
+  local argv = {
+    "python3",
+    "-I",
+    pluginDir .. "/scripts/agent-usage.py",
+    "--prices",
+    pluginDir .. "/resources/agent-prices.json",
+  }
+  if fast then
+    table.insert(argv, "--fast")
+  end
+  if not cfg.trackT3Code then
+    table.insert(argv, "--no-t3code")
+  end
+  for _, h in ipairs(cfg.extraClaudeHomes) do
+    table.insert(argv, "--claude-home")
+    table.insert(argv, h)
+  end
+  for _, h in ipairs(cfg.extraCodexHomes) do
+    table.insert(argv, "--codex-home")
+    table.insert(argv, h)
+  end
+  return argv
+end
+
+local function publishLiveAndInput(cfg: { [string]: any })
+  local effCount = if demoWorkingCount ~= nil then demoWorkingCount else (liveData.count or 0)
+  local displayItems = liveData.items or {}
+  if demoWorkingCount ~= nil and demoWorkingCount > 0 then
+    displayItems = {}
+    local fams = demoWorkingFamilies
+    for i = 1, demoWorkingCount do
+      local fam = if type(fams) == "table" and #fams > 0 then fams[((i - 1) % #fams) + 1] else DEMO_FAMILIES_ORDER[((i - 1) % #DEMO_FAMILIES_ORDER) + 1]
+      table.insert(displayItems, {
+        session = "demo-" .. tostring(i),
+        family = fam,
+        who = DEMO_WHO_NAMES[fam] or fam,
+        project = "Preview #" .. tostring(i),
+        title = "Simulated agent session",
+        color = familyHex(cfg, fam, fam),
+      })
+    end
+  else
+    for _, item in ipairs(displayItems) do
+      item.color = familyHex(cfg, item.family or item.src, item.who)
+    end
+  end
+
+  liveData.effectiveCount = effCount
+  liveData.demo = demoWorkingCount ~= nil
+  liveData.displayItems = displayItems
+  noctalia.state.set("agents_live", liveData)
+
+  local inItems = {}
+  if demoInputItem ~= nil then
+    table.insert(inItems, demoInputItem)
+  else
+    for _, item in ipairs(inputData.items or {}) do
+      item.color = familyHex(cfg, item.family or item.src, item.who)
+      table.insert(inItems, item)
+    end
+  end
+  inputData.effectiveCount = #inItems
+  inputData.demo = demoInputItem ~= nil
+  inputData.displayItems = inItems
+  noctalia.state.set("agents_input", inputData)
+end
+
+local function processAgentPayload(d: { [string]: any }, isFull: boolean)
+  local cfg = readCfg()
+  local live = if type(d.live) == "table" then d.live else {}
+  local needsIn = if type(d.needsInput) == "table" then d.needsInput else {}
+  local finished = if type(d.finished) == "table" then d.finished else {}
+
+  local prevCount = liveData.count or 0
+  local prevInCount = inputData.count or 0
+  local liveChanged = (#live ~= prevCount) or (#needsIn ~= prevInCount)
+  if not liveChanged then
+    local prevItems = liveData.items or {}
+    for i, item in ipairs(live) do
+      local p = prevItems[i]
+      if p == nil or p.session ~= item.session or p.project ~= item.project or p.family ~= item.family then
+        liveChanged = true
+        break
+      end
+    end
+  end
+
+  liveData = {
+    count = #live,
+    items = live,
+    updatedAt = tonumber(d.generated) or (noctalia.nowMs() / 1000),
+  }
+  inputData = {
+    count = #needsIn,
+    items = needsIn,
+    updatedAt = liveData.updatedAt,
+  }
+  publishLiveAndInput(cfg)
+
+  -- Detect newly finished agent turns
+  local newestTrigger: { [string]: any }? = nil
+  for _, f in ipairs(finished) do
+    local k = tostring(f.src or "") .. "|" .. tostring(f.session or "") .. "|" .. tostring(math.floor((tonumber(f["end"]) or 0) + 0.5))
+    if not notifiedKeys[k] then
+      notifiedKeys[k] = true
+      local dur = tonumber(f.duration) or 0
+      if baselined and f.completed ~= false and dur >= cfg.finishMinSec then
+        if newestTrigger == nil or (tonumber(f["end"]) or 0) > (tonumber(newestTrigger["end"]) or 0) then
+          newestTrigger = {
+            key = k,
+            who = f.who or "Agent",
+            project = f.project or "",
+            title = f.title or "",
+            duration = dur,
+            tokens = tonumber(f.tokens) or 0,
+            completed = f.completed ~= false,
+            ["end"] = tonumber(f["end"]) or 0,
+          }
+        end
+      end
+    end
+  end
+  baselined = true
+
+  if newestTrigger ~= nil then
+    triggerFinishPulse(newestTrigger)
+  elseif liveChanged then
+    writeWaveState()
+  end
+
+  if isFull then
+    usageData = d
+    noctalia.state.set("agents_usage", d)
+  elseif (liveChanged or newestTrigger ~= nil) and not fullPollBusy then
+    lastFullPollMs = 0
+  end
+end
+
+local function pollAgentsFast()
+  local cfg = readCfg()
+  if not cfg.agentsEnabled or fastPollBusy then
+    return
+  end
+  fastPollBusy = true
+  lastFastPollMs = noctalia.nowMs()
+  noctalia.runAsync(buildAgentArgv(true), function(res)
+    fastPollBusy = false
+    if res.exitCode ~= 0 or not res.stdout or res.stdout == "" then
+      return
+    end
+    local parsed = noctalia.json.decode(res.stdout)
+    if type(parsed) == "table" then
+      processAgentPayload(parsed, false)
+    end
+  end, 8000)
+end
+
+local function pollAgentsFull()
+  local cfg = readCfg()
+  if not cfg.agentsEnabled or fullPollBusy then
+    return
+  end
+  fullPollBusy = true
+  lastFullPollMs = noctalia.nowMs()
+  noctalia.runAsync(buildAgentArgv(false), function(res)
+    fullPollBusy = false
+    if res.exitCode ~= 0 or not res.stdout or res.stdout == "" then
+      return
+    end
+    local parsed = noctalia.json.decode(res.stdout)
+    if type(parsed) == "table" then
+      processAgentPayload(parsed, true)
+    end
+  end, 20000)
+end
+
+-- ── Keep Awake (systemd-inhibit) ─────────────────────────────────────────────
+
+local function publishKeepAwake()
+  noctalia.state.set("keep_awake", {
+    active = keepAwakeActive,
+    untilMs = keepAwakeUntilMs,
+    label = keepAwakeLabel,
+  })
+end
+
+local function stopKeepAwake()
+  if keepAwakePid ~= nil then
+    noctalia.runAsync({ "kill", tostring(keepAwakePid) })
+    keepAwakePid = nil
+  end
+  keepAwakeActive = false
+  keepAwakeUntilMs = 0
+  keepAwakeLabel = ""
+  publishKeepAwake()
+end
+
+local function startKeepAwake(minutes: number?)
+  stopKeepAwake()
+  local mins = tonumber(minutes) or 0
+  local cmd = "systemd-inhibit --what=idle:sleep --who=VorsShell --why='Keep awake' sleep infinity & echo $!; wait"
+  if mins > 0 then
+    local secs = math.floor(mins * 60)
+    cmd = string.format("systemd-inhibit --what=idle:sleep --who=VorsShell --why='Keep awake' sleep %d & echo $!; wait", secs)
+    keepAwakeUntilMs = noctalia.nowMs() + secs * 1000
+    keepAwakeLabel = tostring(math.floor(mins)) .. "m"
+  else
+    keepAwakeUntilMs = 0
+    keepAwakeLabel = "On"
+  end
+  keepAwakeActive = true
+  publishKeepAwake()
+  noctalia.runStream(cmd, function(line)
+    local pid = tonumber(noctalia.string.trim(line))
+    if pid ~= nil and pid > 1 then
+      keepAwakePid = pid
+    end
+  end)
+end
+
+-- ── Shelf persistence ────────────────────────────────────────────────────────
+
+local function loadShelf()
+  local raw = noctalia.readFile(shelfPath)
+  if raw ~= nil and raw ~= "" then
+    local decoded = noctalia.json.decode(raw)
+    if type(decoded) == "table" then
+      shelfItems = decoded
+    end
+  end
+  noctalia.state.set("shelf_items", shelfItems)
+end
+
+local function saveShelf()
+  local encoded = noctalia.json.encode(shelfItems)
+  if encoded ~= nil then
+    noctalia.writeFile(shelfPath, encoded)
+  end
+  noctalia.state.set("shelf_items", shelfItems)
+end
+
+local function shelfAdd(text: string?, kind: string?)
+  if type(text) ~= "string" then
+    return
+  end
+  local trimmed = noctalia.string.trim(text)
+  if trimmed == "" then
+    return
+  end
+  local k = kind
+  if k == nil or k == "" then
+    if string.sub(trimmed, 1, 7) == "http://" or string.sub(trimmed, 1, 8) == "https://" then
+      k = "link"
+    elseif (string.sub(trimmed, 1, 1) == "/" or string.sub(trimmed, 1, 2) == "~/") and noctalia.fileExists(trimmed) then
+      k = "file"
+      trimmed = noctalia.expandPath(trimmed)
+    else
+      k = "text"
+    end
+  end
+  local label = trimmed
+  if k == "file" then
+    label = string.match(trimmed, "([^/]+)$") or trimmed
+  end
+  table.insert(shelfItems, 1, {
+    id = "sh-" .. tostring(noctalia.nowMs()) .. "-" .. tostring(#shelfItems + 1),
+    kind = k,
+    value = trimmed,
+    label = common.truncate(label, 64),
+    pinned = false,
+    addedAt = noctalia.nowMs(),
+  })
+  while #shelfItems > 40 do
+    table.remove(shelfItems)
+  end
+  saveShelf()
+end
+
+-- ── Fan control helper bridge ────────────────────────────────────────────────
+
+local FAN_PRESETS: { [string]: { { number } } } = {
+  silent = { { 40, 28 }, { 60, 42 }, { 75, 65 }, { 85, 100 } },
+  balanced = { { 35, 35 }, { 55, 52 }, { 72, 78 }, { 82, 100 } },
+  performance = { { 30, 45 }, { 50, 68 }, { 68, 92 }, { 78, 100 } },
+}
+
+local function publishFanStatus()
+  noctalia.state.set("fan_status", fanStatus)
+end
+
+local function probeFanStatus()
+  local cfg = readCfg()
+  if not cfg.fanEnabled then
+    fanStatus = { available = false, profile = "auto", channels = {}, message = "Disabled in plugin settings" }
+    publishFanStatus()
+    return
+  end
+  local py = [[
+import glob, json, os
+def rd(p):
+  try: return open(p).read().strip()
+  except OSError: return None
+chans = []
+for hw in sorted(glob.glob('/sys/class/hwmon/hwmon*')):
+  name = rd(os.path.join(hw, 'name')) or os.path.basename(hw)
+  for pwm in sorted(glob.glob(os.path.join(hw, 'pwm[0-9]*'))):
+    base = os.path.basename(pwm)
+    if not base[3:].isdigit(): continue
+    idx = base[3:]
+    val = rd(pwm)
+    en = rd(pwm + '_enable')
+    rpm = rd(os.path.join(hw, 'fan' + idx + '_input'))
+    writable = os.access(pwm, os.W_OK)
+    chans.append({
+      'id': f'{name}:{idx}', 'hwmon': name, 'index': idx,
+      'pwm': int(val) if val and val.isdigit() else 0,
+      'pct': round((int(val) / 255.0) * 100) if val and val.isdigit() else 0,
+      'enable': int(en) if en and en.isdigit() else 2,
+      'rpm': int(rpm) if rpm and rpm.isdigit() else 0,
+      'writable': writable,
+    })
+print(json.dumps({'available': len(chans) > 0, 'channels': chans}))
+]]
+  noctalia.runAsync({ "python3", "-I", "-c", py }, function(res)
+    if res.exitCode == 0 and res.stdout then
+      local parsed = noctalia.json.decode(res.stdout)
+      if type(parsed) == "table" then
+        fanStatus = {
+          available = parsed.available == true,
+          profile = fanProfile,
+          channels = parsed.channels or {},
+          manualOverrides = fanManualOverrides,
+          message = if parsed.available then "" else "No hwmon PWM channels found",
+        }
+        publishFanStatus()
+      end
+    end
+  end, 4000)
+end
+
+local function stopFanHelper()
+  local raw = noctalia.readFile(fanPidPath)
+  if raw ~= nil and raw ~= "" then
+    local pid = tonumber(noctalia.string.trim(raw))
+    if pid ~= nil and pid > 1 then
+      noctalia.runAsync({ "kill", "-TERM", tostring(pid) })
+    end
+    noctalia.removeFile(fanPidPath)
+  end
+end
+
+local function applyFanProfile(profile: string, keepManual: boolean?)
+  local cfg = readCfg()
+  if not cfg.fanEnabled then
+    return
+  end
+  if not keepManual then
+    fanManualOverrides = {}
+  end
+  fanProfile = profile
+
+  local hasManual = false
+  for _ in pairs(fanManualOverrides) do
+    hasManual = true
+    break
+  end
+
+  if profile == "auto" and not hasManual then
+    stopFanHelper()
+    fanStatus.profile = "auto"
+    fanStatus.manualOverrides = {}
+    publishFanStatus()
+    probeFanStatus()
+    return
+  end
+
+  local script = pluginDir .. "/scripts/sys-fanctl"
+  local curve = FAN_PRESETS[profile]
+  local mode = if profile == "full" then "manual" elseif profile == "auto" then "auto" else "curve"
+  local pct = if profile == "full" then 100 else 50
+
+  local chansCfg: { [string]: any } = {}
+  for _, ch in ipairs(fanStatus.channels or {}) do
+    if ch.id then
+      local ov = fanManualOverrides[ch.id]
+      if ov ~= nil then
+        chansCfg[ch.id] = {
+          mode = "manual",
+          pct = common.clamp(math.floor(ov + 0.5), 25, 100),
+          minPwm = 64,
+          stoppable = false,
+        }
+      elseif mode ~= "auto" then
+        chansCfg[ch.id] = {
+          mode = mode,
+          pct = pct,
+          curve = curve or FAN_PRESETS.balanced,
+          src = { "cpu" },
+          minPwm = 77,
+          stoppable = false,
+        }
+      end
+    end
+  end
+
+  local payload = noctalia.json.encode({
+    cmd = "config",
+    chans = chansCfg,
+    crit = { cpu = cfg.fanCritCpu, gpu = cfg.fanCritGpu },
+  })
+  if not payload then
+    return
+  end
+
+  local needRoot = false
+  for _, ch in ipairs(fanStatus.channels or {}) do
+    if ch.writable == false then
+      needRoot = true
+      break
+    end
+  end
+
+  stopFanHelper()
+  local runner = string.format("python3 -I %q", script)
+  if needRoot then
+    if not cfg.fanPkexec or not noctalia.commandExists("pkexec") then
+      noctalia.notifyError("Fan control", "PWM files are not writable and pkexec is disabled or unavailable.")
+      fanProfile = "auto"
+      fanManualOverrides = {}
+      fanStatus.profile = "auto"
+      fanStatus.manualOverrides = {}
+      publishFanStatus()
+      return
+    end
+    runner = string.format("pkexec python3 -I %q", script)
+  end
+
+  local cmd = string.format(
+    "(echo $$ > %q; printf '%%s\\n' %q; while sleep 5; do printf '{\"cmd\":\"hb\"}\\n'; done) | %s",
+    fanPidPath,
+    payload,
+    runner
+  )
+  fanStatus.profile = profile
+  fanStatus.manualOverrides = fanManualOverrides
+  publishFanStatus()
+  noctalia.runStream(cmd, function(line)
+    local msg = noctalia.json.decode(line)
+    if type(msg) == "table" and msg.t == "status" and type(msg.chans) == "table" then
+      local list = {}
+      for _, ch in ipairs(msg.chans) do
+        table.insert(list, {
+          id = ch.id,
+          hwmon = ch.chip or "",
+          index = tostring(ch.pwmIdx or ""),
+          pct = math.floor((tonumber(ch.pct) or 0) + 0.5),
+          rpm = math.floor((tonumber(ch.rpm) or 0) + 0.5),
+          state = ch.state or profile,
+          temp = ch.temp,
+          writable = true,
+        })
+      end
+      fanStatus = {
+        available = #list > 0,
+        profile = fanProfile,
+        channels = list,
+        manualOverrides = fanManualOverrides,
+        failsafe = msg.failsafe == true,
+        message = msg.error or "",
+      }
+      publishFanStatus()
+    end
+  end)
+end
+
+-- ── Command handler (shared by state channel + IPC) ──────────────────────────
+
+local function handleCommand(action: string, args: { [string]: any })
+  local cfg = readCfg()
+  if action == "refresh_agents" then
+    pollAgentsFast()
+    pollAgentsFull()
+  elseif action == "test_done" then
+    local customMsg = args.message
+    triggerFinishPulse({
+      key = "test-" .. tostring(noctalia.nowMs()),
+      who = tostring(args.who or "Antigravity"),
+      project = if type(customMsg) == "string" and customMsg ~= "" then customMsg else "VorsShell",
+      title = "Task completed",
+      duration = tonumber(args.duration) or 134,
+      tokens = 428000,
+      completed = true,
+    })
+  elseif action == "demo_working" then
+    local fams = args.families
+    if type(fams) == "table" and #fams > 0 then
+      demoWorkingFamilies = fams
+      demoWorkingCount = math.floor(common.clamp(#fams, 1, 8))
+    else
+      local n = tonumber(args.count)
+      if n == nil or n <= 0 then
+        demoWorkingCount = nil
+        demoWorkingFamilies = nil
+      else
+        demoWorkingFamilies = nil
+        demoWorkingCount = math.floor(common.clamp(n, 1, 6))
+      end
+    end
+    publishLiveAndInput(cfg)
+    writeWaveState()
+  elseif action == "demo_input" then
+    local on = args.active == true or (tonumber(args.active) or 0) > 0
+    if on then
+      demoInputItem = {
+        session = "demo-input",
+        family = "antigravity",
+        who = tostring(args.who or "Antigravity"),
+        project = tostring(args.project or "VorsShell"),
+        title = tostring(args.title or "Approval required"),
+        color = cfg.colorNeedsInput,
+      }
+    else
+      demoInputItem = nil
+    end
+    publishLiveAndInput(cfg)
+    writeWaveState()
+  elseif action == "preview_anim" then
+    local v = tostring(args.anim or "")
+    if v == "" or v == "clear" or common.ANIM_INDEX[v] == nil then
+      previewAnimWork = nil
+    else
+      previewAnimWork = v
+    end
+    writeWaveState()
+  elseif action == "preview_color_mode" then
+    local v = tostring(args.mode or "")
+    if v == "" or v == "clear" or common.COLOR_MODE_INDEX[v] == nil then
+      previewColorMode = nil
+    else
+      previewColorMode = v
+    end
+    writeWaveState()
+  elseif action == "set_menu_glow" then
+    if args.enabled == nil then
+      local cur = if menuGlowOverride ~= nil then menuGlowOverride else cfg.menuGlow
+      menuGlowOverride = not cur
+    else
+      menuGlowOverride = args.enabled == true
+    end
+    writeWaveState()
+  elseif action == "clear_previews" then
+    demoWorkingCount = nil
+    demoWorkingFamilies = nil
+    demoInputItem = nil
+    previewAnimWork = nil
+    previewColorMode = nil
+    menuGlowOverride = nil
+    dismissFinishPulse()
+    publishLiveAndInput(cfg)
+    writeWaveState()
+  elseif action == "dismiss_finish" then
+    dismissFinishPulse()
+    writeWaveState()
+  elseif action == "clean_url" then
+    local clip = noctalia.clipboardText()
+    local cleaned, changed = common.cleanUrl(clip)
+    if changed then
+      noctalia.copyToClipboard(cleaned, "text/plain")
+      noctalia.osd.show("link", "Cleaned URL")
+    else
+      noctalia.osd.show("link", "URL already clean")
+    end
+  elseif action == "keep_awake_start" then
+    startKeepAwake(tonumber(args.minutes) or 0)
+    noctalia.osd.show("coffee", if (tonumber(args.minutes) or 0) > 0 then ("Keep awake " .. tostring(args.minutes) .. "m") else "Keep awake on")
+  elseif action == "keep_awake_stop" then
+    stopKeepAwake()
+    noctalia.osd.show("coffee", "Keep awake off", { inactive = true })
+  elseif action == "keep_awake_toggle" then
+    if keepAwakeActive then
+      stopKeepAwake()
+      noctalia.osd.show("coffee", "Keep awake off", { inactive = true })
+    else
+      startKeepAwake(0)
+      noctalia.osd.show("coffee", "Keep awake on")
+    end
+  elseif action == "fan_profile" then
+    applyFanProfile(tostring(args.profile or "auto"), false)
+  elseif action == "fan_manual" then
+    local id = tostring(args.id or "")
+    local pct = tonumber(args.pct)
+    if id ~= "" then
+      if pct == nil or pct < 0 then
+        fanManualOverrides[id] = nil
+      else
+        fanManualOverrides[id] = common.clamp(pct, 25, 100)
+      end
+      applyFanProfile(fanProfile, true)
+    end
+  elseif action == "fan_refresh" then
+    probeFanStatus()
+  elseif action == "shelf_add" then
+    shelfAdd(args.value, args.kind)
+  elseif action == "shelf_add_clipboard" then
+    local clip = noctalia.clipboardText()
+    if clip and clip ~= "" then
+      shelfAdd(clip, nil)
+      noctalia.osd.show("pin", "Saved to Shelf")
+    end
+  elseif action == "shelf_toggle_pin" then
+    for _, item in ipairs(shelfItems) do
+      if item.id == args.id then
+        item.pinned = not item.pinned
+        break
+      end
+    end
+    saveShelf()
+  elseif action == "shelf_remove" then
+    local kept = {}
+    for _, item in ipairs(shelfItems) do
+      if item.id ~= args.id then
+        table.insert(kept, item)
+      end
+    end
+    shelfItems = kept
+    saveShelf()
+  elseif action == "shelf_clear" then
+    local kept = {}
+    for _, item in ipairs(shelfItems) do
+      if item.pinned then
+        table.insert(kept, item)
+      end
+    end
+    shelfItems = kept
+    saveShelf()
+  end
+end
+
+noctalia.state.watch("service_cmd", function(cmd)
+  if type(cmd) == "table" and type(cmd.action) == "string" then
+    handleCommand(cmd.action, if type(cmd.args) == "table" then cmd.args else {})
+  end
+end)
+
+-- ── Clipboard automation ─────────────────────────────────────────────────────
+
+local function tickClipboard(now: number)
+  local cfg = readCfg()
+  if not cfg.autoCleanUrl and cfg.clipClearSec <= 0 then
+    return
+  end
+  local clip = noctalia.clipboardText() or ""
+  if clip ~= lastClipboardSeen then
+    lastClipboardSeen = clip
+    lastClipboardChangedMs = now
+    if cfg.autoCleanUrl and clip ~= "" then
+      local cleaned, changed = common.cleanUrl(clip)
+      if changed then
+        lastClipboardSeen = cleaned
+        noctalia.copyToClipboard(cleaned, "text/plain")
+        noctalia.osd.show("link", "Cleaned URL")
+      end
+    end
+  elseif cfg.clipClearSec > 0 and clip ~= "" and lastClipboardChangedMs > 0 then
+    if now - lastClipboardChangedMs >= cfg.clipClearSec * 1000 then
+      lastClipboardSeen = ""
+      lastClipboardChangedMs = 0
+      noctalia.copyToClipboard("", "text/plain")
+      noctalia.osd.show("clipboard", "Clipboard cleared", { inactive = true })
+    end
+  end
+end
+
+-- ── Lifecycle callbacks ──────────────────────────────────────────────────────
+
+function update()
+  local now = noctalia.nowMs()
+  local cfg = readCfg()
+
+  if activeFinish ~= nil and now >= (activeFinish.expiresAtMs or 0) then
+    dismissFinishPulse()
+  end
+
+  if keepAwakeActive and keepAwakeUntilMs > 0 and now >= keepAwakeUntilMs then
+    stopKeepAwake()
+  end
+
+  if cfg.agentsEnabled then
+    if now - lastFastPollMs >= cfg.fastPollMs then
+      pollAgentsFast()
+    end
+    if now - lastFullPollMs >= cfg.usagePollMs then
+      pollAgentsFull()
+    end
+  end
+
+  tickClipboard(now)
+end
+
+function onConfigChanged()
+  local cfg = readCfg()
+  previewAnimWork = nil
+  previewColorMode = nil
+  menuGlowOverride = nil
+  publishLiveAndInput(cfg)
+  writeWaveState()
+  if cfg.fanProfileDefault ~= fanProfile and fanProfile == "auto" and cfg.fanProfileDefault ~= "auto" then
+    applyFanProfile(cfg.fanProfileDefault, false)
+  end
+  if cfg.agentsEnabled then
+    pollAgentsFast()
+  end
+end
+
+function onSuspend()
+  local cfg = readCfg()
+  if cfg.btSleepOff and noctalia.commandExists("bluetoothctl") then
+    noctalia.runAsync({ "bluetoothctl", "show" }, function(res)
+      if res.exitCode == 0 and res.stdout and string.find(res.stdout, "Powered: yes", 1, true) then
+        btTurnedOffByUs = true
+        noctalia.runAsync({ "bluetoothctl", "power", "off" })
+      end
+    end, 2000)
+  end
+end
+
+function onResume()
+  if btTurnedOffByUs and noctalia.commandExists("bluetoothctl") then
+    btTurnedOffByUs = false
+    noctalia.runAsync({ "bluetoothctl", "power", "on" })
+  end
+  lastFastPollMs = 0
+  lastFullPollMs = 0
+  pollAgentsFast()
+  if fanProfile ~= "auto" then
+    applyFanProfile(fanProfile, true)
+  end
+end
+
+function onIpc(event, payload)
+  if event == "refresh" then
+    handleCommand("refresh_agents", {})
+  elseif event == "test-done" then
+    handleCommand("test_done", { message = payload or "" })
+  elseif event == "demo-working" then
+    local p = noctalia.string.trim(tostring(payload or ""))
+    local num = tonumber(p)
+    if num ~= nil then
+      handleCommand("demo_working", { count = num })
+    elseif p == "" or p == "off" then
+      handleCommand("demo_working", { count = 0 })
+    else
+      handleCommand("demo_working", { families = splitCsv(p) })
+    end
+  elseif event == "demo-input" then
+    local p = noctalia.string.trim(tostring(payload or ""))
+    if p == "" or p == "0" or p == "off" or p == "false" then
+      handleCommand("demo_input", { active = false })
+    elseif p == "1" or p == "on" or p == "true" then
+      handleCommand("demo_input", { active = true })
+    else
+      handleCommand("demo_input", { active = true, project = p })
+    end
+  elseif event == "preview-anim" then
+    handleCommand("preview_anim", { anim = noctalia.string.trim(tostring(payload or "")) })
+  elseif event == "preview-color-mode" then
+    handleCommand("preview_color_mode", { mode = noctalia.string.trim(tostring(payload or "")) })
+  elseif event == "clear-previews" then
+    handleCommand("clear_previews", {})
+  elseif event == "dismiss" then
+    handleCommand("dismiss_finish", {})
+  elseif event == "clean-url" then
+    handleCommand("clean_url", {})
+  elseif event == "keep-awake" then
+    if payload == "stop" or payload == "off" then
+      handleCommand("keep_awake_stop", {})
+    elseif payload == "toggle" or payload == "" then
+      handleCommand("keep_awake_toggle", {})
+    else
+      handleCommand("keep_awake_start", { minutes = tonumber(payload) or 0 })
+    end
+  elseif event == "fan-profile" then
+    handleCommand("fan_profile", { profile = payload or "auto" })
+  elseif event == "menu-glow" then
+    local p = noctalia.string.trim(tostring(payload or ""))
+    if p == "on" or p == "true" or p == "1" then
+      handleCommand("set_menu_glow", { enabled = true })
+    elseif p == "off" or p == "false" or p == "0" then
+      handleCommand("set_menu_glow", { enabled = false })
+    else
+      handleCommand("set_menu_glow", {})
+    end
+  elseif event == "menu" then
+    -- Ask the island widget to toggle its drop-down menu. Going through the bar widget (instead
+    -- of `noctalia msg panel-toggle`) lets the shell grow the panel straight out of the pill.
+    local prev = noctalia.state.get("pill_menu_request")
+    local seq = (if type(prev) == "table" and type(prev.seq) == "number" then prev.seq else 0) + 1
+    noctalia.state.set("pill_menu_request", { seq = seq, target = noctalia.string.trim(tostring(payload or "")) })
+  elseif event == "hub-tab" then
+    local tab = noctalia.string.trim(tostring(payload or ""))
+    if tab ~= "" then
+      local prev = noctalia.state.get("hub_requested_tab")
+      local seq = (if type(prev) == "table" and type(prev.seq) == "number" then prev.seq else 0) + 1
+      noctalia.state.set("hub_requested_tab", { seq = seq, tab = tab })
+    end
+  end
+end
+
+function onExit(_signal, _reason)
+  stopKeepAwake()
+  stopFanHelper()
+end
+
+-- ── Boot ─────────────────────────────────────────────────────────────────────
+
+noctalia.setUpdateInterval(1000)
+loadShelf()
+publishKeepAwake()
+local bootCfg = readCfg()
+publishLiveAndInput(bootCfg)
+ensureWaveCompanion()
+probeFanStatus()
+
+if bootCfg.agentsEnabled then
+  pollAgentsFast()
+  pollAgentsFull()
+end
+if bootCfg.fanEnabled and bootCfg.fanProfileDefault ~= "auto" then
+  applyFanProfile(bootCfg.fanProfileDefault, false)
+end
