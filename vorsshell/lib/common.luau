@@ -6,59 +6,59 @@ local M = {}
 
 M.PLUGIN_ID = "msereda07/vorsshell"
 
-M.ANIM_INDEX = {
-  wave_around = 0,
-  pulse = 1,
-  stretch = 2,
-  ocean_wave = 3,
-  static_outline = 4,
-  orbit_comet = 5,
-  aurora_sweep = 6,
-  wavy_line = 7,
-  wavy_line_voice = 8,
-  wavy_line_pulse = 9,
-  wavy_line_stretch = 10,
-  wavy_line_outline = 11,
-  wavy_line_static = 12,
-  player_wave = 13,
-  wiggly_outline = 14,
-}
-
+-- Listed in the order of `enum AnimKind` in scripts/pill_wave.c.
 M.ANIM_OPTIONS = {
-  { id = "wave_around", label = "Wave Around" },
+  { id = "wave_around", label = "Wave around" },
   { id = "pulse", label = "Pulse" },
   { id = "stretch", label = "Stretch" },
-  { id = "ocean_wave", label = "Ocean Wave" },
-  { id = "static_outline", label = "Static Outline" },
-  { id = "orbit_comet", label = "Orbit Comet" },
-  { id = "aurora_sweep", label = "Aurora Sweep" },
-  { id = "wavy_line", label = "Wavy Line · Flow" },
-  { id = "wavy_line_voice", label = "Wavy Line · Voice" },
-  { id = "wavy_line_pulse", label = "Wavy Line · Pulse" },
-  { id = "wavy_line_stretch", label = "Wavy Line · Stretch" },
-  { id = "wavy_line_outline", label = "Wavy Line · Around" },
-  { id = "wavy_line_static", label = "Wavy Line · Static" },
-  { id = "player_wave", label = "Player Wave · Around" },
-  { id = "wiggly_outline", label = "Wiggly Outline · Full" },
-}
-
-M.COLOR_MODE_INDEX = {
-  mono = 0,
-  splits = 1,
-  mono_splits = 2,
-  splits_gradient = 3,
-  gradient = 4,
-  smooth_gradient = 5,
+  { id = "ocean_wave", label = "Ocean wave" },
+  { id = "static_outline", label = "Still outline" },
+  { id = "orbit_comet", label = "Comet" },
+  { id = "aurora_sweep", label = "Aurora" },
+  { id = "wavy_line", label = "Wavy line" },
+  { id = "wavy_line_voice", label = "Wavy line, voice" },
+  { id = "wavy_line_pulse", label = "Wavy line, pulse" },
+  { id = "wavy_line_stretch", label = "Wavy line, stretch" },
+  { id = "wavy_line_outline", label = "Wavy line, around" },
+  { id = "wavy_line_static", label = "Wavy line, still" },
+  { id = "player_wave", label = "Player wave" },
+  { id = "wiggly_outline", label = "Wiggly outline" },
+  { id = "gemini_glow", label = "Gemini glow" },
+  { id = "bouncing_dots", label = "Bouncing dots" },
+  { id = "voice_bars", label = "Voice bars" },
+  { id = "siri_glow", label = "Siri edge glow" },
+  { id = "siri_wave", label = "Siri waveform" },
+  { id = "none", label = "No light" },
 }
 
 M.COLOR_MODE_OPTIONS = {
-  { id = "mono", label = "Mono" },
-  { id = "splits", label = "Splits" },
-  { id = "mono_splits", label = "Mono Splits" },
-  { id = "splits_gradient", label = "Splits Grad" },
-  { id = "gradient", label = "Gradient" },
-  { id = "smooth_gradient", label = "Smooth Grad" },
+  { id = "mono", label = "One color" },
+  { id = "splits", label = "Cuts between colors" },
+  { id = "mono_splits", label = "Cuts, one color" },
+  { id = "splits_gradient", label = "Soft cuts" },
+  { id = "gradient", label = "Color bands" },
+  { id = "smooth_gradient", label = "Smooth blend" },
 }
+
+-- Made-up agents for previews, one per color setting.
+M.DEMO_AGENTS = {
+  { family = "claude", who = "Claude Code", project = "shop", title = "Fix the login page" },
+  { family = "codex", who = "Codex", project = "api", title = "Add missing tests" },
+  { family = "antigravity", who = "Antigravity", project = "website", title = "New landing page" },
+  { family = "opencode", who = "OpenCode", project = "notes", title = "Update packages" },
+  { family = "copilot", who = "Copilot", project = "scripts", title = "Clean up the build" },
+  { family = "default", who = "Agent", project = "misc", title = "Other work" },
+}
+
+local function indexed(options: { any }): { [string]: number }
+  local out = {}
+  for i, o in ipairs(options) do
+    out[o.id] = i - 1
+  end
+  return out
+end
+M.ANIM_INDEX = indexed(M.ANIM_OPTIONS)
+M.COLOR_MODE_INDEX = indexed(M.COLOR_MODE_OPTIONS)
 
 function M.clamp(v: number, lo: number, hi: number): number
   if v < lo then
@@ -305,19 +305,49 @@ function M.requestHubTab(tab: string)
   noctalia.state.set("hub_requested_tab", { seq = seq, tab = tab })
 end
 
--- Opens the hub on a tab: in Control Center when it is mounted there, else standalone.
+-- "tab" (Control Center), "pill" or "float": the `open_as` setting, and "pill" when Control Center
+-- has no VorsShell tab. Read from the shared state because lib/settings.luau needs this module.
+function M.openAs(): string
+  local settings = noctalia.state.get("settings")
+  local how = if type(settings) == "table" then settings.open_as else nil
+  if how == "float" or how == "pill" then
+    return how
+  end
+  return if M.mountedExtraTabId() ~= nil then "tab" else "pill"
+end
+
+function M.hubPanelId(how: string): string
+  return M.PLUGIN_ID .. (if how == "float" then ":float" else ":hub")
+end
+
+-- Opens the hub on a tab, the way the user chose.
 function M.openHub(tab: string)
   M.requestHubTab(tab)
-  local extraId = M.mountedExtraTabId()
-  if extraId ~= nil then
-    noctalia.runAsync({ "noctalia", "msg", "panel-open", "control-center", extraId })
+  local how = M.openAs()
+  if how == "tab" then
+    noctalia.runAsync({ "noctalia", "msg", "panel-open", "control-center", M.mountedExtraTabId() })
   else
-    noctalia.runAsync({ "noctalia", "msg", "panel-open", M.PLUGIN_ID .. ":hub", tab })
+    noctalia.runAsync({ "noctalia", "msg", "panel-open", M.hubPanelId(how), tab })
   end
 end
 
-function M.hasMountedExtraTabs(): boolean
-  return M.mountedExtraTabId() ~= nil
+-- A full message opens in the smallest of these panels that fits it. Keep the sizes equal to
+-- plugin.toml.
+M.MESSAGE_W = 380
+M.MESSAGE_PANELS = {
+  { id = "message_s", h = 88, lines = 1 },
+  { id = "message_m", h = 124, lines = 3 },
+  { id = "message_l", h = 178, lines = 6 },
+}
+
+function M.messagePanel(event: { [string]: any }): { [string]: any }
+  local lines = math.ceil(M.len(tostring(event.body or "")) / 42)
+  for _, p in ipairs(M.MESSAGE_PANELS) do
+    if lines <= p.lines then
+      return p
+    end
+  end
+  return M.MESSAGE_PANELS[#M.MESSAGE_PANELS]
 end
 
 return M

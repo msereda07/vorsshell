@@ -1,7 +1,7 @@
 /*
  * VorsShell Noctalia v5 center-pill multi-animation light companion (SOCK_SEQPACKET + memfd).
  *
- * 13 selectable animation variants per state (working / needs-input / finished):
+ * Selectable animations per state (working / needs-input / finished or event):
  *   0  = wave_around      Google-style glowing undulating wave flowing around the pill border
  *   1  = pulse            Smooth breathing radial + perimeter glow
  *   2  = stretch          Elastic center-outward luminous bar & edge sweep
@@ -21,6 +21,12 @@
  *   14 = wiggly_outline    Full 360° Material 3 wiggly wave outline continuously waving around the
  *                          entire pill (100% outline for 1 agent; divided cleanly into N equal
  *                          wiggly sections for 2+ agents)
+ *   15 = gemini_glow       Wide soft glow rising from the bottom edge, its colors drifting sideways
+ *   16 = bouncing_dots     Google Assistant's dots, bouncing one after another along the bottom
+ *   17 = voice_bars        Rounded equalizer bars growing from the bottom like a speaking voice
+ *   18 = siri_glow         Apple Intelligence edge glow: a bright rim with colors streaming both ways
+ *   19 = siri_wave         Siri's waveform: overlapping translucent colored lobes across the center
+ *   20 = none              No light
  *
  * 6 outline/color segmentation modes for individual working agents:
  *   0 = mono            Single continuous color
@@ -32,7 +38,11 @@
  *
  * State file format (single line):
  *   active_count needs_input pulse_seq pulse_hold_s intensity speed dark_mode \
- *   anim_work anim_input anim_finish color_mode input_hex finish_hex n_colors hex1 [hex2 .. hex8]
+ *   anim_work anim_input anim_finish color_mode input_hex finish_hex n_colors hex1 [hex2 .. hex8] \
+ *   pill_width
+ * Each anim is `kind` or `kind:intensity:speed`; without its own values it uses the global ones.
+ * A pulse_hold_s of 0 ends the running pulse with a short fade. pill_width is the pill's width on
+ * screen, so dots and bars keep their shape when the 300px buffer is stretched to it.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -54,7 +64,7 @@
 
 #define MAX_CLIENTS 8
 #define NUM_BUFFERS 2
-#define MAX_SURFACES 4
+#define MAX_SURFACES 8
 #define PILL_W 300
 #define PILL_H 40
 #define MAX_COLORS 8
@@ -83,11 +93,17 @@ enum AnimKind {
   ANIM_WAVY_STATIC      = 12,
   ANIM_PLAYER_WAVE      = 13,
   ANIM_WIGGLY_OUTLINE   = 14,
-  ANIM_MAX              = 14,
+  ANIM_GEMINI_GLOW      = 15,
+  ANIM_BOUNCING_DOTS    = 16,
+  ANIM_VOICE_BARS       = 17,
+  ANIM_SIRI_GLOW        = 18,
+  ANIM_SIRI_WAVE        = 19,
+  ANIM_NONE             = 20,
+  ANIM_MAX              = 20,
 };
 
 static inline bool is_static_anim(int a) {
-  return a == ANIM_STATIC_OUTLINE || a == ANIM_WAVY_STATIC;
+  return a == ANIM_STATIC_OUTLINE || a == ANIM_WAVY_STATIC || a == ANIM_NONE;
 }
 
 enum ColorMode {
@@ -103,17 +119,22 @@ typedef struct {
   float r, g, b;
 } Rgb;
 
+enum { LAYER_WORK, LAYER_INPUT, LAYER_FINISH, N_LAYERS };
+
+typedef struct {
+  int anim;
+  float intensity;
+  float speed;
+} Layer;
+
 typedef struct {
   int active_count;
   int needs_input;
   uint64_t pulse_seq;
-  float pulse_hold_s;
-  float intensity;
-  float speed;
+  float pulse_hold_s; /* 0 = end the pulse now */
   int dark_mode;
-  int anim_work;
-  int anim_input;
-  int anim_finish;
+  Layer layers[N_LAYERS];
+  float pill_w;
   int color_mode;
   Rgb input_color;
   Rgb finish_color;
@@ -396,6 +417,16 @@ static bool send_frame_msg(int sock_fd, uint32_t buf_id) {
   return send(sock_fd, payload, sizeof(payload), MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof(payload);
 }
 
+static Layer parse_layer(const char *tok, int fallback, float intensity, float speed) {
+  Layer l = { fallback, intensity, speed };
+  int kind = -1;
+  float i = intensity, s = speed;
+  if (sscanf(tok, "%d:%f:%f", &kind, &i, &s) >= 1 && kind >= 0 && kind <= ANIM_MAX) l.anim = kind;
+  l.intensity = clampf(i, 0.25f, 1.6f);
+  l.speed = clampf(s, 0.3f, 3.0f);
+  return l;
+}
+
 static void read_state_file(const char *path, PillState *st, struct timespec *last_mt, bool *changed) {
   struct stat sb;
   if (stat(path, &sb) != 0) return;
@@ -420,9 +451,6 @@ static void read_state_file(const char *path, PillState *st, struct timespec *la
       float inten = strtof(toks[4], NULL);
       float spd = strtof(toks[5], NULL);
       int dark = atoi(toks[6]);
-      int aw = atoi(toks[7]);
-      int ai = atoi(toks[8]);
-      int af = atoi(toks[9]);
       int cm = atoi(toks[10]);
       const char *in_hex = toks[11];
       const char *fin_hex = toks[12];
@@ -431,13 +459,10 @@ static void read_state_file(const char *path, PillState *st, struct timespec *la
       st->active_count = cnt < 0 ? 0 : cnt;
       st->needs_input = need_in < 0 ? 0 : need_in;
       st->pulse_seq = (uint64_t)seq;
-      st->pulse_hold_s = clampf(hold, 2.0f, 30.0f);
-      st->intensity = clampf(inten, 0.25f, 1.6f);
-      st->speed = clampf(spd, 0.3f, 3.0f);
+      st->pulse_hold_s = hold <= 0.0f ? 0.0f : clampf(hold, 2.0f, 86400.0f);
       st->dark_mode = dark ? 1 : 0;
-      st->anim_work = (aw >= 0 && aw <= ANIM_MAX) ? aw : ANIM_WAVE_AROUND;
-      st->anim_input = (ai >= 0 && ai <= ANIM_MAX) ? ai : ANIM_PULSE;
-      st->anim_finish = (af >= 0 && af <= ANIM_MAX) ? af : ANIM_PULSE;
+      const int fallback[N_LAYERS] = { ANIM_WAVE_AROUND, ANIM_PULSE, ANIM_PULSE };
+      for (int i = 0; i < N_LAYERS; ++i) st->layers[i] = parse_layer(toks[7 + i], fallback[i], inten, spd);
       st->color_mode = (cm >= 0 && cm <= 5) ? cm : COLOR_SMOOTH_GRADIENT;
       st->input_color = parse_hex(in_hex, (Rgb){ 1.0f, 0.62f, 0.04f });
       st->finish_color = parse_hex(fin_hex, (Rgb){ 0.19f, 0.82f, 0.35f });
@@ -447,6 +472,7 @@ static void read_state_file(const char *path, PillState *st, struct timespec *la
         const char *hx = (14 + i < ntok) ? toks[14 + i] : "4285F4";
         st->work_colors[i] = parse_hex(hx, def_c);
       }
+      st->pill_w = clampf((14 + st->n_colors < ntok) ? strtof(toks[14 + st->n_colors], NULL) : 0.0f, 0.0f, 600.0f);
       *changed = true;
     }
   }
@@ -932,7 +958,7 @@ static void eval_layer(
     const Surface *sf,
     int anim, const Rgb *cols, int n_cols, int seg_count, int color_mode,
     float env, float depth, float phase, float age_s, float intensity, int dark_mode,
-    int x, int y, float *out_pr, float *out_pg, float *out_pb, float *out_a
+    float pill_w, int x, int y, float *out_pr, float *out_pg, float *out_pb, float *out_a
 ) {
   const int idx = y * sf->w + x;
   const float inward = sf->inward[idx];
@@ -949,6 +975,10 @@ static void eval_layer(
     } else if (anim == ANIM_WAVY_STATIC) {
       anim = ANIM_WAVY_OUTLINE;
       static_wavy_outline = true;
+    } else if (anim == ANIM_BOUNCING_DOTS || anim == ANIM_VOICE_BARS) {
+      anim = ANIM_PLAYER_WAVE;
+    } else if (anim == ANIM_SIRI_WAVE) {
+      anim = ANIM_SIRI_GLOW;
     } else if (anim == ANIM_WAVY_LINE || anim == ANIM_WAVY_VOICE || anim == ANIM_WAVY_PULSE || anim == ANIM_WAVY_STRETCH) {
       anim = ANIM_WAVY_OUTLINE;
     }
@@ -1236,6 +1266,93 @@ static void eval_layer(
     float a_halo = halo * bar_mask * lerpf(0.45f, 0.68f, depth) * (0.20f + 0.80f * l_cut);
     final_c = rgb_lerp(lc, lc_hi, clampf(core * 0.60f + tip * 0.65f, 0.0f, 0.94f));
     alpha = clampf((a_halo * 0.78f + a_core * 0.98f + tip_glow * 0.55f) * env * intensity, 0.0f, 0.97f);
+  } else if (anim == ANIM_GEMINI_GLOW) {
+    /* A wide bloom that leans on the bottom edge and swells as two slow waves pass each other. */
+    float swell = 0.5f + 0.28f * sinf(s * TAU_F - phase * 0.85f) + 0.22f * sinf(s * TAU_F * 2.0f + phase * 0.60f + 1.2f);
+    float lean = outline_only ? 1.0f : lerpf(1.0f, 0.35f, smoothstep(0.15f, 0.95f, v));
+    float reach = (outline_only ? 7.0f : lerpf(9.0f, 13.0f, depth)) * (0.45f + 0.85f * swell) * lean;
+    float bloom = expf(-(inward * inward) / (2.0f * reach * reach));
+    float rim = (1.0f - smoothstep(0.6f, 2.2f, inward)) * (0.35f + 0.65f * swell) * lean;
+    float cm_g = 1.0f;
+    Rgb cg = sample_agent_color(cols, n_cols, seg_count, COLOR_SMOOTH_GRADIENT, s - phase * 0.055f, depth, &cm_g);
+    final_c = rgb_lerp(cg, rgb_lighten(cg, 0.45f), clampf(rim * 0.55f + bloom * swell * 0.22f, 0.0f, 0.8f));
+    alpha = clampf((bloom * (0.42f + 0.42f * swell) + rim * 0.55f) * border_fade * env * intensity, 0.0f, 0.95f);
+  } else if (anim == ANIM_SIRI_GLOW) {
+    /* A crisp bright rim over two blurs; the colors stream both ways so they never look like a
+     * ring that simply turns. */
+    float flow = 0.10f * sinf(s * TAU_F * 2.0f + phase * 0.55f) + 0.06f * sinf(s * TAU_F * 3.0f - phase * 0.95f);
+    float cm_g = 1.0f;
+    Rgb cg = sample_agent_color(cols, n_cols, seg_count, COLOR_SMOOTH_GRADIENT, s - phase * 0.075f + flow, depth, &cm_g);
+    float beat = 0.80f + 0.20f * sinf(s * TAU_F * 2.0f - phase * 1.55f);
+    float rim = 1.0f - smoothstep(0.9f, 2.5f, inward);
+    float near = expf(-(inward * inward) / (2.0f * 3.6f * 3.6f));
+    float far_w = (outline_only ? 7.5f : 10.0f) * (0.85f + 0.25f * beat);
+    float far = expf(-(inward * inward) / (2.0f * far_w * far_w));
+    final_c = rgb_lerp(cg, rgb_lighten(cg, 0.62f), clampf(rim * 0.60f, 0.0f, 0.9f));
+    alpha = clampf((rim * 0.90f + near * 0.42f * beat + far * 0.26f * beat) * border_fade * env * intensity, 0.0f, 0.96f);
+  } else if (anim == ANIM_BOUNCING_DOTS || anim == ANIM_VOICE_BARS || anim == ANIM_SIRI_WAVE) {
+    /* Drawn in screen pixels: the buffer is stretched to the pill's width. */
+    const float sx = (pill_w > 20.0f ? pill_w : 160.0f) / (float)sf->w;
+    const float px = ((float)x - (float)(sf->w - 1) * 0.5f) * sx; /* from the middle */
+    const float py = (float)y;
+    const float half_w = (float)sf->w * 0.5f * sx;
+    const int count = n_cols > 1 ? n_cols : 4;
+    if (anim == ANIM_BOUNCING_DOTS) {
+      const float gap = 11.0f;
+      float best = 0.0f;
+      for (int i = 0; i < count; ++i) {
+        const float cx = ((float)i - (float)(count - 1) * 0.5f) * gap;
+        const float hop = powf(fmaxf(0.0f, sinf(phase * 1.9f - (float)i * 0.75f)), 1.5f);
+        const float d = hypotf(px - cx, py - ((float)sf->h - 6.0f - 5.0f * hop));
+        const float a = fmaxf((1.0f - smoothstep(2.2f, 3.2f, d)) * 0.97f, expf(-(d * d) / (2.0f * 5.0f * 5.0f)) * 0.40f);
+        if (a > best) {
+          best = a;
+          final_c = rgb_lerp(cols[i % n_cols], rgb_lighten(cols[i % n_cols], 0.35f), hop * 0.5f);
+        }
+      }
+      alpha = clampf(best * env * intensity, 0.0f, 0.97f);
+    } else if (anim == ANIM_VOICE_BARS) {
+      const float gap = 7.0f;
+      const float i = floorf(px / gap + 0.5f);
+      const float edge = 1.0f - smoothstep(half_w - 26.0f, half_w - 14.0f, fabsf(i * gap));
+      const float voice = 0.5f + 0.5f * sinf(phase * 1.25f) * cosf(phase * 0.53f + 0.8f);
+      const float wob = 0.5f + 0.27f * sinf(i * 1.9f + phase * 2.9f) + 0.23f * sinf(i * 0.83f - phase * 2.1f);
+      const float hgt = 2.0f + (4.0f + 13.0f * (0.35f + 0.65f * voice)) * wob * edge;
+      const float dx = fabsf(px - i * gap);
+      const float base = (float)sf->h - 4.0f;
+      const float dy = fmaxf(fmaxf(py - base, (base - hgt) - py), 0.0f);
+      const float d = hypotf(dx, dy);
+      float cm_u = 1.0f;
+      Rgb cb = sample_line_color(cols, n_cols, seg_count, color_mode, u, depth, &cm_u);
+      float bar = 1.0f - smoothstep(1.0f, 2.0f, d);
+      float glow = expf(-(d * d) / (2.0f * 1.8f * 1.8f)) * 0.30f;
+      final_c = rgb_lerp(cb, rgb_lighten(cb, 0.35f), bar * 0.35f);
+      alpha = clampf((bar * 0.86f + glow * (1.0f - bar)) * edge * env * intensity, 0.0f, 0.92f);
+    } else {
+      const float mid = (float)(sf->h - 1) * 0.5f;
+      const float t = clampf(px / fmaxf(half_w - 6.0f, 1.0f), -1.0f, 1.0f);
+      Rgb sum = { 0.0f, 0.0f, 0.0f };
+      float cover = 0.0f, total = 0.0f;
+      for (int i = 0; i < count; ++i) {
+        /* Each color is one lobe wandering along the line and swelling at its own pace. */
+        const float f = (float)i;
+        const float at = 0.62f * sinf(phase * (0.31f + 0.07f * f) + f * 2.1f);
+        const float wide = 0.34f + 0.10f * sinf(f * 1.7f + phase * 0.23f);
+        const float lobe = expf(-powf((t - at) / wide, 2.0f)) * (1.0f - t * t);
+        const float swing = 0.35f + 0.65f * fabsf(sinf(phase * (0.95f + 0.13f * f) + f * 1.3f));
+        const float a = fmaxf(0.4f, 15.0f * lobe * swing);
+        const float fill = 1.0f - smoothstep(a - 1.6f, a + 0.8f, fabsf(py - mid));
+        const float w = fill * lobe;
+        const Rgb ci = cols[i % n_cols];
+        sum.r += ci.r * w; sum.g += ci.g * w; sum.b += ci.b * w;
+        total += w;
+        cover = 1.0f - (1.0f - cover) * (1.0f - 0.58f * fill * smoothstep(0.02f, 0.25f, lobe));
+      }
+      const float line = (1.0f - smoothstep(0.4f, 1.3f, fabsf(py - mid))) * (1.0f - t * t) * 0.55f;
+      if (total > 0.001f) final_c = (Rgb){ sum.r / total, sum.g / total, sum.b / total };
+      final_c = rgb_lerp(final_c, rgb_lighten(final_c, 0.6f), clampf(line + (total - 1.0f) * 0.35f, 0.0f, 0.7f));
+      alpha = clampf(fmaxf(cover, line) * env * intensity, 0.0f, 0.90f);
+    }
   } else if (anim == ANIM_PLAYER_WAVE) {
     float pa = 0.0f;
     eval_player_wave(cols, n_cols, seg_count, color_mode, depth, phase,
@@ -1274,53 +1391,44 @@ static void eval_layer(
   *out_a  = alpha;
 }
 
+typedef struct {
+  float phase[N_LAYERS]; /* each layer runs at its own speed */
+  float env[N_LAYERS];
+  float depth;
+  float finish_age;
+} Frame;
+
 static inline void shade_pixel(
-    const Surface *sf, uint8_t *dst, const PillState *st, int segs, float phase,
-    float work_env, float smooth_depth, float input_env, float finish_env, float finish_age,
-    int x, int y
+    const Surface *sf, uint8_t *dst, const PillState *st, int segs, const Frame *fr, int x, int y
 ) {
   float pr = 0.0f, pg = 0.0f, pb = 0.0f, pa = 0.0f;
+  float shown = 0.0f; /* strongest layer that draws anything */
 
-  if (work_env > 0.002f) {
+  for (int i = 0; i < N_LAYERS; ++i) {
+    const Layer *l = &st->layers[i];
+    const float env = fr->env[i];
+    if (env <= 0.002f || l->anim == ANIM_NONE) continue;
+    if (env > shown) shown = env;
+    const bool work = (i == LAYER_WORK);
+    const Rgb *cols = work ? st->work_colors : (i == LAYER_INPUT ? &st->input_color : &st->finish_color);
+    float r, g, b, a;
     eval_layer(
-        sf, st->anim_work, st->work_colors, st->n_colors, segs, st->color_mode,
-        work_env, smooth_depth, phase, -1.0f, st->intensity, st->dark_mode, x, y,
-        &pr, &pg, &pb, &pa
+        sf, l->anim, cols, work ? st->n_colors : 1, work ? segs : 1, work ? st->color_mode : COLOR_MONO,
+        env, work ? fr->depth : 0.55f, fr->phase[i], i == LAYER_FINISH ? fr->finish_age : -1.0f,
+        l->intensity, st->dark_mode, st->pill_w, x, y, &r, &g, &b, &a
     );
-  }
-
-  if (input_env > 0.002f) {
-    float ir, ig, ib, ia;
-    eval_layer(
-        sf, st->anim_input, &st->input_color, 1, 1, COLOR_MONO,
-        input_env, 0.55f, phase * 1.15f, -1.0f, st->intensity, st->dark_mode, x, y,
-        &ir, &ig, &ib, &ia
-    );
-    float cover = clampf(input_env * 0.92f, 0.0f, 1.0f);
-    pr = ir + pr * (1.0f - cover);
-    pg = ig + pg * (1.0f - cover);
-    pb = ib + pb * (1.0f - cover);
-    pa = clampf(ia + pa * (1.0f - cover), 0.0f, 0.96f);
-  }
-
-  if (finish_env > 0.002f) {
-    float fr, fg, fb, fa;
-    eval_layer(
-        sf, st->anim_finish, &st->finish_color, 1, 1, COLOR_MONO,
-        finish_env, 0.55f, phase, finish_age, st->intensity, st->dark_mode, x, y,
-        &fr, &fg, &fb, &fa
-    );
-    float cover = clampf(finish_env * 0.94f, 0.0f, 1.0f);
-    pr = fr + pr * (1.0f - cover);
-    pg = fg + pg * (1.0f - cover);
-    pb = fb + pb * (1.0f - cover);
-    pa = clampf(fa + pa * (1.0f - cover), 0.0f, 0.96f);
+    /* A later layer covers the ones below it while it is up. */
+    const float keep = 1.0f - clampf(env * 0.93f, 0.0f, 1.0f);
+    pr = r + pr * keep;
+    pg = g + pg * keep;
+    pb = b + pb * keep;
+    pa = clampf(a + pa * keep, 0.0f, work ? 1.0f : 0.96f);
   }
 
   /* Panel outlines keep a quiet 1px rim while nothing animates, like the idle pill's border, so
    * that border also grows into the panel's; the moving outline fades over it when it starts. */
   if (sf->outline_only) {
-    const float idle = 1.0f - clampf(fmaxf(work_env, fmaxf(input_env, finish_env)), 0.0f, 1.0f);
+    const float idle = 1.0f - clampf(shown, 0.0f, 1.0f);
     const float ra = idle * (st->dark_mode ? 0.16f : 0.14f)
         * (1.0f - smoothstep(0.6f, 1.6f, sf->inward[(size_t)y * (size_t)sf->w + (size_t)x]));
     if (ra > 0.002f) {
@@ -1347,24 +1455,23 @@ static inline void shade_pixel(
   px[3] = out_a;
 }
 
-static void render_surface(
-    const Surface *sf, uint8_t *dst, const PillState *st, float phase,
-    float work_env, float smooth_depth, float input_env, float finish_env, float finish_age
-) {
-  const int segs = st->active_count > 0 ? st->active_count : 1;
+static void render_surface(const Surface *sf, uint8_t *dst, const PillState *st, const Frame *fr) {
+  /* One section per agent, or per color when the colors do not come from the agents. */
+  int segs = st->active_count > st->n_colors ? st->active_count : st->n_colors;
+  if (segs < 1) segs = 1;
   if (sf->outline_only && sf->active_idx != NULL) {
     const int W = sf->w;
     for (int i = 0; i < sf->active_count; ++i) {
       int idx = sf->active_idx[i];
       int y = idx / W;
       int x = idx - y * W;
-      shade_pixel(sf, dst, st, segs, phase, work_env, smooth_depth, input_env, finish_env, finish_age, x, y);
+      shade_pixel(sf, dst, st, segs, fr, x, y);
     }
     return;
   }
   for (int y = 0; y < sf->h; ++y) {
     for (int x = 0; x < sf->w; ++x) {
-      shade_pixel(sf, dst, st, segs, phase, work_env, smooth_depth, input_env, finish_env, finish_age, x, y);
+      shade_pixel(sf, dst, st, segs, fr, x, y);
     }
   }
 }
@@ -1523,8 +1630,8 @@ int main(int argc, char **argv) {
 
   PillState state = {
     .active_count = 0, .needs_input = 0, .pulse_seq = 0, .pulse_hold_s = 9.0f,
-    .intensity = 1.0f, .speed = 1.0f, .dark_mode = 1,
-    .anim_work = ANIM_WAVE_AROUND, .anim_input = ANIM_PULSE, .anim_finish = ANIM_PULSE,
+    .dark_mode = 1,
+    .layers = { { ANIM_WAVE_AROUND, 1.0f, 1.0f }, { ANIM_PULSE, 1.0f, 1.0f }, { ANIM_PULSE, 1.0f, 1.0f } },
     .color_mode = COLOR_SMOOTH_GRADIENT,
     .input_color = { 1.0f, 0.62f, 0.04f },
     .finish_color = { 0.19f, 0.82f, 0.35f },
@@ -1537,10 +1644,11 @@ int main(int argc, char **argv) {
 
   uint64_t seen_pulse_seq = state.pulse_seq;
   double pulse_start_t = -1000.0;
+  float pulse_end = 0.0f; /* pulse age at which it is over */
   float work_env = state.active_count > 0 ? 1.0f : 0.0f;
   float input_env = state.needs_input > 0 ? 1.0f : 0.0f;
   float smooth_depth = state.active_count > 0 ? clampf((float)(state.active_count - 1) / 4.0f, 0.0f, 1.0f) : 0.0f;
-  float phase = 0.0f;
+  float phase[N_LAYERS] = { 0.0f, 0.0f, 0.0f };
   double prev_t = now_sec();
   double last_frame_t = 0.0;
 
@@ -1571,6 +1679,7 @@ int main(int argc, char **argv) {
     if (state.pulse_seq != seen_pulse_seq) {
       seen_pulse_seq = state.pulse_seq;
       pulse_start_t = (state.pulse_seq > 0) ? t : -1000.0;
+      pulse_end = state.pulse_hold_s;
       for (int s = 0; s < n_surfaces; ++s) {
         for (int i = 0; i < MAX_CLIENTS; ++i) surfaces[s].clients[i].settled_frame_sent = false;
       }
@@ -1592,22 +1701,25 @@ int main(int argc, char **argv) {
 
     float finish_age = (pulse_start_t > 0.0) ? (float)(t - pulse_start_t) : -1.0f;
     float finish_env = 0.0f;
-    bool finish_active = (finish_age >= 0.0f && finish_age < state.pulse_hold_s);
+    if (state.pulse_hold_s <= 0.0f) pulse_end = fminf(pulse_end, finish_age + 0.85f);
+    bool finish_active = (finish_age >= 0.0f && finish_age < pulse_end);
     if (finish_active) {
       finish_env = smoothstep(0.0f, 0.22f, finish_age)
-                 * (1.0f - smoothstep(state.pulse_hold_s - 0.85f, state.pulse_hold_s, finish_age));
+                 * (1.0f - smoothstep(pulse_end - 0.85f, pulse_end, finish_age));
     }
 
     bool any_visible = (work_env > 0.002f) || (input_env > 0.002f) || finish_active;
     bool transitioning = (work_env != target_work) || (input_env != target_input) || finish_active;
     bool motion_needed = transitioning
-        || (work_env > 0.002f && !is_static_anim(state.anim_work))
-        || (input_env > 0.002f && !is_static_anim(state.anim_input));
+        || (work_env > 0.002f && !is_static_anim(state.layers[LAYER_WORK].anim))
+        || (input_env > 0.002f && !is_static_anim(state.layers[LAYER_INPUT].anim));
 
     if (motion_needed) {
       float speed_boost = lerpf(1.0f, 1.32f, smooth_depth);
-      phase += dt * 1.85f * state.speed * speed_boost;
-      if (phase > 6283.1853f) phase -= 6283.1853f;
+      for (int i = 0; i < N_LAYERS; ++i) {
+        phase[i] += dt * 1.85f * state.layers[i].speed * (i == LAYER_WORK ? speed_boost : 1.0f);
+        if (phase[i] > 6283.1853f) phase[i] -= 6283.1853f;
+      }
     }
 
     struct pollfd pfds[MAX_SURFACES * (1 + MAX_CLIENTS)];
@@ -1705,7 +1817,13 @@ int main(int argc, char **argv) {
       if (!need_render) continue;
 
       if (any_visible || sf->outline_only) {
-        render_surface(sf, sf->bufs[chosen_buf].ptr, &state, phase, work_env, smooth_depth, input_env, finish_env, finish_age);
+        const Frame fr = {
+          .phase = { phase[0], phase[1], phase[2] },
+          .env = { work_env, input_env, finish_env },
+          .depth = smooth_depth,
+          .finish_age = finish_age,
+        };
+        render_surface(sf, sf->bufs[chosen_buf].ptr, &state, &fr);
       } else {
         clear_surface_buf(sf, sf->bufs[chosen_buf].ptr);
       }

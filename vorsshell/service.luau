@@ -12,6 +12,7 @@
 --      Clipboard Auto-Clear, Bluetooth-on-sleep, and Shelf persistence.
 
 local common = require("./lib/common.luau")
+local S = require("./lib/settings.luau")
 
 local pluginDir = noctalia.pluginDir() or "."
 local dataDir = noctalia.pluginDataDir() or "/tmp/vorsshell"
@@ -34,22 +35,23 @@ local lastFullPollMs = 0
 local lastFastPollMs = 0
 
 local baselined = false
+local agentsWereEnabled = true
 local notifiedKeys: { [string]: boolean } = {}
 local pulseSeq = 0
+local eventSeq = noctalia.nowMs() -- not 0: the shared state remembers the last one across restarts
 
 local demoWorkingCount: number? = nil
 local demoWorkingFamilies: { string }? = nil
 local demoInputItem: { [string]: any }? = nil
 local previewAnimWork: string? = nil
 local previewColorMode: string? = nil
-local menuGlowOverride: boolean? = nil
-local panelGlowOverride: boolean? = nil
 
 local liveData: { [string]: any } = { count = 0, effectiveCount = 0, items = {}, updatedAt = 0, demo = false }
 local inputData: { [string]: any } = { count = 0, effectiveCount = 0, items = {}, demo = false }
 local usageData: { [string]: any }? = nil
 local activeFinish: { [string]: any }? = nil
 local pillEvent: { [string]: any }? = nil
+local lastPulse: { [string]: any }? = nil -- what the light shows until its fade-out is over
 local pillEventsRunning = false
 
 local lastClipboardSeen = ""
@@ -68,9 +70,6 @@ local fanManualOverrides: { [string]: number } = {}
 local fanStatus: { [string]: any } = { available = false, profile = "auto", channels = {}, message = "Idle (BIOS Auto)" }
 local fanPidPath = dataDir .. "/fanctl.pid"
 
-local gamingPrefsPath = dataDir .. "/gaming-prefs.json"
-local gamingOverrides: { [string]: any } = {}
-local lastPluginGamingCfg: { [string]: any } = {}
 local gamingActive = false
 local gamingBusy = false
 local gamingState: { [string]: any } = {}
@@ -123,15 +122,20 @@ local shelfIdSeq = 0
 local SHELF_MAX_ITEMS = 100 -- keep equal to MAX_ITEMS in scripts/shelf-sync
 local SHELF_TOMB_TTL_MS = 7 * 24 * 3600 * 1000
 
-local DEMO_FAMILIES_ORDER = { "antigravity", "claude", "codex", "opencode", "copilot", "default" }
-local DEMO_WHO_NAMES = {
-  antigravity = "Antigravity",
-  claude = "Claude Code",
-  codex = "Codex",
-  opencode = "OpenCode",
-  copilot = "Copilot",
-  default = "Agent",
-}
+-- The i-th preview agent: from the families the user asked for, else one of each.
+local function demoAgent(i: number): { [string]: any }
+  local fams = demoWorkingFamilies
+  if type(fams) == "table" and #fams > 0 then
+    local fam = fams[((i - 1) % #fams) + 1]
+    for _, a in ipairs(common.DEMO_AGENTS) do
+      if a.family == fam then
+        return a
+      end
+    end
+    return { family = fam, who = fam, project = "Preview", title = "Preview" }
+  end
+  return common.DEMO_AGENTS[((i - 1) % #common.DEMO_AGENTS) + 1]
+end
 
 -- ── Config helpers ───────────────────────────────────────────────────────────
 
@@ -151,67 +155,41 @@ end
 
 local function readCfg()
   return {
-    agentsEnabled = noctalia.getConfig("agents_enabled") ~= false,
-    trackT3Code = noctalia.getConfig("track_t3code") ~= false,
-    fastPollMs = common.clamp(tonumber(noctalia.getConfig("fast_poll_ms")) or 2000, 1000, 15000),
-    usagePollMs = common.clamp(tonumber(noctalia.getConfig("usage_poll_minutes")) or 5, 1, 60) * 60000,
-    finishMinSec = common.clamp(tonumber(noctalia.getConfig("finish_min_seconds")) or 15, 0, 600),
-    finishDisplaySec = common.clamp(tonumber(noctalia.getConfig("finish_display_seconds")) or 9, 3, 30),
-    notifyOnFinish = noctalia.getConfig("notify_on_finish") == true,
-    animWorking = tostring(noctalia.getConfig("anim_working") or "wave_around"),
-    animNeedsInput = tostring(noctalia.getConfig("anim_needs_input") or "pulse"),
-    animFinish = tostring(noctalia.getConfig("anim_finish") or "pulse"),
-    colorMode = tostring(noctalia.getConfig("color_mode") or "smooth_gradient"),
-    colorAntigravity = common.normalizeHex(noctalia.getConfig("color_antigravity"), "#4285F4"),
-    colorClaude = common.normalizeHex(noctalia.getConfig("color_claude"), "#D97757"),
-    colorCodex = common.normalizeHex(noctalia.getConfig("color_codex"), "#10A37F"),
-    colorOpencode = common.normalizeHex(noctalia.getConfig("color_opencode"), "#06B6D4"),
-    colorCopilot = common.normalizeHex(noctalia.getConfig("color_copilot"), "#A855F7"),
-    colorDefault = common.normalizeHex(noctalia.getConfig("color_default_agent"), "#0A84FF"),
-    colorNeedsInput = common.normalizeHex(noctalia.getConfig("color_needs_input"), "#FF9F0A"),
-    colorFinish = common.normalizeHex(noctalia.getConfig("color_finish"), "#30D158"),
-    notifPill = noctalia.getConfig("notif_pill_enabled") ~= false,
-    notifShowText = noctalia.getConfig("notif_pill_show_text") ~= false,
-    notifSec = common.clamp(tonumber(noctalia.getConfig("notif_pill_seconds")) or 6, 3, 30),
-    notifIgnoreApps = splitCsv(noctalia.getConfig("notif_ignore_apps")),
-    animNotification = tostring(noctalia.getConfig("anim_notification") or "stretch"),
-    colorNotification = common.normalizeHex(noctalia.getConfig("color_notification"), "#0A84FF"),
-    connPill = noctalia.getConfig("conn_pill_enabled") ~= false,
-    connNetwork = noctalia.getConfig("conn_pill_network") ~= false,
-    connBluetooth = noctalia.getConfig("conn_pill_bluetooth") ~= false,
-    connSec = common.clamp(tonumber(noctalia.getConfig("conn_pill_seconds")) or 4, 3, 30),
-    animConnection = tostring(noctalia.getConfig("anim_connection") or "pulse"),
-    colorConnection = common.normalizeHex(noctalia.getConfig("color_connection"), "#06B6D4"),
-    waveIntensity = common.clamp(tonumber(noctalia.getConfig("wave_intensity")) or 100, 30, 150) / 100.0,
-    waveSpeed = common.clamp(tonumber(noctalia.getConfig("wave_speed")) or 1.0, 0.4, 2.5),
-    agentPopupEnabled = noctalia.getConfig("agent_popup_enabled") ~= false,
-    menuGlow = noctalia.getConfig("menu_glow") ~= false,
-    panelGlow = noctalia.getConfig("panel_glow") ~= false,
-    extraClaudeHomes = splitCsv(noctalia.getConfig("extra_claude_homes")),
-    extraCodexHomes = splitCsv(noctalia.getConfig("extra_codex_homes")),
-    fanEnabled = noctalia.getConfig("fan_control_enabled") ~= false,
-    fanProfileDefault = tostring(noctalia.getConfig("fan_profile") or "auto"),
-    fanCritCpu = common.clamp(tonumber(noctalia.getConfig("fan_crit_cpu")) or 85, 65, 100),
-    fanCritGpu = common.clamp(tonumber(noctalia.getConfig("fan_crit_gpu")) or 90, 70, 105),
-    fanPkexec = noctalia.getConfig("fan_pkexec_fallback") ~= false,
-    autoCleanUrl = noctalia.getConfig("auto_clean_url") == true,
-    clipClearSec = common.clamp(tonumber(noctalia.getConfig("clipboard_autoclear_seconds")) or 0, 0, 600),
-    btSleepOff = noctalia.getConfig("bluetooth_sleep_off") == true,
-    gamingFanProfile = tostring(if noctalia.getConfig("gaming_fan_profile") ~= nil then noctalia.getConfig("gaming_fan_profile") else "performance"),
-    gamingDocker = tostring(if noctalia.getConfig("gaming_docker") ~= nil then noctalia.getConfig("gaming_docker") else "containers"),
-    gamingStopAnimations = noctalia.getConfig("gaming_stop_animations") ~= false,
-    gamingDisableBlur = noctalia.getConfig("gaming_disable_blur") ~= false,
-    gamingDnd = noctalia.getConfig("gaming_dnd") ~= false,
-    gamingKeepAwake = noctalia.getConfig("gaming_keep_awake") ~= false,
-    gamingHideWidgets = noctalia.getConfig("gaming_hide_widgets") == true,
-    gamingGpuRgbOff = noctalia.getConfig("gaming_gpu_rgb_off") == true,
-    gamingCpuGovernor = tostring(noctalia.getConfig("gaming_cpu_governor") or "unchanged"),
-    gamingPowerProfile = tostring(noctalia.getConfig("gaming_power_profile") or "unchanged"),
-    gamingStopServices = tostring(noctalia.getConfig("gaming_stop_services") or ""),
-    gamingCloseApps = tostring(noctalia.getConfig("gaming_close_apps") or ""),
-    gamingOnEnableCmd = tostring(noctalia.getConfig("gaming_on_enable_cmd") or ""),
-    gamingOnDisableCmd = tostring(noctalia.getConfig("gaming_on_disable_cmd") or ""),
+    agentsEnabled = S.get("agents_enabled"),
+    trackT3Code = S.get("track_t3code"),
+    fastPollMs = S.get("fast_poll_ms"),
+    usagePollMs = S.get("usage_poll_minutes") * 60000,
+    finishMinSec = S.get("finish_min_seconds"),
+    notifyOnFinish = S.get("notify_on_finish"),
+    colorAntigravity = S.get("color_antigravity"),
+    colorClaude = S.get("color_claude"),
+    colorCodex = S.get("color_codex"),
+    colorOpencode = S.get("color_opencode"),
+    colorCopilot = S.get("color_copilot"),
+    colorDefault = S.get("color_default_agent"),
+    colorNeedsInput = S.get("color_input"),
+    notifPill = S.get("notif_pill_enabled"),
+    notifIgnoreApps = splitCsv(S.get("notif_ignore_apps")),
+    connPill = S.get("conn_pill_enabled"),
+    connNetwork = S.get("conn_pill_network"),
+    connBluetooth = S.get("conn_pill_bluetooth"),
+    extraClaudeHomes = splitCsv(S.get("extra_claude_homes")),
+    extraCodexHomes = splitCsv(S.get("extra_codex_homes")),
+    fanEnabled = S.get("fan_control_enabled"),
+    fanProfileDefault = S.get("fan_profile"),
+    fanCritCpu = S.get("fan_crit_cpu"),
+    fanCritGpu = S.get("fan_crit_gpu"),
+    fanPkexec = S.get("fan_pkexec_fallback"),
+    autoCleanUrl = S.get("auto_clean_url"),
+    clipClearSec = S.get("clipboard_autoclear_seconds"),
+    btSleepOff = S.get("bluetooth_sleep_off"),
   }
+end
+
+-- How long a one-off message stays. 0 seconds means until it is clicked; a day is close enough.
+local function messageSeconds(event: string): number
+  local sec = S.get("seconds_" .. event)
+  return if sec == 0 then 86400 else math.max(2, sec)
 end
 
 local function familyHex(cfg: { [string]: any }, family: any, who: any): string
@@ -234,10 +212,9 @@ end
 local function collectActiveColors(cfg: { [string]: any }): { string }
   local cols = {}
   if demoWorkingCount ~= nil and demoWorkingCount > 0 then
-    local fams = demoWorkingFamilies
     for i = 1, math.min(8, demoWorkingCount) do
-      local fam = if type(fams) == "table" and #fams > 0 then fams[((i - 1) % #fams) + 1] else DEMO_FAMILIES_ORDER[((i - 1) % #DEMO_FAMILIES_ORDER) + 1]
-      table.insert(cols, familyHex(cfg, fam, fam))
+      local agent = demoAgent(i)
+      table.insert(cols, familyHex(cfg, agent.family, agent.who))
     end
   else
     for _, item in ipairs(liveData.items or {}) do
@@ -255,47 +232,55 @@ end
 
 -- ── Wave companion sync ──────────────────────────────────────────────────────
 
+-- One event's light: animation, strength and speed, as `pill_wave.c` reads them.
+local function layerToken(event: string, anim: string?): string
+  return string.format("%d:%.3f:%.3f", common.ANIM_INDEX[anim or S.get("anim_" .. event)], S.get("strength_" .. event) / 100, S.get("speed_" .. event))
+end
+
 local function writeWaveState()
   local cfg = readCfg()
   local effectiveCount = if demoWorkingCount ~= nil then demoWorkingCount else (liveData.count or 0)
   local effectiveInput = if demoInputItem ~= nil then 1 else (inputData.count or 0)
-  local dark = if noctalia.isDarkMode() then 1 else 0
 
-  local effAnimWork = previewAnimWork or cfg.animWorking
-  local effColorMode = previewColorMode or cfg.colorMode
-
-  local aw = common.ANIM_INDEX[effAnimWork] or 0
-  local ai = common.ANIM_INDEX[cfg.animNeedsInput] or 1
-  -- One pulse, shared: an agent finishing wins over a notification or connection event.
-  local pulse = if activeFinish == nil and pillEvent ~= nil
-    then pillEvent
-    else { anim = cfg.animFinish, color = cfg.colorFinish, seconds = cfg.finishDisplaySec }
-  local af = common.ANIM_INDEX[pulse.anim] or 1
-  local cm = common.COLOR_MODE_INDEX[effColorMode] or 5
+  -- One pulse, shared: an agent finishing wins over a notification or connection event. After it
+  -- ended, 0 seconds lets the light fade out in the color it had.
+  local pulse = { event = "finish", seconds = 0 }
+  if activeFinish ~= nil then
+    pulse = { event = "finish", seconds = messageSeconds("finish") }
+    lastPulse = pulse
+  elseif pillEvent ~= nil then
+    pulse = { event = pillEvent.kind, seconds = pillEvent.seconds }
+    lastPulse = pulse
+  elseif lastPulse ~= nil then
+    pulse = { event = lastPulse.event, seconds = 0 }
+  end
+  local effColorMode = previewColorMode or S.get("color_mode")
 
   local colors = collectActiveColors(cfg)
+  local light = S.PALETTES[S.get("color_source")] or colors
   local hexParts = {}
-  for _, hx in ipairs(colors) do
+  for _, hx in ipairs(light) do
     table.insert(hexParts, common.stripHash(hx))
   end
 
   local line = string.format(
-    "%d %d %d %.2f %.3f %.3f %d %d %d %d %d %s %s %d %s\n",
+    "%d %d %d %.2f %.3f %.3f %d %s %s %s %d %s %s %d %s %d\n",
     effectiveCount,
     effectiveInput,
     pulseSeq,
     pulse.seconds,
-    cfg.waveIntensity,
-    cfg.waveSpeed,
-    dark,
-    aw,
-    ai,
-    af,
-    cm,
+    S.get("strength_working") / 100,
+    S.get("speed_working"),
+    if noctalia.isDarkMode() then 1 else 0,
+    layerToken("working", previewAnimWork),
+    layerToken("input"),
+    layerToken(pulse.event),
+    common.COLOR_MODE_INDEX[effColorMode],
     common.stripHash(cfg.colorNeedsInput),
-    common.stripHash(pulse.color),
+    common.stripHash(S.get("color_" .. pulse.event)),
     #hexParts,
-    table.concat(hexParts, " ")
+    table.concat(hexParts, " "),
+    tonumber(noctalia.state.get("pill_width")) or 0
   )
 
   local tmp = waveStatePath .. ".tmp"
@@ -308,24 +293,8 @@ local function writeWaveState()
   noctalia.state.set("agent_visuals", {
     colors = colors,
     needsInputColor = cfg.colorNeedsInput,
-    finishColor = cfg.colorFinish,
-    animWorking = effAnimWork,
-    animNeedsInput = cfg.animNeedsInput,
-    animFinish = cfg.animFinish,
-    colorMode = effColorMode,
-    agentPopupEnabled = cfg.agentPopupEnabled,
-    menuGlow = if menuGlowOverride ~= nil then menuGlowOverride else cfg.menuGlow,
-    panelGlow = if panelGlowOverride ~= nil then panelGlowOverride else cfg.panelGlow,
-    previewAnim = previewAnimWork ~= nil,
-    previewColorMode = previewColorMode ~= nil,
-    palette = {
-      antigravity = cfg.colorAntigravity,
-      claude = cfg.colorClaude,
-      codex = cfg.colorCodex,
-      opencode = cfg.colorOpencode,
-      copilot = cfg.colorCopilot,
-      default = cfg.colorDefault,
-    },
+    finishColor = S.get("color_finish"),
+    lightColor = light[1],
   })
 end
 
@@ -342,25 +311,15 @@ local function ensureWaveCompanion()
   local radiusScale = tonumber(noctalia.getSetting("shell.corner_radius_scale")) or 1.0
   local panelRadius = common.clamp(math.floor(12 * radiusScale + 0.5), 0, 32)
   local ccW, ccH = common.controlCenterSize()
-  local script = pluginDir .. "/scripts/pill-wave.py"
-  local cmd = string.format(
-    "python3 -I %q %q %q %q %d %d %d %q %d %d %d %q %d %d %d",
-    script,
-    waveSockPath,
-    waveStatePath,
-    menuWaveSockPath,
-    360,
-    360,
-    panelRadius,
-    hubWaveSockPath,
-    680,
-    580,
-    panelRadius,
-    ccWaveSockPath,
-    ccW,
-    ccH,
-    panelRadius
-  )
+  -- One outline per panel size: socket, width, height, corner radius.
+  local surfaces = { { menuWaveSockPath, 360, 360 }, { hubWaveSockPath, 680, 580 }, { ccWaveSockPath, ccW, ccH } }
+  for _, p in ipairs(common.MESSAGE_PANELS) do
+    table.insert(surfaces, { dataDir .. "/" .. p.id .. "-wave.sock", common.MESSAGE_W, p.h })
+  end
+  local cmd = string.format("python3 -I %q %q %q", pluginDir .. "/scripts/pill-wave.py", waveSockPath, waveStatePath)
+  for _, sf in ipairs(surfaces) do
+    cmd ..= string.format(" %q %d %d %d", sf[1], sf[2], sf[3], panelRadius)
+  end
   noctalia.runStream(cmd, function(line)
     if line == "ready" then
       noctalia.state.set("wave_socket", waveSockPath)
@@ -388,6 +347,7 @@ local function triggerFinishPulse(info: { [string]: any })
     shortMsg = string.format("%s stopped · %s", common.truncate(subject, 20), durStr)
   end
 
+  local seconds = messageSeconds("finish")
   activeFinish = {
     seq = pulseSeq,
     key = tostring(info.key or ("pulse-" .. tostring(pulseSeq))),
@@ -398,8 +358,11 @@ local function triggerFinishPulse(info: { [string]: any })
     tokens = tonumber(info.tokens) or 0,
     completed = info.completed ~= false,
     message = shortMsg,
+    family = info.family,
+    color = familyHex(cfg, info.family, who),
     startedAtMs = now,
-    expiresAtMs = now + cfg.finishDisplaySec * 1000,
+    sticky = S.get("seconds_finish") == 0,
+    expiresAtMs = now + seconds * 1000,
   }
   noctalia.state.set("agent_finish", activeFinish)
   writeWaveState()
@@ -416,12 +379,7 @@ end
 
 function onAgentNotifyAction(actionId, _ctx)
   if actionId == "open" then
-    local extraId = common.mountedExtraTabId()
-    if extraId ~= nil then
-      noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
-    else
-      noctalia.togglePanel("msereda07/vorsshell:hub")
-    end
+    common.openHub("agents")
   end
 end
 
@@ -475,6 +433,11 @@ end
 local function setPillEvent(ev: { [string]: any }?)
   pillEvent = ev
   if ev ~= nil then
+    eventSeq += 1
+    ev.seq = eventSeq
+    ev.seconds = messageSeconds(ev.kind)
+    ev.sticky = S.get("seconds_" .. ev.kind) == 0
+    ev.color = S.get("color_" .. ev.kind)
     ev.expiresAtMs = noctalia.nowMs() + ev.seconds * 1000
     if activeFinish == nil then
       pulseSeq += 1
@@ -494,17 +457,14 @@ local function handlePillEvent(ev: { [string]: any })
         return
       end
     end
-    local message = if app ~= "" then app else "Notification"
-    if cfg.notifShowText then
-      message = if body ~= "" then (title .. ": " .. body) else title
-    end
     setPillEvent({
       kind = "notification",
       glyph = "bell",
-      message = common.truncate(message, 38),
-      color = cfg.colorNotification,
-      anim = cfg.animNotification,
-      seconds = cfg.notifSec,
+      app = if app ~= "" then app else "Notification",
+      title = title,
+      body = body,
+      message = common.truncate(if body ~= "" then (title .. ": " .. body) else title, 80),
+      full = S.get("full_message") and (body ~= "" or common.len(title) > 34),
     })
   elseif ev.t == "conn" and cfg.connPill then
     local allowed = if ev.kind == "bluetooth" then cfg.connBluetooth else cfg.connNetwork
@@ -518,9 +478,6 @@ local function handlePillEvent(ev: { [string]: any })
       glyph = glyph,
       up = ev.up == true,
       message = common.truncate(name, 24),
-      color = cfg.colorConnection,
-      anim = cfg.animConnection,
-      seconds = cfg.connSec,
     })
   end
 end
@@ -573,16 +530,16 @@ local function publishLiveAndInput(cfg: { [string]: any })
   local displayItems = liveData.items or {}
   if demoWorkingCount ~= nil and demoWorkingCount > 0 then
     displayItems = {}
-    local fams = demoWorkingFamilies
     for i = 1, demoWorkingCount do
-      local fam = if type(fams) == "table" and #fams > 0 then fams[((i - 1) % #fams) + 1] else DEMO_FAMILIES_ORDER[((i - 1) % #DEMO_FAMILIES_ORDER) + 1]
+      local agent = demoAgent(i)
       table.insert(displayItems, {
         session = "demo-" .. tostring(i),
-        family = fam,
-        who = DEMO_WHO_NAMES[fam] or fam,
-        project = "Preview #" .. tostring(i),
-        title = "Simulated agent session",
-        color = familyHex(cfg, fam, fam),
+        family = agent.family,
+        who = agent.who,
+        project = agent.project,
+        title = agent.title,
+        start = noctalia.nowMs() / 1000 - 60 * i,
+        color = familyHex(cfg, agent.family, agent.who),
       })
     end
   else
@@ -657,6 +614,7 @@ local function processAgentPayload(d: { [string]: any }, isFull: boolean)
             who = f.who or "Agent",
             project = f.project or "",
             title = f.title or "",
+            family = f.family or f.src,
             duration = dur,
             tokens = tonumber(f.tokens) or 0,
             completed = f.completed ~= false,
@@ -1237,15 +1195,7 @@ end
 
 function onShelfNotifyAction(actionId, _ctx)
   if actionId == "open_shelf" then
-    local prev = noctalia.state.get("hub_requested_tab")
-    local seq = (if type(prev) == "table" and type(prev.seq) == "number" then prev.seq else 0) + 1
-    noctalia.state.set("hub_requested_tab", { seq = seq, tab = "shelf" })
-    local extraId = common.mountedExtraTabId()
-    if extraId ~= nil then
-      noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
-    else
-      noctalia.togglePanel("msereda07/vorsshell:hub")
-    end
+    common.openHub("shelf")
   end
 end
 
@@ -1501,71 +1451,23 @@ end
 
 -- ── Gaming Mode controller (scripts/sys-gaming + fan profile + keep-awake) ───
 
-local GAMING_PREF_KEYS = {
-  "fanProfile",
-  "docker",
-  "stopAnimations",
-  "disableBlur",
-  "dnd",
-  "keepAwake",
-  "hideDesktopWidgets",
-  "gpuRgbOff",
-  "cpuGovernor",
-  "powerProfile",
-  "stopServices",
-  "closeApps",
-  "onEnableCmd",
-  "onDisableCmd",
-}
-
-local function pluginGamingPrefs(cfg: { [string]: any }): { [string]: any }
+local function gamingPrefs(): { [string]: any }
   return {
-    fanProfile = cfg.gamingFanProfile,
-    docker = cfg.gamingDocker,
-    stopAnimations = cfg.gamingStopAnimations,
-    disableBlur = cfg.gamingDisableBlur,
-    dnd = cfg.gamingDnd,
-    keepAwake = cfg.gamingKeepAwake,
-    hideDesktopWidgets = cfg.gamingHideWidgets,
-    gpuRgbOff = cfg.gamingGpuRgbOff,
-    cpuGovernor = cfg.gamingCpuGovernor,
-    powerProfile = cfg.gamingPowerProfile,
-    stopServices = cfg.gamingStopServices,
-    closeApps = cfg.gamingCloseApps,
-    onEnableCmd = cfg.gamingOnEnableCmd,
-    onDisableCmd = cfg.gamingOnDisableCmd,
+    fanProfile = S.get("gaming_fan_profile"),
+    docker = S.get("gaming_docker"),
+    stopAnimations = S.get("gaming_stop_animations"),
+    disableBlur = S.get("gaming_disable_blur"),
+    dnd = S.get("gaming_dnd"),
+    keepAwake = S.get("gaming_keep_awake"),
+    hideDesktopWidgets = S.get("gaming_hide_widgets"),
+    gpuRgbOff = S.get("gaming_gpu_rgb_off"),
+    cpuGovernor = S.get("gaming_cpu_governor"),
+    powerProfile = S.get("gaming_power_profile"),
+    stopServices = S.get("gaming_stop_services"),
+    closeApps = S.get("gaming_close_apps"),
+    onEnableCmd = S.get("gaming_on_enable_cmd"),
+    onDisableCmd = S.get("gaming_on_disable_cmd"),
   }
-end
-
-local function effectiveGamingPrefs(cfg: { [string]: any }?): { [string]: any }
-  local base = pluginGamingPrefs(cfg or readCfg())
-  local out = {}
-  for _, k in ipairs(GAMING_PREF_KEYS) do
-    if gamingOverrides[k] ~= nil then
-      out[k] = gamingOverrides[k]
-    else
-      out[k] = base[k]
-    end
-  end
-  return out
-end
-
-local function loadGamingPrefs()
-  lastPluginGamingCfg = pluginGamingPrefs(readCfg())
-  local raw = noctalia.readFile(gamingPrefsPath)
-  if raw ~= nil and raw ~= "" then
-    local decoded = noctalia.json.decode(raw)
-    if type(decoded) == "table" then
-      gamingOverrides = decoded
-    end
-  end
-end
-
-local function saveGamingPrefs()
-  local encoded = noctalia.json.encode(gamingOverrides)
-  if encoded ~= nil then
-    noctalia.writeFile(gamingPrefsPath, encoded)
-  end
 end
 
 local function publishGamingStatus()
@@ -1577,7 +1479,6 @@ local function publishGamingStatus()
     error = gamingError,
     caps = gamingCaps,
     state = gamingState,
-    prefs = effectiveGamingPrefs(),
   })
 end
 
@@ -1723,7 +1624,7 @@ local function gamingEnter()
     return
   end
   local cfg = readCfg()
-  local eff = effectiveGamingPrefs(cfg)
+  local eff = gamingPrefs()
 
   gamingBusy = true
   gamingError = ""
@@ -1832,7 +1733,7 @@ local function gamingLeave()
   if gamingBusy or not gamingActive then
     return
   end
-  local eff = effectiveGamingPrefs()
+  local eff = gamingPrefs()
   local cachedSvc = if type(gamingState.service) == "table" then gamingState.service else {}
   gamingBusy = true
   gamingError = ""
@@ -1871,7 +1772,16 @@ end
 
 -- ── Command handler (shared by state channel + IPC) ──────────────────────────
 
-local function handleCommand(action: string, args: { [string]: any })
+local TRY_ACTIONS = {
+  working = { "demo_working", { count = 3 } },
+  input = { "demo_input", { active = true } },
+  finish = { "test_done", {} },
+  notification = { "test_notification", {} },
+  connection = { "test_connection", {} },
+}
+
+local handleCommand
+handleCommand = function(action: string, args: { [string]: any })
   local cfg = readCfg()
   if action == "refresh_agents" then
     pollAgentsFast()
@@ -1880,9 +1790,10 @@ local function handleCommand(action: string, args: { [string]: any })
     local customMsg = args.message
     triggerFinishPulse({
       key = "test-" .. tostring(noctalia.nowMs()),
-      who = tostring(args.who or "Antigravity"),
-      project = if type(customMsg) == "string" and customMsg ~= "" then customMsg else "VorsShell",
-      title = "Task completed",
+      who = tostring(args.who or "Claude Code"),
+      family = "claude",
+      project = if type(customMsg) == "string" and customMsg ~= "" then customMsg else "shop",
+      title = "Fix the login page",
       duration = tonumber(args.duration) or 134,
       tokens = 428000,
       completed = true,
@@ -1909,10 +1820,10 @@ local function handleCommand(action: string, args: { [string]: any })
     if on then
       demoInputItem = {
         session = "demo-input",
-        family = "antigravity",
-        who = tostring(args.who or "Antigravity"),
-        project = tostring(args.project or "VorsShell"),
-        title = tostring(args.title or "Preview question"),
+        family = "claude",
+        who = tostring(args.who or "Claude Code"),
+        project = tostring(args.project or "shop"),
+        title = tostring(args.title or "Fix the login page"),
         color = cfg.colorNeedsInput,
         requestId = "demo-" .. tostring(noctalia.nowMs()),
         answerable = true,
@@ -1938,9 +1849,27 @@ local function handleCommand(action: string, args: { [string]: any })
   elseif action == "dismiss_event" then
     setPillEvent(nil)
   elseif action == "test_notification" then
-    handlePillEvent({ t = "notify", app = "VorsShell", title = "VorsShell", body = "Test notification" })
+    handlePillEvent({
+      t = "notify",
+      app = "Messages",
+      title = "Alex",
+      body = "Are we still on for lunch tomorrow? I booked a table for half past twelve, and the others will come a bit later.",
+    })
   elseif action == "test_connection" then
     handlePillEvent({ t = "conn", kind = "bluetooth", name = "Headphones", up = args.up ~= false })
+  elseif action == "try_event" then
+    -- From the Settings tab: wait until its panel is closed, so the real pill shows the event.
+    noctalia.runAsync({ "sleep", "0.8" }, function()
+      local demo = TRY_ACTIONS[args.event]
+      if demo ~= nil then
+        handleCommand(demo[1], demo[2])
+        if args.event == "working" or args.event == "input" then
+          noctalia.runAsync({ "sleep", "8" }, function()
+            handleCommand("clear_previews", {})
+          end, 10000)
+        end
+      end
+    end, 3000)
   elseif action == "preview_anim" then
     local v = tostring(args.anim or "")
     if v == "" or v == "clear" or common.ANIM_INDEX[v] == nil then
@@ -1957,30 +1886,19 @@ local function handleCommand(action: string, args: { [string]: any })
       previewColorMode = v
     end
     writeWaveState()
-  elseif action == "set_menu_glow" then
+  elseif action == "set_menu_glow" or action == "set_panel_glow" then
+    local key = string.sub(action, 5)
     if args.enabled == nil then
-      local cur = if menuGlowOverride ~= nil then menuGlowOverride else cfg.menuGlow
-      menuGlowOverride = not cur
+      S.set(key, not S.get(key))
     else
-      menuGlowOverride = args.enabled == true
+      S.set(key, args.enabled == true)
     end
-    writeWaveState()
-  elseif action == "set_panel_glow" then
-    if args.enabled == nil then
-      local cur = if panelGlowOverride ~= nil then panelGlowOverride else cfg.panelGlow
-      panelGlowOverride = not cur
-    else
-      panelGlowOverride = args.enabled == true
-    end
-    writeWaveState()
   elseif action == "clear_previews" then
     demoWorkingCount = nil
     demoWorkingFamilies = nil
     demoInputItem = nil
     previewAnimWork = nil
     previewColorMode = nil
-    menuGlowOverride = nil
-    panelGlowOverride = nil
     dismissFinishPulse()
     publishLiveAndInput(cfg)
     writeWaveState()
@@ -2033,17 +1951,6 @@ local function handleCommand(action: string, args: { [string]: any })
     gamingLeave()
   elseif action == "gaming_refresh" then
     refreshGamingStatus()
-  elseif action == "gaming_set_pref" then
-    local k = tostring(args.key or "")
-    if k ~= "" then
-      gamingOverrides[k] = args.value
-      saveGamingPrefs()
-      publishGamingStatus()
-    end
-  elseif action == "gaming_reset_prefs" then
-    gamingOverrides = {}
-    saveGamingPrefs()
-    publishGamingStatus()
   elseif action == "shelf_add" then
     shelfAdd(args.value, args.kind)
   elseif action == "shelf_add_clipboard" then
@@ -2202,24 +2109,15 @@ function update()
   tickClipboard(now)
 end
 
-function onConfigChanged()
+local function applySettings()
   local cfg = readCfg()
-  previewAnimWork = nil
-  previewColorMode = nil
-  menuGlowOverride = nil
-  panelGlowOverride = nil
-  local newPluginGaming = pluginGamingPrefs(cfg)
-  local ovChanged = false
-  for _, k in ipairs(GAMING_PREF_KEYS) do
-    if newPluginGaming[k] ~= lastPluginGamingCfg[k] and gamingOverrides[k] ~= nil then
-      gamingOverrides[k] = nil
-      ovChanged = true
-    end
+  if not cfg.agentsEnabled then
+    liveData = { count = 0, items = {}, updatedAt = 0 }
+    inputData = { count = 0, items = {} }
+  elseif not agentsWereEnabled then
+    pollAgentsFast()
   end
-  lastPluginGamingCfg = newPluginGaming
-  if ovChanged then
-    saveGamingPrefs()
-  end
+  agentsWereEnabled = cfg.agentsEnabled
   publishGamingStatus()
   publishLiveAndInput(cfg)
   writeWaveState()
@@ -2227,9 +2125,12 @@ function onConfigChanged()
   if cfg.fanProfileDefault ~= fanProfile and fanProfile == "auto" and cfg.fanProfileDefault ~= "auto" then
     applyFanProfile(cfg.fanProfileDefault, false)
   end
-  if cfg.agentsEnabled then
-    pollAgentsFast()
-  end
+end
+S.onChange(applySettings)
+noctalia.state.watch("pill_width", writeWaveState)
+
+function onConfigChanged()
+  applySettings()
 end
 
 function onSuspend()
@@ -2347,9 +2248,7 @@ function onIpc(event, payload)
   elseif event == "hub-tab" then
     local tab = noctalia.string.trim(tostring(payload or ""))
     if tab ~= "" then
-      local prev = noctalia.state.get("hub_requested_tab")
-      local seq = (if type(prev) == "table" and type(prev.seq) == "number" then prev.seq else 0) + 1
-      noctalia.state.set("hub_requested_tab", { seq = seq, tab = tab })
+      common.requestHubTab(tab)
     end
   end
 end
@@ -2366,16 +2265,17 @@ end
 
 -- ── Boot ─────────────────────────────────────────────────────────────────────
 
+S.load(true)
 noctalia.setUpdateInterval(1000)
 loadShelfPrefs()
 loadShelf()
 publishShelfOverlay()
 configureShelfStripLayer()
 ensureShelfSyncDaemon()
-loadGamingPrefs()
 publishKeepAwake()
 publishGamingStatus()
 local bootCfg = readCfg()
+agentsWereEnabled = bootCfg.agentsEnabled
 publishLiveAndInput(bootCfg)
 noctalia.state.set("pill_event", nil)
 ensureWaveCompanion()

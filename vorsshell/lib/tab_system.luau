@@ -3,6 +3,7 @@
 -- NVIDIA GPU Tuning & OpenRGB Lighting (sys-gcc), and Monitor DDC/CI.
 
 local common = require("./common.luau")
+local S = require("./settings.luau")
 local ui_h = require("./ui_helpers.luau")
 
 local M = {}
@@ -59,7 +60,7 @@ function M.create(onRedraw: () -> ())
   end)
 
   local function refreshGpu()
-    if noctalia.getConfig("gpu_control_enabled") == false then
+    if not S.get("gpu_control_enabled") then
       return
     end
     noctalia.runAsync({ "python3", "-I", sysGcc, "gpu" }, function(res)
@@ -98,7 +99,7 @@ function M.create(onRedraw: () -> ())
   end
 
   local function refreshDdc()
-    if noctalia.getConfig("ddc_control_enabled") == false or state.ddcBusy then
+    if not S.get("ddc_control_enabled") or state.ddcBusy then
       return
     end
     state.ddcBusy = true
@@ -149,7 +150,7 @@ function M.create(onRedraw: () -> ())
   function api.build()
     local sections = {}
     -- ── Fan Control Card ──
-    if noctalia.getConfig("fan_control_enabled") ~= false then
+    if S.get("fan_control_enabled") then
       local fanChildren = {}
       local curProf = tostring(state.fan.profile or "auto")
       table.insert(fanChildren, ui.segmented({
@@ -252,7 +253,7 @@ function M.create(onRedraw: () -> ())
     end
 
     -- ── NVIDIA GPU Tuning & OpenRGB Lighting Card ──
-    if noctalia.getConfig("gpu_control_enabled") ~= false then
+    if S.get("gpu_control_enabled") then
       if type(state.gpu) == "table" then
         local g = state.gpu
         local pwr = if type(g.power) == "table" then g.power else {}
@@ -419,7 +420,7 @@ function M.create(onRedraw: () -> ())
     end
 
     -- ── Monitor DDC/CI Card ──
-    if noctalia.getConfig("ddc_control_enabled") ~= false and type(state.ddc) == "table" then
+    if S.get("ddc_control_enabled") and type(state.ddc) == "table" then
       local displays = if type(state.ddc.displays) == "table" then state.ddc.displays else {}
       for di, disp in ipairs(displays) do
         local dChildren = {}

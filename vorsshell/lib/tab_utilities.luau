@@ -4,6 +4,7 @@
 -- `section` limits the view to one card (the hub shows one at a time); nil shows all.
 
 local common = require("./common.luau")
+local S = require("./settings.luau")
 local ui_h = require("./ui_helpers.luau")
 local gamingMod = require("./tab_gaming.luau")
 
@@ -219,9 +220,9 @@ function M.create(onRedraw: () -> ())
     }))
 
     -- ── Clipboard & Quick System Actions Card ──
-    local autoClean = noctalia.getConfig("auto_clean_url") == true
-    local clearSec = tonumber(noctalia.getConfig("clipboard_autoclear_seconds")) or 0
-    local btSleep = noctalia.getConfig("bluetooth_sleep_off") == true
+    local autoClean = S.get("auto_clean_url")
+    local clearSec = S.get("clipboard_autoclear_seconds")
+    local btSleep = S.get("bluetooth_sleep_off")
     local hintParts = {
       if autoClean then "Auto-clean URLs on" else "Manual URL clean",
     }
@@ -305,7 +306,7 @@ function M.create(onRedraw: () -> ())
     }))
 
     -- ── Text Snippets Card ──
-    local snippets = noctalia.getConfig("snippets_list")
+    local snippets = S.get("snippets_list")
     local snipChildren = {}
     if type(snippets) == "table" then
       local keys = {}

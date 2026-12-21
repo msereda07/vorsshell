@@ -7,6 +7,7 @@
 -- compact plan limit bars.
 
 local common = require("./lib/common.luau")
+local S = require("./lib/settings.luau")
 local ui_h = require("./lib/ui_helpers.luau")
 local questionCard = require("./lib/question_card.luau")
 
@@ -91,10 +92,7 @@ local function isFinishVisible(now: number): boolean
 end
 
 local function isGlowEnabled(): boolean
-  if type(visualsState) == "table" and type(visualsState.menuGlow) == "boolean" then
-    return visualsState.menuGlow
-  end
-  return noctalia.getConfig("menu_glow") ~= false
+  return S.get("menu_glow")
 end
 
 local function winTitle(w: { [string]: any }): string
@@ -146,16 +144,8 @@ local function todaySummary(): (number, number)
 end
 
 local function openMainPanel()
-  local prev = noctalia.state.get("hub_requested_tab")
-  local seq = (if type(prev) == "table" and type(prev.seq) == "number" then prev.seq else 0) + 1
-  noctalia.state.set("hub_requested_tab", { seq = seq, tab = "agents" })
-  local extraId = common.mountedExtraTabId()
-  if extraId ~= nil then
-    panel.close()
-    noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
-  else
-    noctalia.togglePanel(common.PLUGIN_ID .. ":hub")
-  end
+  panel.close()
+  common.openHub("agents")
 end
 
 local function buildHeader(count: number, inCount: number, finished: boolean, glowOn: boolean)

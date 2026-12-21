@@ -2,6 +2,7 @@
 -- Agents tab view: agents waiting for an answer, running agents, and plan limits.
 
 local common = require("./common.luau")
+local S = require("./settings.luau")
 local ui_h = require("./ui_helpers.luau")
 local questionCard = require("./question_card.luau")
 
@@ -100,17 +101,17 @@ function M.create(onRedraw: () -> ())
   end
 
   function api.build()
-    local enabled = noctalia.getConfig("agents_enabled") ~= false
+    local enabled = S.get("agents_enabled")
     if not enabled then
       return ui_h.card("Agent monitoring disabled", { glyph = "robot" }, {
-        ui_h.emptyState("robot", "Agent monitoring is turned off", "Enable it in VorsShell plugin settings."),
+        ui_h.emptyState("robot", "Agent monitoring is turned off", "Turn it on in the settings."),
         ui.button({
           text = "Open Settings",
           glyph = "settings",
           variant = "primary",
           controlSize = "sm",
           onClick = function()
-            noctalia.openSettings()
+            common.requestHubTab("settings:agents")
           end,
         }),
       })

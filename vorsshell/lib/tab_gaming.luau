@@ -2,6 +2,7 @@
 -- Gaming Mode view: one-click toggle plus its quick configuration.
 
 local common = require("./common.luau")
+local S = require("./settings.luau")
 local ui_h = require("./ui_helpers.luau")
 
 local M = {}
@@ -60,7 +61,7 @@ function M.create(onRedraw: () -> ())
   function api.onOpen()
     state.gaming = noctalia.state.get("gaming_status") or state.gaming
     common.sendServiceCmd("gaming_refresh")
-    if state.rgb == nil and noctalia.getConfig("gpu_control_enabled") ~= false then
+    if state.rgb == nil and S.get("gpu_control_enabled") then
       noctalia.runAsync({ "python3", "-I", sysGcc, "rgb" }, function(res)
         local d = if res.exitCode == 0 and res.stdout then noctalia.json.decode(res.stdout) else nil
         if type(d) == "table" then
@@ -79,22 +80,21 @@ function M.create(onRedraw: () -> ())
     local gm = if type(state.gaming) == "table" then state.gaming else {}
     local gActive = gm.active == true
     local gBusy = gm.busy == true
-    local gPrefs = if type(gm.prefs) == "table" then gm.prefs else {}
     local gCaps = if type(gm.caps) == "table" then gm.caps else {}
     local dkCaps = if type(gCaps.docker) == "table" then gCaps.docker else {}
     local cpuCaps = if type(gCaps.cpuGovernor) == "table" then gCaps.cpuGovernor else {}
     local ppCaps = if type(gCaps.powerProfiles) == "table" then gCaps.powerProfiles else {}
 
-    local fanSel = if gPrefs.fanProfile == nil then "performance" elseif gPrefs.fanProfile == "" then "unchanged" else tostring(gPrefs.fanProfile)
-    local dkSel = tostring(if gPrefs.docker ~= nil then gPrefs.docker else "containers")
-    local animSel = gPrefs.stopAnimations ~= false
-    local blurSel = gPrefs.disableBlur ~= false
-    local dndSel = gPrefs.dnd ~= false
-    local awakeSel = gPrefs.keepAwake ~= false
-    local widSel = gPrefs.hideDesktopWidgets == true
-    local rgbSel = gPrefs.gpuRgbOff == true
-    local govSel = tostring(gPrefs.cpuGovernor or "unchanged")
-    local ppSel = tostring(gPrefs.powerProfile or "unchanged")
+    local fanSel = S.get("gaming_fan_profile")
+    local dkSel = S.get("gaming_docker")
+    local animSel = S.get("gaming_stop_animations")
+    local blurSel = S.get("gaming_disable_blur")
+    local dndSel = S.get("gaming_dnd")
+    local awakeSel = S.get("gaming_keep_awake")
+    local widSel = S.get("gaming_hide_widgets")
+    local rgbSel = S.get("gaming_gpu_rgb_off")
+    local govSel = S.get("gaming_cpu_governor")
+    local ppSel = S.get("gaming_power_profile")
 
     local summaryText = ""
     if gActive then
@@ -123,9 +123,9 @@ function M.create(onRedraw: () -> ())
       if govSel ~= "" and govSel ~= "unchanged" then table.insert(planned, "CPU " .. govSel) end
       if ppSel ~= "" and ppSel ~= "unchanged" then table.insert(planned, "power " .. ppSel) end
       if rgbSel then table.insert(planned, "GPU RGB off") end
-      if tostring(gPrefs.stopServices or "") ~= "" then table.insert(planned, "stop services") end
-      if tostring(gPrefs.closeApps or "") ~= "" then table.insert(planned, "close apps") end
-      summaryText = if #planned > 0 then ("Will: " .. table.concat(planned, " · ")) else "No tweaks enabled — click Configure or Plugin Settings"
+      if S.get("gaming_stop_services") ~= "" then table.insert(planned, "stop services") end
+      if S.get("gaming_close_apps") ~= "" then table.insert(planned, "close apps") end
+      summaryText = if #planned > 0 then ("Will: " .. table.concat(planned, " · ")) else "No tweaks enabled — click Configure or Settings"
     end
 
     local btnText = if gBusy
@@ -195,7 +195,7 @@ function M.create(onRedraw: () -> ())
           flexGrow = 1,
           tooltip = tooltip,
           onClick = function()
-            common.sendServiceCmd("gaming_set_pref", { key = prefKey, value = nextVal })
+            S.set(prefKey, nextVal)
           end,
         })
       end
@@ -210,13 +210,13 @@ function M.create(onRedraw: () -> ())
         local govTip = if cpuCaps.writable == true
           then "Set cpufreq scaling_governor to performance"
           else "Set cpufreq scaling_governor to performance (uses pkexec)"
-        table.insert(extraRow, prefBtn("gm-p-gov", "CPU Perf" .. (if cpuCaps.writable == true then "" else " (pkexec)"), govSel == "performance", "cpuGovernor", if govSel == "performance" then "unchanged" else "performance", govTip))
+        table.insert(extraRow, prefBtn("gm-p-gov", "CPU Perf" .. (if cpuCaps.writable == true then "" else " (pkexec)"), govSel == "performance", "gaming_cpu_governor", if govSel == "performance" then "unchanged" else "performance", govTip))
       end
       if listHas(ppCaps.available, "performance") then
-        table.insert(extraRow, prefBtn("gm-p-pp", "Power Perf", ppSel == "performance", "powerProfile", if ppSel == "performance" then "unchanged" else "performance", "Switch powerprofilesctl to performance"))
+        table.insert(extraRow, prefBtn("gm-p-pp", "Power Perf", ppSel == "performance", "gaming_power_profile", if ppSel == "performance" then "unchanged" else "performance", "Switch powerprofilesctl to performance"))
       end
       if type(state.rgb) == "table" and type(state.rgb.devices) == "table" and #state.rgb.devices > 0 then
-        table.insert(extraRow, prefBtn("gm-p-rgb", "GPU RGB Off", rgbSel, "gpuRgbOff", not rgbSel, "Turn OpenRGB GPU lighting off while gaming"))
+        table.insert(extraRow, prefBtn("gm-p-rgb", "GPU RGB Off", rgbSel, "gaming_gpu_rgb_off", not rgbSel, "Turn OpenRGB GPU lighting off while gaming"))
       end
 
       local cfgNodes = {
@@ -231,7 +231,7 @@ function M.create(onRedraw: () -> ())
             options = GAMING_FAN_OPTIONS,
             selectedIndex = optionIndex(GAMING_FAN_OPTIONS, fanSel),
             onChange = function(_idx, val)
-              common.sendServiceCmd("gaming_set_pref", { key = "fanProfile", value = tostring(val) })
+              S.set("gaming_fan_profile", tostring(val))
             end,
           }),
         }),
@@ -246,18 +246,18 @@ function M.create(onRedraw: () -> ())
             options = GAMING_DOCKER_OPTIONS,
             selectedIndex = optionIndex(GAMING_DOCKER_OPTIONS, dkSel),
             onChange = function(_idx, val)
-              common.sendServiceCmd("gaming_set_pref", { key = "docker", value = tostring(val) })
+              S.set("gaming_docker", tostring(val))
             end,
           }),
         }),
         ui.row({ gap = 6 }, {
-          prefBtn("gm-p-anim", "Animations Off", animSel, "stopAnimations", not animSel, "Disable Umbriel & Noctalia animations"),
-          prefBtn("gm-p-blur", "Blur/Shadow Off", blurSel, "disableBlur", not blurSel, "Disable Umbriel compositor blur & shadows"),
+          prefBtn("gm-p-anim", "Animations Off", animSel, "gaming_stop_animations", not animSel, "Disable Umbriel & Noctalia animations"),
+          prefBtn("gm-p-blur", "Blur/Shadow Off", blurSel, "gaming_disable_blur", not blurSel, "Disable Umbriel compositor blur & shadows"),
         }),
         ui.row({ gap = 6 }, {
-          prefBtn("gm-p-dnd", "Do Not Disturb", dndSel, "dnd", not dndSel, "Silence Noctalia notifications"),
-          prefBtn("gm-p-awake", "Keep Awake", awakeSel, "keepAwake", not awakeSel, "Hold systemd-inhibit idle/sleep lock"),
-          prefBtn("gm-p-wid", "Hide Widgets", widSel, "hideDesktopWidgets", not widSel, "Hide Noctalia desktop widgets while gaming"),
+          prefBtn("gm-p-dnd", "Do Not Disturb", dndSel, "gaming_dnd", not dndSel, "Silence Noctalia notifications"),
+          prefBtn("gm-p-awake", "Keep Awake", awakeSel, "gaming_keep_awake", not awakeSel, "Hold systemd-inhibit idle/sleep lock"),
+          prefBtn("gm-p-wid", "Hide Widgets", widSel, "gaming_hide_widgets", not widSel, "Hide Noctalia desktop widgets while gaming"),
         }),
       }
       if #extraRow > 0 then
@@ -272,13 +272,13 @@ function M.create(onRedraw: () -> ())
         }),
         ui.button({
           key = "gm-open-settings",
-          text = "Plugin Settings",
+          text = "Settings",
           glyph = "settings",
           glyphSize = 12,
           variant = "ghost",
           controlSize = "sm",
           onClick = function()
-            noctalia.openSettings()
+            common.requestHubTab("settings:gaming")
           end,
         }),
       }))

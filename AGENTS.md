@@ -4,31 +4,44 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 
 ## Repo layout
 - `catalog.toml` — Noctalia plugin source catalog at repo root.
-- `vorsshell/plugin.toml` — manifest, plugin-level `[[setting]]`, widget/panel/service/launcher entries.
-- `vorsshell/translations/en.json` — required translation keys for every setting label/description.
+- `vorsshell/plugin.toml` — manifest: widget/panel/service/launcher entries. It has no `[[setting]]` on purpose, see "Settings".
 - `vorsshell/service.luau` — background service: live/needs-input/full agent polling, `pill-wave.py` stream companion, `sys-fanctl`, keep-awake, clipboard/URL automation, bluetooth-on-sleep, shelf persistence & merge, `shelf-sync` daemon, pill events (`pill-tool events` → state `pill_event`), agent answers.
-- `vorsshell/island.luau` — main center pill bar widget (`ui.pixelStream` + overlaid native Noctalia typography; `agent_display = full|number|none`).
-- `vorsshell/panel_hub.luau` — unified Control Center embedded tab (`context = "embedded"`) & standalone hub with second thin vertical pill rail (Agents, Pill, Hardware, Shelf, then every tool as its own item; the list scrolls).
+- `vorsshell/island.luau` — main center pill bar widget: `ui.pixelStream` light + the text lanes from `lib/pill_view.luau`.
+- `vorsshell/panel_hub.luau` — unified Control Center embedded tab (`context = "embedded"`) & standalone hub with a second thin vertical pill rail (Agents, Hardware, Shelf, every tool as its own item in a list that scrolls, then the Settings gear). Entries `hub` (out of the pill) and `float` (middle of the screen).
+- `vorsshell/panel_message.luau` — full text of a notification, grown out of the pill (Minimal style, or `full_message`). Entries `message_s/m/l`, one per height, because the host needs a fixed panel size.
 - `vorsshell/panel_menu.luau` — optional quick popup on pill click while an agent is working/waiting/done (`agent_popup_enabled`, off by default; `menu_glow`); when it is off the glow goes around the hub or the whole Control Center (`panel_glow`).
 - `vorsshell/layer_shelf_{strip,card}.luau` — `[[layer]]` edge strip that opens the minimal shelf card on hover. Their settings live in the hub's Shelf tab.
 - `vorsshell/panel_{agents,system,utilities,tools}.luau` — optional standalone individual tab panels.
-- `vorsshell/lib/{common,ui_helpers,question_card,tab_agents,tab_pill,tab_system,tab_gaming,tab_utilities,tab_shelf,tab_tools}.luau` — shared modules. `tab_utilities`/`tab_tools` take a `section` (one tool) or nil (all).
+- `vorsshell/lib/{common,settings,pill_view,ui_helpers,question_card,tab_agents,tab_settings,tab_system,tab_gaming,tab_utilities,tab_shelf,tab_tools}.luau` — shared modules. `tab_utilities`/`tab_tools` take a `section` (one tool) or nil (all).
 - `vorsshell/shortcut_gaming.luau` — Gaming Mode Control Center tile.
 - `vorsshell/scripts/` — `agent-usage.py`, `pill_wave.c`, `pill-wave.py`, `sys-fanctl`, `sys-gaming`, `sys-gcc`, `tool-sys`, `pill-tool` (notification/connection events, answering T3 questions, focusing agent windows), `shelf-tool`, `shelf-sync` (paired-device sync: mTLS + 6-digit code, off by default, TCP 47850 / UDP 47851; no external binaries, the shell's PATH has no `openssl`).
 - `vorsshell/resources/agent-prices.json` — model pricing table.
 - `tests/` — `test_fanctl.py`, `test_gaming.py`, `test_gcc.py`, `test_shelf_sync.py`, `test_pill.py`, `test_ui.py` (renders every entry on a fake host).
 
+## Settings
+- All settings are in the plugin's own `settings.json` (in `noctalia.pluginDataDir()`), shared between entries as state `settings`. `lib/settings.luau` holds the list (`DEFS`), the styles and the store. Use `S.get(key)`, `S.set(key, value)` and `S.onChange(fn)`.
+- Never write Noctalia's config (`noctalia msg config-set`, manifest `[[setting]]`): Noctalia then reloads the plugin's panels and the open panel closes.
+- "Look" settings (animations, colors, text, seconds) are saved per style under `styles.<id>`; the rest is top level. Only values that differ from the style's defaults are saved.
+- Styles are in `S.STYLES` (Google, Google old, Apple, Minimal, Custom). `anims` is what the style's pickers offer, `set` its defaults. Every default text layout must also be in `S.LAYOUTS`; the UI test checks that.
+- Per event (`S.EVENTS`: idle, working, input, finish, notification, connection) the keys are `anim_`, `text_`, `color_`, `seconds_`, `speed_` and `strength_<event>`. `seconds_` 0 means "until it is over".
+- A new setting: add a `def` to the right list in `lib/settings.luau`; the Settings tab draws it. The first start imports values from the old Noctalia config (`MOVED` and `S.load`).
+- A new animation: add it to `pill_wave.c`, to `ANIM_OPTIONS` in `lib/common.luau` (same number) and to the styles that should offer it.
+
 ## Opening panels from the pill
-- A click opens Control Center on the VorsShell tab (`click_action = auto`), so Noctalia's sidebar comes first and the VorsShell rail second; without a mounted tab it opens the standalone hub.
+- "Open VorsShell as" (`open_as`): `tab` opens Control Center on the VorsShell tab, so Noctalia's sidebar comes first and the VorsShell rail second (without a mounted tab it opens the standalone hub); `pill` opens the standalone hub; `float` opens the same panel in the middle of the screen, where the pill stays visible. A right click on the pill opens the Settings tab.
+- The pill hides while a panel grows out of it, so the Settings tab pins its own preview pill, with the real light, above the scroll (`pinned` and `onFrame` in `lib/tab_settings.luau`).
+- Every setting must show its effect right away (`showEffect`): animation, color and text settings play their event; sizes and clock formats (`PEEKS`) set state `pill_peek`, which the preview and the bar's pill show for a moment.
 - The pill morph and the border that grows with it live in the host, in `dynamic-island-pill-morph.patch` (the user's NixOS config, `modules/desktop/umbriel/patches/`). Only panels toggled from the bar widget (`noctalia.togglePanel*`, not `noctalia msg`) morph.
-- The patched host treats a `ui.pixelStream` sized exactly like the whole panel as its border and paints it above the content. So each panel size needs its own companion surface (menu 360x360, hub 680x580, Control Center `common.controlCenterSize()`).
+- The patched host treats a `ui.pixelStream` sized exactly like the whole panel as its border and paints it above the content. So each panel size needs its own companion surface (menu 360x360, hub 680x580, messages `common.MESSAGE_PANELS`, Control Center `common.controlCenterSize()`).
 - `noctalia.togglePanelWithContext(id, context)` exists only on the patched host; check for nil. Without it, toggle Control Center from the widget (still morphs) and switch its tab with `noctalia msg panel-open control-center <tab>`, which changes the tab of an open panel in place.
 - Panel outline surfaces (`outline_only` in `pill_wave.c`) draw a quiet 1px rim while idle, so the idle pill border grows into the panel border too.
 
 ## Pill content
 - Priority in `island.luau`: finished > notification/connection event > needs input > working > lyrics > idle clock.
-- Lyrics slot (feature not built yet): set state `pill_lyrics = { active = true, text = "current line" }` and the pill shows it whenever nothing above it is active. Settings go in a new group in `lib/tab_pill.luau` (`GROUPS`) plus `plugin.toml` and `translations/en.json`.
-- The wave companion has one shared pulse: `writeWaveState` picks the finish or event color/animation.
+- Lyrics slot (feature not built yet): set state `pill_lyrics = { active = true, text = "current line" }` and the pill shows it whenever nothing above it is active. Its settings go in `lib/settings.luau`.
+- The wave companion has one shared pulse: `writeWaveState` picks the finish or event color/animation. An animation is sent as `number:strength:speed`.
+- The island sets state `pill_width`, because the companion draws dots and bars for a known width.
+- Only one panel can be open, so a full message stays a line in the pill while the user has a panel open.
 
 ## Validation & Dev workflow
 - Offline lint: `noctalia plugins lint vorsshell`
@@ -36,7 +49,7 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - C wave companion compile check: `cc -O2 -std=c11 -Wall -Wextra -Werror vorsshell/scripts/pill_wave.c -o /tmp/pw -lm`
 - Unit tests: `python3 -I tests/test_gaming.py && python3 -I tests/test_gcc.py && python3 -I tests/test_fanctl.py && python3 -I tests/test_shelf_sync.py && python3 -I tests/test_pill.py && python3 -I vorsshell/scripts/shelf-tool selftest`
 - UI render test: `nix shell nixpkgs#luau -c python3 -I tests/test_ui.py`
-- Local live install: symlink `vorsshell/` to `~/.local/share/noctalia/plugins/vorsshell` (overrides git sources; `.luau` edits hot-reload automatically; manifest/config edits apply on `noctalia msg config-reload`).
+- Live install: see "Always update the running Noctalia" below.
 - Logs: `tail -f ~/.cache/noctalia/noctalia.log`
 - IPC tests:
   - `noctalia msg plugin msereda07/vorsshell:service all demo-working 3`
@@ -47,3 +60,19 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
   - `noctalia msg plugin msereda07/vorsshell:service all clear-previews`
   - `noctalia msg plugin msereda07/vorsshell:service all shelf-toggle`
   - `noctalia msg panel-toggle control-center vorsshell`
+
+## Always update the running Noctalia
+After every change to the plugin, load it into the user's running Noctalia so they can test it, before you report the work as done. Do not wait to be asked.
+
+`~/.local/share/noctalia/plugins/vorsshell` is a symlink to the `vorsshell/` folder Noctalia loads (it overrides git sources). It normally points at the main checkout, so edits in a worktree do not show until you switch it:
+
+```sh
+ln -sfn "$(git rev-parse --show-toplevel)/vorsshell" ~/.local/share/noctalia/plugins/vorsshell
+noctalia msg plugins disable msereda07/vorsshell && sleep 1 && noctalia msg plugins enable msereda07/vorsshell
+```
+
+- The disable/enable is needed after a switch (file watchers stay on the old folder) and after edits in `scripts/`. It stops fan control, Gaming Mode's lock and Keep Awake, so check that none is in use first.
+- Once the link points at your folder, `.luau` edits hot-reload. For `plugin.toml` run `noctalia msg config-reload`.
+- Lint and run the tests first. Then check `~/.cache/noctalia/noctalia.log` for new errors, and tell the user what to look at and how to trigger it (see the IPC tests above).
+- Host patches (`~/nix`) are the exception: they need the user's own `nixos-rebuild`, so say so.
+- When the work is merged into the main checkout or the worktree is about to be removed, point the link back at the main checkout the same way. A dangling link removes the pill from the bar.
