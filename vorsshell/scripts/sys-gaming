@@ -4,14 +4,14 @@
   sys-gaming [--state PATH] [--python PATH] status
   sys-gaming [...] enter <plan-json>
   sys-gaming [...] leave [opts-json]
-  sys-gaming root-enter <root-plan-json>     (internal, invoked through pkexec)
-  sys-gaming root-leave <root-state-json>    (internal, invoked through pkexec)
+  sys-gaming root-enter <root-plan-json>     (internal, invoked as root)
+  sys-gaming root-leave <root-state-json>    (internal, invoked as root)
 
 Non-root actions (Docker containers, Umbriel runtime config overrides for animations/blur/shadows,
 Noctalia shell animations, Noctalia DND & desktop widgets, powerprofilesctl, user systemd units,
 closing background apps, custom user hooks) run without elevation. Root-only actions (stopping
 docker.socket/docker.service, system systemd units, non-writable cpufreq scaling_governor) are
-batched into a single pkexec invocation.
+batched into a single root (run0 or pkexec) invocation.
 The backup of everything changed lives in $XDG_STATE_HOME/vorsshell-gaming-backup.json with the
 boot id. A reboot during Gaming Mode leaves it behind; the next `status` then restores what a reboot
 does not undo (Noctalia's saved animation setting, stopped containers, power profile, user units,
@@ -281,7 +281,7 @@ def detect_caps(cpu_root=None):
             "current": cpu["current"],
             "writable": cpu["writable"],
         },
-        "pkexec": shutil.which("pkexec") is not None,
+        "pkexec": root_runner() is not None,
     }
 
 
@@ -417,13 +417,18 @@ def do_root_leave(payload, cpu_root=None):
     return res
 
 
-def invoke_pkexec(python_path, subcmd, payload):
-    cmd = ["pkexec", python_path, "-I", SCRIPT_PATH, subcmd, json.dumps(payload, separators=(",", ":"))]
+def root_runner():
+    """run0 first, like Noctalia: pkexec must be setuid, and NixOS installs it without that."""
+    return next((c for c in ("run0", "pkexec") if shutil.which(c)), None)
+
+
+def invoke_root(python_path, subcmd, payload):
+    cmd = [root_runner(), python_path, "-I", SCRIPT_PATH, subcmd, json.dumps(payload, separators=(",", ":"))]
     rc, out, err = run_cmd(cmd, timeout=90)
     if rc in (126, 127):
-        return None, "pkexec authorization was cancelled"
+        return None, "authorization was cancelled"
     if rc != 0:
-        return None, (err or out).strip() or ("pkexec failed (%d)" % rc)
+        return None, (err or out).strip() or ("the root helper failed (%d)" % rc)
     try:
         return json.loads(out.strip().splitlines()[-1]), ""
     except (ValueError, IndexError):
@@ -633,12 +638,12 @@ def cmd_enter(paths, plan, cpu_root=None):
             else:
                 root_plan["governor"] = gov_want
 
-    # 9. Single batched pkexec call for any root actions
+    # 9. Single batched root call for any root actions
     if root_plan:
-        if not shutil.which("pkexec"):
-            warnings.append("pkexec not found: skipped root actions (" + ", ".join(root_plan.keys()) + ")")
+        if not root_runner():
+            warnings.append("run0 or pkexec not found: skipped root actions (" + ", ".join(root_plan.keys()) + ")")
         else:
-            rres, rerr = invoke_pkexec(paths["python"], "root-enter", root_plan)
+            rres, rerr = invoke_root(paths["python"], "root-enter", root_plan)
             if rerr:
                 warnings.append(rerr)
             elif rres:
@@ -774,12 +779,12 @@ def cmd_leave(paths, opts=None, cpu_root=None):
         else:
             root_plan["governors"] = cg["prev"]
 
-    # 7. Single batched pkexec call for root restore actions
+    # 7. Single batched root call for root restore actions
     if root_plan:
-        if not shutil.which("pkexec"):
-            warnings.append("pkexec not found: could not restore root actions (" + ", ".join(root_plan.keys()) + ")")
+        if not root_runner():
+            warnings.append("run0 or pkexec not found: could not restore root actions (" + ", ".join(root_plan.keys()) + ")")
         else:
-            rres, rerr = invoke_pkexec(paths["python"], "root-leave", root_plan)
+            rres, rerr = invoke_root(paths["python"], "root-leave", root_plan)
             if rerr:
                 warnings.append(rerr + " (could not restore: " + ", ".join(root_plan.keys()) + ")")
             elif rres:

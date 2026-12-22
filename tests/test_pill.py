@@ -34,7 +34,7 @@ def test_notifications():
     assert pill.parse_notify(notify("")) is None
     assert pill.parse_notify(notify("x", member="CloseNotification")) is None
     assert pill.parse_notify(b"not json") is None
-    assert len(pill.parse_notify(notify("t", "x" * 999))["body"]) == 120
+    assert len(pill.parse_notify(notify("t", "x" * 999))["body"]) == 400
 
 
 def test_connections():

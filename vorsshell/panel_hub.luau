@@ -1,16 +1,18 @@
 --!nonstrict
 -- Unified VorsShell Hub panel — mounted inside Noctalia Control Center as an
--- extra tab (context = "embedded") or opened standalone.
+-- extra tab (context = "embedded") or opened standalone (`hub` out of the pill, `float` in the
+-- middle of the screen).
 --
 -- Features a second thin vertical pill rail on the left matching Noctalia's
 -- compact sidebar geometry (40px capsule, 30px circular icon buttons, 3x14
--- active pill indicator, bottom plugin Settings gear). Every tool is its own rail item:
---   Agents | Pill | Hardware | Shelf | -- | Keep awake | Night light | ... | Packages
+-- active pill indicator, bottom Settings gear). Every tool is its own rail item:
+--   Agents | Hardware | Shelf | -- | Keep awake | Night light | ... | Packages | -- | Settings
 
 local common = require("./lib/common.luau")
+local S = require("./lib/settings.luau")
 local tabAgentsMod = require("./lib/tab_agents.luau")
 local tabSystemMod = require("./lib/tab_system.luau")
-local tabPillMod = require("./lib/tab_pill.luau")
+local tabSettingsMod = require("./lib/tab_settings.luau")
 local tabUtilitiesMod = require("./lib/tab_utilities.luau")
 local tabShelfMod = require("./lib/tab_shelf.luau")
 local tabToolsMod = require("./lib/tab_tools.luau")
@@ -23,7 +25,6 @@ local INNER_H = PANEL_H - 2 * PANEL_PAD
 
 local SECTIONS = {
   { id = "agents", label = "Agents", glyph = "sparkles" },
-  { id = "pill", label = "Pill", glyph = "capsule-horizontal" },
   { id = "system", label = "Hardware", glyph = "cpu" },
   { id = "shelf", label = "Shelf", glyph = "box" },
 }
@@ -42,15 +43,17 @@ local TOOLS = {
   { id = "packages", view = "tools", label = "Packages", hint = "Nix profile & Flatpak apps", glyph = "package" },
 }
 
-local META = {}
+local META = {
+  settings = { id = "settings", label = "Settings", glyph = "settings" },
+}
 for _, s in ipairs(SECTIONS) do
   META[s.id] = s
 end
 for _, t in ipairs(TOOLS) do
   META[t.id] = t
 end
--- Tab ids from before Tools and Utilities were merged.
-local ALIASES = { utilities = "awake", tools = "capture" }
+-- Tab ids from before Tools and Utilities were merged and Pill became Settings.
+local ALIASES = { utilities = "awake", tools = "capture", pill = "settings" }
 
 local activeTab = "agents"
 local isOpen = false
@@ -62,8 +65,6 @@ local visualsState: { [string]: any } = noctalia.state.get("agent_visuals") or {
   colors = { "#4285F4" },
   needsInputColor = "#FF9F0A",
   finishColor = "#30D158",
-  agentPopupEnabled = true,
-  panelGlow = true,
 }
 local liveState: { [string]: any } = noctalia.state.get("agents_live") or { count = 0, effectiveCount = 0 }
 local inputState: { [string]: any } = noctalia.state.get("agents_input") or { count = 0, effectiveCount = 0 }
@@ -74,7 +75,7 @@ local render
 local views = {
   agents = tabAgentsMod.create(function() if isOpen then render() end end),
   system = tabSystemMod.create(function() if isOpen then render() end end),
-  pill = tabPillMod.create(function() if isOpen then render() end end),
+  settings = tabSettingsMod.create(function() if isOpen then render() end end),
   utilities = tabUtilitiesMod.create(function() if isOpen then render() end end),
   shelf = tabShelfMod.create(function() if isOpen then render() end end),
   tools = tabToolsMod.create(function() if isOpen then render() end end),
@@ -84,39 +85,47 @@ local function currentView(): any
   return views[META[activeTab].view or activeTab]
 end
 
--- Returns false for an unknown tab id.
-local function setActive(id: string): boolean
-  id = ALIASES[id] or id
-  local meta = META[id]
-  if meta == nil then
-    return false
+-- "settings:<page>" also opens that page. Returns nil for an unknown tab.
+local function tabId(id: string): string?
+  local base, sub = string.match(id, "^([^:]+):?(.*)$")
+  base = ALIASES[base] or base
+  if base == "settings" and sub ~= "" then
+    views.settings.showPage(sub)
   end
-  activeTab = id
-  return true
+  return if META[base] ~= nil then base else nil
+end
+
+local function setActive(id: string)
+  activeTab = tabId(id) or activeTab
 end
 
 local function switchTab(nextId: string)
-  if (ALIASES[nextId] or nextId) == activeTab then
+  local id = tabId(nextId)
+  if id == nil then
     return
   end
-  local prev = currentView()
-  if not setActive(nextId) then
-    return
+  if id ~= activeTab then
+    currentView().onClose()
+    activeTab = id
+    currentView().onOpen(META[id].view and id)
   end
-  prev.onClose()
-  currentView().onOpen(META[activeTab].view and activeTab)
   render()
 end
 
-noctalia.state.watch("hub_requested_tab", function(req)
-  if type(req) == "table" and type(req.tab) == "string" then
-    if isOpen then
-      switchTab(req.tab)
-    else
-      setActive(req.tab)
-    end
+-- Also run when the panel opens: a request made before its first open reaches no watcher.
+local lastRequest = 0
+local function applyRequest(req: any)
+  if type(req) ~= "table" or type(req.tab) ~= "string" or req.seq == lastRequest then
+    return
   end
-end)
+  lastRequest = req.seq
+  if isOpen then
+    switchTab(req.tab)
+  else
+    setActive(req.tab)
+  end
+end
+noctalia.state.watch("hub_requested_tab", applyRequest)
 
 noctalia.state.watch("hub_wave_socket", function(val)
   if type(val) == "string" and val ~= "" then
@@ -160,20 +169,6 @@ noctalia.state.watch("agent_finish", function(val)
     render()
   end
 end)
-
-local function isAgentPopupEnabled(): boolean
-  if type(visualsState) == "table" and type(visualsState.agentPopupEnabled) == "boolean" then
-    return visualsState.agentPopupEnabled
-  end
-  return noctalia.getConfig("agent_popup_enabled") ~= false
-end
-
-local function isPanelGlowEnabled(): boolean
-  if type(visualsState) == "table" and type(visualsState.panelGlow) == "boolean" then
-    return visualsState.panelGlow
-  end
-  return noctalia.getConfig("panel_glow") ~= false
-end
 
 local function activeBorderColor(now: number): string?
   if type(finishState) == "table" and (tonumber(finishState.expiresAtMs) or 0) > now then
@@ -294,8 +289,8 @@ local function buildVerticalRail()
       ui.scroll({ key = "vors-rail-scroll", width = 40 + 11, gap = 4, align = "start" }, items),
     }),
     railDivider(),
-    buildRailButton("_settings", "settings", "VorsShell Plugin Settings", false, function()
-      noctalia.openSettings()
+    buildRailButton("settings", "settings", "Settings", activeTab == "settings", function()
+      switchTab("settings")
     end),
   })
 end
@@ -312,8 +307,8 @@ render = function()
       table.insert(rightActions, item)
     end
   end
-  local popupEnabled = isAgentPopupEnabled()
-  local panelGlow = isPanelGlowEnabled()
+  local popupEnabled = S.get("agent_popup_enabled")
+  local panelGlow = S.get("panel_glow")
   if not popupEnabled then
     table.insert(rightActions, ui.button({
       key = "hub-glow-toggle",
@@ -325,22 +320,11 @@ render = function()
         then "Main panel glowing outline: ON (click to hide)"
         else "Main panel glowing outline: OFF (click to show)",
       onClick = function()
-        common.sendServiceCmd("set_panel_glow", { enabled = not panelGlow })
+        S.set("panel_glow", not panelGlow)
       end,
     }))
   end
   if not isEmbedded then
-    table.insert(rightActions, ui.button({
-      key = "hub-hdr-settings",
-      glyph = "settings",
-      glyphSize = 15,
-      variant = "ghost",
-      controlSize = "sm",
-      tooltip = "VorsShell Plugin Settings",
-      onClick = function()
-        noctalia.openSettings()
-      end,
-    }))
     table.insert(rightActions, ui.button({
       key = "hub-hdr-close",
       glyph = "x",
@@ -384,22 +368,19 @@ render = function()
   local panelRadius = common.clamp(math.floor(12 * radiusScale + 0.5), 0, 32)
   local showMainGlow = (not popupEnabled) and panelGlow
 
+  -- What the rail, the paddings and (in Control Center) its sidebar leave.
+  local contentW = if isEmbedded then (common.controlCenterSize()) - 136 else INNER_W - 50
+
+  local content = { sectionHeader }
+  local pinned = if cur.pinned then cur.pinned(contentW) else nil
+  if pinned ~= nil then
+    table.insert(content, pinned)
+  end
+  table.insert(content, ui.scroll({ key = "hub-scroll-" .. activeTab, flexGrow = 1, gap = 10 }, { cur.build(section) }))
+
   local hubBodyChildren = {
     buildVerticalRail(),
-    ui.column({
-      key = "hub-content",
-      gap = 10,
-      flexGrow = 1,
-    }, {
-      sectionHeader,
-      ui.scroll({
-        key = "hub-scroll-" .. activeTab,
-        flexGrow = 1,
-        gap = 10,
-      }, {
-        cur.build(section),
-      }),
-    }),
+    ui.column({ key = "hub-content", gap = 10, flexGrow = 1 }, content),
   }
 
   if (not isEmbedded) and showMainGlow and hubWaveSocket ~= "" then
@@ -480,6 +461,7 @@ render = function()
 end
 
 function onOpen(context)
+  applyRequest(noctalia.state.get("hub_requested_tab"))
   isOpen = true
   isEmbedded = false
   hoveredRailId = nil
@@ -519,8 +501,20 @@ function update()
   render()
 end
 
+function onFrameTick()
+  local view = currentView()
+  if isOpen and view.onFrame and view.onFrame() then
+    render()
+  end
+end
+
+S.onChange(function()
+  if isOpen then
+    render()
+  end
+end)
+
 function onConfigChanged()
-  views.pill.onConfigChanged()
   if isOpen then
     render()
   end

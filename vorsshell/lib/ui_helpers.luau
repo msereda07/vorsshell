@@ -2,6 +2,8 @@
 -- Shared Noctalia-styled UI primitives matching Control Center's exact
 -- spacing, radius scale, card fills, typography, and native Settings affordance.
 
+local common = require("./common.luau")
+
 local U = {}
 
 function U.metrics()
@@ -82,9 +84,9 @@ function U.panelHeader(title: string, subtitle: string?, glyph: string?, extraRi
     glyphSize = 15,
     variant = "ghost",
     controlSize = "sm",
-    tooltip = "Open VorsShell plugin settings",
+    tooltip = "VorsShell settings",
     onClick = function()
-      noctalia.openSettings()
+      common.openHub("settings")
     end,
   }))
   if onClose ~= nil then

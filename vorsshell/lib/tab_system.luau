@@ -3,6 +3,7 @@
 -- NVIDIA GPU Tuning & OpenRGB Lighting (sys-gcc), and Monitor DDC/CI.
 
 local common = require("./common.luau")
+local S = require("./settings.luau")
 local ui_h = require("./ui_helpers.luau")
 
 local M = {}
@@ -59,7 +60,7 @@ function M.create(onRedraw: () -> ())
   end)
 
   local function refreshGpu()
-    if noctalia.getConfig("gpu_control_enabled") == false then
+    if not S.get("gpu_control_enabled") then
       return
     end
     noctalia.runAsync({ "python3", "-I", sysGcc, "gpu" }, function(res)
@@ -98,7 +99,7 @@ function M.create(onRedraw: () -> ())
   end
 
   local function refreshDdc()
-    if noctalia.getConfig("ddc_control_enabled") == false or state.ddcBusy then
+    if not S.get("ddc_control_enabled") or state.ddcBusy then
       return
     end
     state.ddcBusy = true
@@ -149,7 +150,7 @@ function M.create(onRedraw: () -> ())
   function api.build()
     local sections = {}
     -- ── Fan Control Card ──
-    if noctalia.getConfig("fan_control_enabled") ~= false then
+    if S.get("fan_control_enabled") then
       local fanChildren = {}
       local curProf = tostring(state.fan.profile or "auto")
       table.insert(fanChildren, ui.segmented({
@@ -178,7 +179,7 @@ function M.create(onRedraw: () -> ())
           local pct = tonumber(ch.pct) or 0
           local rpm = tonumber(ch.rpm) or 0
           local ov = overrides[cid]
-          local perm = if ch.writable == false then " (pkexec)" else ""
+          local perm = if ch.writable == false then " (password)" else ""
           local tag = if ov ~= nil then (" · Manual " .. tostring(ov) .. "%") else ""
           local rowNodes = {
             ui_h.metricRow(
@@ -252,7 +253,7 @@ function M.create(onRedraw: () -> ())
     end
 
     -- ── NVIDIA GPU Tuning & OpenRGB Lighting Card ──
-    if noctalia.getConfig("gpu_control_enabled") ~= false then
+    if S.get("gpu_control_enabled") then
       if type(state.gpu) == "table" then
         local g = state.gpu
         local pwr = if type(g.power) == "table" then g.power else {}
@@ -323,7 +324,7 @@ function M.create(onRedraw: () -> ())
               flexGrow = 1,
               onClick = function()
                 local argv = {
-                  "pkexec", "python3", "-I", sysGcc, "gpu-set",
+                  common.rootRunner() or "pkexec", "python3", "-I", sysGcc, "gpu-set",
                   "power=" .. tostring(state.gpuPower),
                   "core=" .. tostring(state.gpuCore),
                   "mem=" .. tostring(state.gpuMem),
@@ -344,7 +345,7 @@ function M.create(onRedraw: () -> ())
               variant = "outline",
               controlSize = "sm",
               onClick = function()
-                noctalia.runAsync({ "pkexec", "python3", "-I", sysGcc, "gpu-set", "power=0", "core=0", "mem=0", "fan=-1" }, function(r)
+                noctalia.runAsync({ common.rootRunner() or "pkexec", "python3", "-I", sysGcc, "gpu-set", "power=0", "core=0", "mem=0", "fan=-1" }, function(r)
                   if r.exitCode == 0 then
                     noctalia.osd.show("cpu", "GPU defaults restored")
                     refreshGpu()
@@ -419,7 +420,7 @@ function M.create(onRedraw: () -> ())
     end
 
     -- ── Monitor DDC/CI Card ──
-    if noctalia.getConfig("ddc_control_enabled") ~= false and type(state.ddc) == "table" then
+    if S.get("ddc_control_enabled") and type(state.ddc) == "table" then
       local displays = if type(state.ddc.displays) == "table" then state.ddc.displays else {}
       for di, disp in ipairs(displays) do
         local dChildren = {}

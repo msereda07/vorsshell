@@ -5,6 +5,7 @@
 -- `section` limits the view to one card (the hub shows one at a time); nil shows all.
 
 local common = require("./common.luau")
+local S = require("./settings.luau")
 local ui_h = require("./ui_helpers.luau")
 
 local M = {}
@@ -146,7 +147,7 @@ function M.create(onRedraw: () -> ())
       onRedraw()
     end, 15000)
 
-    local days = common.clamp(tonumber(noctalia.getConfig("downloads_retention_days")) or 30, 1, 365)
+    local days = S.get("downloads_retention_days")
     noctalia.runAsync({ "python3", "-I", toolSys, "downloads", tostring(days) }, function(res)
       if res.exitCode == 0 and res.stdout then
         local d = noctalia.json.decode(res.stdout)
@@ -471,9 +472,9 @@ function M.create(onRedraw: () -> ())
           variant = "outline",
           controlSize = "sm",
           tooltip = "Vacuum systemd journal older than 7 days",
-          enabled = noctalia.commandExists("journalctl") and noctalia.commandExists("pkexec"),
+          enabled = noctalia.commandExists("journalctl") and common.rootRunner() ~= nil,
           onClick = function()
-            noctalia.runAsync({ "pkexec", "journalctl", "--vacuum-time=7d" }, function(r)
+            noctalia.runAsync({ common.rootRunner() or "pkexec", "journalctl", "--vacuum-time=7d" }, function(r)
               if r.exitCode == 0 then
                 noctalia.osd.show("trash", "Journal vacuumed")
               end

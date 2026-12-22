@@ -36,16 +36,8 @@ local leftAtMs = 0
 local shownAtMs = noctalia.nowMs()
 
 local function openShelfInPanel()
-  local prev = noctalia.state.get("hub_requested_tab")
-  local seq = (if type(prev) == "table" and type(prev.seq) == "number" then prev.seq else 0) + 1
-  noctalia.state.set("hub_requested_tab", { seq = seq, tab = "shelf" })
   common.sendServiceCmd("shelf_overlay_close", { manual = false })
-  local extraId = common.mountedExtraTabId()
-  if extraId ~= nil then
-    noctalia.runAsync({ "noctalia", "msg", "panel-toggle", "control-center", extraId })
-  else
-    noctalia.togglePanel(common.PLUGIN_ID .. ":hub")
-  end
+  common.openHub("shelf")
 end
 
 local function itemGlyph(kind: string?): string

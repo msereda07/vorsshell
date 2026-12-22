@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """VorsShell tools helper. Read-only scanners printing JSON: which|cache|downloads DAYS|leftovers NAME|installed|search Q|ports|gcpreview|journal.
-Run with `python3 -I`. Nothing here deletes anything; removals go through dms trash / pkexec from the daemon."""
+Run with `python3 -I`. Nothing here deletes anything; removals go through dms trash / root from the daemon."""
 import json, os, re, shutil, subprocess, sys, time
 
 HOME = os.path.expanduser("~")

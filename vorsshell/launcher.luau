@@ -4,10 +4,10 @@
 -- URL Cleaner, Shelf, Snippets, and Plugin Settings.
 
 local common = require("./lib/common.luau")
+local S = require("./lib/settings.luau")
 
 local ACTIONS = {
   { id = "hub:agents", title = "VorsShell: Agents", subtitle = "Running agents, waiting questions & plan limits", glyph = "sparkles" },
-  { id = "hub:pill", title = "VorsShell: Pill", subtitle = "Agent, notification & connection effects, clock & size", glyph = "capsule-horizontal" },
   { id = "hub:system", title = "VorsShell: Hardware", subtitle = "Fan curves, GPU tuning, lighting & monitors", glyph = "cpu" },
   { id = "hub:shelf", title = "VorsShell: Quick Shelf", subtitle = "Parked files, links, ZIP & KDE Connect", glyph = "box" },
   { id = "hub:awake", title = "VorsShell: Keep Awake", subtitle = "Prevent idle sleep", glyph = "coffee" },
@@ -20,7 +20,7 @@ local ACTIONS = {
   { id = "hub:ports", title = "VorsShell: Ports", subtitle = "Listening ports", glyph = "plug" },
   { id = "hub:cleaner", title = "VorsShell: Cleaner", subtitle = "Nix store, journal & old downloads", glyph = "trash" },
   { id = "hub:packages", title = "VorsShell: Packages", subtitle = "Nix profile & Flatpak apps", glyph = "package" },
-  { id = "cmd:settings", title = "VorsShell Settings", subtitle = "Configure animations, agent colors, cuts & options", glyph = "settings" },
+  { id = "hub:settings", title = "VorsShell: Settings", subtitle = "Pill style, animations, text, agents, hardware & tools", glyph = "settings" },
   { id = "cmd:refresh_agents", title = "Refresh AI Agents", subtitle = "Rescan active sessions and usage logs", glyph = "refresh" },
   { id = "cmd:test_done", title = "Test Agent Finish Animation", subtitle = "Trigger completion animation on the center pill", glyph = "circle-check" },
   { id = "cmd:clean_url", title = "Clean Clipboard URL", subtitle = "Strip tracking parameters from copied URL", glyph = "link" },
@@ -63,16 +63,14 @@ function onQuery(text)
     })
   end
 
-  local snippets = noctalia.getConfig("snippets_list")
-  if type(snippets) == "table" then
-    for k, tpl in pairs(snippets) do
-      consider({
-        id = "snip:" .. tostring(k),
-        title = "Snippet: " .. tostring(k),
-        subtitle = common.truncate(tostring(tpl or ""), 48),
-        glyph = "scissors",
-      })
-    end
+  local snippets = S.get("snippets_list")
+  for k, tpl in pairs(snippets) do
+    consider({
+      id = "snip:" .. tostring(k),
+      title = "Snippet: " .. tostring(k),
+      subtitle = common.truncate(tostring(tpl or ""), 48),
+      glyph = "scissors",
+    })
   end
 
   launcher.setResults(text, items)
@@ -82,9 +80,7 @@ function onActivate(id)
   if type(id) ~= "string" then
     return
   end
-  if id == "cmd:settings" then
-    noctalia.openSettings()
-  elseif string.sub(id, 1, 4) == "hub:" then
+  if string.sub(id, 1, 4) == "hub:" then
     common.openHub(string.sub(id, 5))
   elseif string.sub(id, 1, 4) == "cmd:" then
     common.sendServiceCmd(string.sub(id, 5))
@@ -92,8 +88,8 @@ function onActivate(id)
     common.sendServiceCmd("fan_profile", { profile = string.sub(id, 5) })
   elseif string.sub(id, 1, 5) == "snip:" then
     local key = string.sub(id, 6)
-    local snippets = noctalia.getConfig("snippets_list")
-    if type(snippets) == "table" and snippets[key] ~= nil then
+    local snippets = S.get("snippets_list")
+    if snippets[key] ~= nil then
       local expanded = common.expandSnippet(tostring(snippets[key]), noctalia.clipboardText())
       noctalia.copyToClipboard(expanded, "text/plain")
       noctalia.osd.show("copy", "Copied snippet: " .. key)

@@ -2,15 +2,17 @@
 """GPU tuning (NVML), GPU lighting (OpenRGB) and DDC/CI monitor control for the System tab's Control Center cards.
 
   sys-gcc gpu                        JSON state of GPU 0 (no root needed)
-  sys-gcc gpu-set k=v ...            power=W (0 = default) core=MHz mem=MHz fan=PCT (-1 = auto); needs root (pkexec)
+  sys-gcc gpu-set k=v ...            power=W (0 = default) core=MHz mem=MHz fan=PCT (-1 = auto); needs root
+  sys-gcc gpu-fans                   fans follow a curve until stdin ends (then auto); needs root. JSON lines on stdin:
+                                     {"cmd":"config","curve":[[C, PCT], ...]} and {"cmd":"hb"} at least every 15 s
   sys-gcc rgb                        JSON: GPU lighting devices from `openrgb --list-devices` (modes + active one)
   sys-gcc rgb-set MODE RRGGBB BRI SPD  set every GPU device (MODE = one of its modes, or Off); BRI/SPD 0-100
   sys-gcc ddc                        JSON: DDC/CI displays (ddcutil) with their supported controls, or EDID names + error
   sys-gcc ddc-set DISPLAY CODE VAL   ddcutil setvcp
 """
-import ctypes, glob, json, os, re, shlex, shutil, subprocess, sys
+import ctypes, glob, json, os, re, select, shlex, shutil, signal, subprocess, sys, time
 
-NVML_LIBS = ["libnvidia-ml.so.1", "/run/opengl-driver/lib/libnvidia-ml.so.1"]   # pkexec clears LD_LIBRARY_PATH
+NVML_LIBS = ["libnvidia-ml.so.1", "/run/opengl-driver/lib/libnvidia-ml.so.1"]   # root does not get LD_LIBRARY_PATH
 VENDORS = {0x1458: "Gigabyte", 0x1043: "ASUS", 0x1462: "MSI", 0x3842: "EVGA", 0x19DA: "Zotac", 0x10DE: "NVIDIA"}
 SLIDERS = ["10", "12", "87", "62"]          # brightness, contrast, sharpness, speaker volume
 CHOICES = ["60", "14", "dc"]                # input source, colour preset, display (picture) mode
@@ -111,6 +113,50 @@ def parse_kv(args):
             raise ValueError("bad argument %r" % a)
         want[k] = int(v)
     return want
+
+
+def curve_pct(curve, temp):
+    """Linear between the sorted (temperature, percent) points, flat outside them."""
+    for (t0, p0), (t1, p1) in zip(curve, curve[1:]):
+        if temp <= t0:
+            return p0
+        if temp < t1:
+            return p0 + (p1 - p0) * (temp - t0) / (t1 - t0)
+    return curve[-1][1]
+
+
+def gpu_fans(nv, fd, silence=15):
+    """Hold GPU 0's fans on the curve sent over `fd`; returns an error or "". Always ends on the driver's own control."""
+    curve, buf, eff, pct, heard = None, b"", -99, None, time.monotonic()
+    try:
+        while True:
+            if select.select([fd], [], [], 1)[0]:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    return ""
+                heard = time.monotonic()
+                *lines, buf = (buf + chunk).split(b"\n")
+                for msg in map(json.loads, lines):
+                    if msg["cmd"] == "config":
+                        curve = sorted((float(t), float(p)) for t, p in msg["curve"])
+            elif time.monotonic() - heard > silence:
+                return ""
+            if not curve:
+                continue
+            temp = nv.call("GetTemperature", u, args=(0,))
+            if temp is None:
+                want = 100
+            else:
+                eff = max(temp, min(eff, temp + 3))       # 3 C cooler before it slows down
+                want = round(curve_pct(curve, eff))
+            # not manual any more: another helper ended after this one started
+            if want != pct or nv.call("GetFanControlPolicy_v2", u, args=(0,)) != 1:
+                pct = want
+                out = nv.apply({"fan": pct})
+                if out.get("error") or not out["fans"]:
+                    return out.get("error") or "this GPU has no fans to set"
+    finally:
+        nv.apply({"fan": -1})
 
 
 def run(cmd, timeout=20):
@@ -285,6 +331,13 @@ def main(argv):
             out = Nvml().state()
         elif cmd == "gpu-set":
             out = Nvml().apply(parse_kv(argv[2:]))
+        elif cmd == "gpu-fans":
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, lambda *_: sys.exit(0))
+            err = gpu_fans(Nvml(), 0)
+            if err:
+                raise RuntimeError(err)
+            return 0
         elif cmd == "rgb":
             out = rgb_state()
         elif cmd == "rgb-set" and len(argv) == 6 and re.fullmatch(r"[0-9a-fA-F]{6}", argv[3]) and argv[4].isdigit() and argv[5].isdigit():
@@ -300,7 +353,7 @@ def main(argv):
     except Exception as e:      # one JSON line either way: the daemon shows the message
         out = {"error": str(e)}
     print(json.dumps(out))
-    return 0
+    return 1 if cmd == "gpu-fans" else 0
 
 
 if __name__ == "__main__":
