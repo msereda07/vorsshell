@@ -98,7 +98,7 @@ class FlowTests(unittest.TestCase):
                 "bootId": "old-boot",
                 "umbrielUnset": ["animation.enabled"],
                 "noctalia": {"shellAnimPrev": True, "dndPrev": False, "desktopWidgetsHidden": True},
-                "docker": {"mode": "containers", "containers": [{"id": "aaa111", "name": "web"}]},
+                "docker": {"mode": "service", "units": ["docker.service"], "containers": [{"id": "aaa111", "name": "web"}]},
                 "powerProfile": {"prev": "balanced", "set": "performance"},
                 "cpuGovernor": {"prev": {"cpu0": "schedutil"}, "set": "performance"},
                 "services": {"user": ["syncthing.service"], "system": ["ollama.service"]},
@@ -120,9 +120,9 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(res["service"], {"rgbMode": "Breathing"})
             self.assertEqual(calls, [
                 ["noctalia", "msg", "config-set", "shell.animation.enabled", "true"],
-                ["docker", "start", "aaa111"],
                 ["powerprofilesctl", "set", "balanced"],
                 ["systemctl", "--user", "start", "--", "syncthing.service"],
+                ["docker", "start", "aaa111"],
             ])
             mock_pk.assert_not_called()
             self.assertFalse(os.path.exists(paths["state"]))
@@ -240,8 +240,12 @@ class FlowTests(unittest.TestCase):
             paths = self.make_paths(td)
             cpudir = os.path.join(td, "cpu")
             make_fake_cpufreq(cpudir, cpus=("cpu0",), initial="schedutil", writable=False)
+            order = []
 
             def fake_run(cmd, timeout=30):
+                order.append(cmd[:2])
+                if cmd[:2] == ["docker", "ps"]:
+                    return 0, "aaa111\tweb\n", ""
                 if cmd[:3] == ["systemctl", "is-active", "--quiet"]:
                     unit = cmd[-1]
                     return (0 if unit in ("docker.socket", "docker.service", "ollama.service") else 3), "", ""
@@ -254,6 +258,7 @@ class FlowTests(unittest.TestCase):
 
             def fake_pk(_py, subcmd, payload):
                 pk_calls.append((subcmd, payload))
+                order.append(["pkexec", subcmd])
                 return {"dockerUnits": payload.get("dockerUnits", []), "services": payload.get("services", []), "governor": True, "errors": []}, ""
 
             with mock.patch.object(G, "run_cmd", side_effect=fake_run), \
@@ -272,8 +277,10 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(pk_calls[0][1]["governor"], "performance")
                 self.assertEqual(res["state"]["services"]["user"], ["syncthing.service"])
                 self.assertEqual(res["state"]["services"]["system"], ["ollama.service"])
+                self.assertEqual(res["state"]["docker"]["containers"], [{"id": "aaa111", "name": "web"}])
 
                 pk_calls.clear()
+                order.clear()
                 lres = G.cmd_leave(paths, {}, cpu_root=cpudir)
                 self.assertEqual(len(pk_calls), 1)
                 self.assertEqual(pk_calls[0][0], "root-leave")
@@ -281,6 +288,8 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(pk_calls[0][1]["services"], ["ollama.service"])
                 self.assertEqual(pk_calls[0][1]["governors"], {"cpu0": "schedutil"})
                 self.assertFalse(lres["active"])
+                # containers that ran before start only once the daemon is back
+                self.assertLess(order.index(["pkexec", "root-leave"]), order.index(["docker", "start"]))
 
             # pkexec cancelled -> warning, un-applied root actions not saved, leave needs no pkexec
             with mock.patch.object(G, "run_cmd", side_effect=fake_run), \

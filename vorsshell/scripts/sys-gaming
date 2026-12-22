@@ -89,7 +89,7 @@ def survives_reboot(st):
     return {
         "active": True,
         "noctalia": {"shellAnimPrev": noc.get("shellAnimPrev")},
-        "docker": dk if dk.get("mode") == "containers" else {},
+        "docker": {"containers": dk.get("containers") or []},
         "powerProfile": st.get("powerProfile") or {},
         "services": {"user": (st.get("services") or {}).get("user") or []},
         "service": {"rgbMode": svc["rgbMode"]} if svc.get("rgbMode") else {},
@@ -540,6 +540,7 @@ def cmd_enter(paths, plan, cpu_root=None):
 
     # 5. Docker
     docker_mode = plan.get("docker") or "off"
+    running_before = []
     if docker_mode == "containers":
         if not shutil.which("docker"):
             warnings.append("Docker: docker CLI not found")
@@ -566,6 +567,8 @@ def cmd_enter(paths, plan, cpu_root=None):
             active_units = [u for u in DOCKER_UNITS if unit_active(u, user=False)]
             if active_units:
                 root_plan["dockerUnits"] = active_units
+                rc, out, _ = run_cmd(["docker", "ps", "--format", "{{.ID}}\t{{.Names}}"], timeout=10)
+                running_before = parse_docker_ps(out) if rc == 0 else []
             else:
                 applied.append("Docker service: already stopped")
 
@@ -640,7 +643,7 @@ def cmd_enter(paths, plan, cpu_root=None):
                 warnings.append(rerr)
             elif rres:
                 if rres.get("dockerUnits"):
-                    state["docker"] = {"mode": "service", "units": rres["dockerUnits"]}
+                    state["docker"] = {"mode": "service", "units": rres["dockerUnits"], "containers": running_before}
                     applied.append("Docker service: stopped")
                 if rres.get("services"):
                     state["services"]["system"] = rres["services"]
@@ -733,17 +736,9 @@ def cmd_leave(paths, opts=None, cpu_root=None):
         else:
             warnings.append("Desktop widgets restore: " + err.strip())
 
-    # 3. Docker
+    # 3. Docker service (containers start after step 7, once the daemon is back)
     dk = st.get("docker") or {}
-    if dk.get("mode") == "containers" and dk.get("containers"):
-        ids = [c["id"] for c in dk["containers"] if isinstance(c, dict) and c.get("id")]
-        if ids:
-            rc, _, err = run_cmd(["docker", "start"] + ids, timeout=60)
-            if rc == 0:
-                restored.append("Docker: restarted %d container%s" % (len(ids), "" if len(ids) == 1 else "s"))
-            else:
-                warnings.append("Docker start failed: " + err.strip())
-    elif dk.get("mode") == "service" and dk.get("units"):
+    if dk.get("mode") == "service" and dk.get("units"):
         root_plan["dockerUnits"] = dk["units"]
 
     # 4. Power profile
@@ -796,9 +791,18 @@ def cmd_leave(paths, opts=None, cpu_root=None):
                     restored.append("CPU governor: restored")
                 warnings.extend(rres.get("errors") or [])
 
+    # 8. Containers that ran before Gaming Mode
+    ids = [c["id"] for c in dk.get("containers") or [] if isinstance(c, dict) and c.get("id")]
+    if ids:
+        rc, _, err = run_cmd(["docker", "start"] + ids, timeout=60)
+        if rc == 0:
+            restored.append("Docker: restarted %d container%s" % (len(ids), "" if len(ids) == 1 else "s"))
+        else:
+            warnings.append("Docker start failed: " + err.strip())
+
     remove_file(paths["state"])
 
-    # 8. User custom on-disable command (always unprivileged)
+    # 9. User custom on-disable command (always unprivileged)
     hook = str(opts.get("onDisableCmd") or "").strip()
     if hook:
         rc, _, err = run_cmd(["sh", "-c", hook], timeout=20)
