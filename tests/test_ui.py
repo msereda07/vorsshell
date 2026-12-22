@@ -257,7 +257,7 @@ noctalia.state.set("agents_input", { count = 1, displayItems = { Q } })
 S.hub_requested_tab = { seq = 99, tab = "ports" }; onOpen(""); assert(key("hub-scroll-ports"), "asked for before this panel existed"); goTab("agents")
 assert(text("Weekly limit · 71%") and text("Which one?") and not text("Last 30 days"))
 assert(key("rail-btn-gaming") and key("rail-btn-packages") and not key("rail-btn-_tools"))
-for _, id in ipairs({ "awake", "night", "clipboard", "snippets", "gaming", "capture", "media", "ports", "cleaner", "packages", "system", "shelf", "agents" }) do
+for _, id in ipairs({ "awake", "night", "clipboard", "snippets", "gaming", "capture", "media", "docker", "ports", "cleaner", "packages", "system", "shelf", "agents" }) do
   key("rail-btn-" .. id).props.onClick(); assert(key("hub-scroll-" .. id), id); update()
 end
 key("rail-btn-gaming").props.onClick(); assert(text("Gaming Mode") and not text("Text Snippets"))
@@ -311,6 +311,73 @@ assert(key("hub-scroll-gaming") and not key("hub-root").props.border)
     "shortcut": ("shortcut_gaming.luau", r"""
 noctalia.state.set("gaming_status", { active = true }); assert(S.active == true)
 onClick(); assert(S.service_cmd.action == "gaming_toggle"); onRightClick(); assert(S.hub_requested_tab.tab == "gaming")
+"""),
+    "docker": ("panel_hub.luau", r"""
+-- What sys-docker would print, by command. Answers come at once unless HOLD is set.
+local OUT, FORM, HOLD, LATE = {}, nil, false, {}
+local write = noctalia.writeFile
+noctalia.writeFile = function(p, t) if string.find(p, "docker-form", 1, true) then FORM = t; return true end return write(p, t) end
+noctalia.commandExists = function() return true end
+noctalia.runInTerminal = function(c) table.insert(RUNS, "term " .. c); return true end
+noctalia.runAsync = function(a, cb)
+  table.insert(RUNS, table.concat(a, " "))
+  if a[3] ~= "/p/scripts/sys-docker" or not cb then return true end
+  local answer = function() cb({ exitCode = 0, stdout = OUT[a[4]] or { ok = true } }) end
+  if HOLD then table.insert(LATE, answer) else answer() end
+  return true
+end
+local function c(id, name, project, st, more)
+  local t = { id = id, name = name, project = project, state = st, status = if st == "running" then "Up 2 hours" else "Exited (0)", image = "img:" .. id, health = "", created = 1, exit = 0, service = "", file = "",
+    copy = false, oneoff = false, temporary = false, restart = "no", networks = { "net" }, volumes = { { from = "data", to = "/data" } }, ports = {}, open = {}, canPorts = true }
+  for k, v in pairs(more or {}) do t[k] = v end
+  return t
+end
+local web = c("w1", "shop-web-1", "shop", "running", { file = "/shop/compose.yml", created = 5, ports = { { host = "127.0.0.1:80", target = "80/tcp" } },
+  open = { { host = "127.0.0.1:80", target = "80/tcp", port = 80, lan = false, url = "http://localhost:80" } } })
+OUT.list = { ok = true, containers = { c("z1", "alone", "", "exited", { created = 9 }), c("d1", "shop-db-1", "shop", "exited"), web, c("b1", "blog-1", "blog", "exited"), c("t1", "temp", "", "running", { temporary = true }) } }
+local function order() -- container and group keys, top to bottom
+  local o = {}
+  local function walk(n) local k = tostring(n.props.key); local g = string.match(k, "^dk%-group%-(.*)$") or string.match(k, "^dk%-head%-(.*)$"); if g then table.insert(o, g) end; for i = 1, #(n.children or {}) do walk(n.children[i]) end end
+  walk(trees[1]); return table.concat(o, " ")
+end
+local function click(k) assert(key(k), "missing " .. k).props.onClick() end
+OUT.list, S._ok = { ok = false, kind = "down", error = "Docker is not running." }, OUT.list
+onOpen("docker"); assert(text("Docker is not running.") and key("dk-new").props.enabled == false)
+click("dk-start-service"); assert(ran("systemctl start docker.service")); OUT.list = S._ok
+NOW += 1000; update(); assert(text("Docker is not running."), "too early to ask again"); NOW += 5000; update()
+-- grouped is the default: running first, containers without a project last
+assert(order() == "shop w1 d1 blog b1  t1 z1", order()); assert(text("1/2 running") and text("2 running · 3 not running"))
+key("dk-sort").props.onChange(1); assert(order() == "blog b1 shop d1 w1  z1 t1", order()); assert(FILE.docker_sort == "name")
+key("dk-sort").props.onChange(2); assert(order() == "shop w1 d1 blog b1  z1 t1", order())
+key("dk-sort").props.onChange(3); key("dk-view").props.onChange("1", "list"); assert(order() == "w1 z1 b1 d1 t1", order()); assert(FILE.docker_view == "list")
+key("dk-view").props.onChange("0", "grouped"); key("dk-sort").props.onChange(0)
+click("dk-group-shop"); assert(order() == "shop blog b1  t1 z1", order()); click("dk-group-shop")
+-- start, stop, whole groups
+click("dk-power-w1"); assert(ran("sys-docker stop w1")); click("dk-power-d1"); assert(ran("sys-docker start d1"))
+click("dk-all-start-shop"); click("dk-all-stop-shop"); assert(not key("dk-all-stop-") and not key("dk-all-start-"), "unrelated containers have no group buttons")
+HOLD = true; click("dk-power-w1"); assert(text("Stopping…") and not key("dk-power-w1").props.enabled); HOLD = false; for _, f in ipairs(LATE) do f() end; assert(key("dk-power-w1").props.enabled)
+click("dk-chip-w1-1"); assert(ran("xdg-open http://localhost:80"))
+-- removing takes two confirmations, on different sides
+RUNS = {}; click("dk-head-w1"); click("dk-remove-w1"); assert(text("Remove shop-web-1?") and text("stopped first") and not ran("sys-docker remove"))
+assert(key("dk-confirm-row").children[2] == key("dk-confirm-1")); click("dk-confirm-1"); assert(not ran("sys-docker remove") and key("dk-confirm-row").children[2] == key("dk-confirm-cancel"))
+click("dk-confirm-cancel"); assert(not key("dk-confirm")); click("dk-remove-w1"); assert(key("dk-confirm-1"), "starts over"); click("dk-confirm-1"); click("dk-confirm-2"); assert(ran("sys-docker remove w1") and not key("dk-confirm"))
+click("dk-remove-w1"); click("dk-confirm-1"); goTab("ports"); goTab("docker"); assert(not key("dk-confirm"), "leaving the tab cancels")
+RUNS = {}; click("dk-power-t1"); assert(not ran("stop t1") and text("Remove temp?"), "stopping a --rm container deletes it"); click("dk-confirm-cancel")
+click("dk-all-prune-shop"); click("dk-confirm-1"); click("dk-confirm-2"); assert(ran("sys-docker prune d1") and not ran("w1"), "only stopped ones")
+-- ports: shows what happens, asks once, keeps the form when it fails
+click("dk-head-w1"); click("dk-ports-w1"); assert(text("is replaced") and key("dk-compose-file")); click("dk-port-add")
+local hosts = {}; find(function(n) if n.kind == "input" and string.find(n.props.key, "dk-host-", 1, true) then table.insert(hosts, n) end return false end); assert(#hosts == 2 and hosts[1].props.value == "127.0.0.1:80")
+hosts[1].props.onChange("81"); OUT.apply = { ok = false, kind = "error", error = "Port 81 is taken." }; click("dk-form-ok"); assert(not FORM); click("dk-form-ok")
+assert(FORM.op == "ports" and FORM.id == "w1" and FORM.ports[1].host == "81" and #FORM.ports == 2 and ran("apply /d/docker-form.json")); assert(text("Port 81 is taken.") and not ran("81"), "values stay out of the arguments")
+OUT.apply = nil; click("dk-form-ok"); click("dk-form-ok"); assert(not key("dk-form"))
+-- another instance, and a new container
+click("dk-head-d1"); if not key("dk-clone-d1") then click("dk-head-d1") end
+OUT.draft = { ok = true, name = "shop-db-2", ports = { { host = "127.0.0.1:81", target = "80/tcp" } }, shared = { "data" } }
+click("dk-clone-d1"); assert(text("Uses the same data as shop-db-1: data")); click("dk-form-ok"); assert(FORM.op == "clone" and FORM.name == "shop-db-2" and FORM.ports[1].host == "127.0.0.1:81")
+click("dk-new"); find(function(n) return string.find(tostring(n.props.key), "dk-image-", 1, true) ~= nil end).props.onChange(" redis:8 ")
+OUT.apply = { ok = false, kind = "noimage", error = "Not here" }; click("dk-form-ok"); click("dk-pull"); assert(ran("term docker pull redis:8;"))
+click("dk-form-cancel"); click("dk-head-w1"); if not key("dk-logs-w1") then click("dk-head-w1") end; click("dk-logs-w1"); click("dk-shell-w1"); assert(ran("term docker logs") and ran("term docker exec -it w1 sh"))
+OUT.list = { ok = true, containers = {} }; click("dk-refresh"); assert(text("No containers"))
 """),
     "launcher": ("launcher.luau", r"""onQuery(""); assert(#trees.results > 10); onActivate("hub:settings"); assert(S.hub_requested_tab.tab == "settings")"""),
 }

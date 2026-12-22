@@ -280,6 +280,10 @@ def({ key = "clock_format", t = "string", default = "{:%H:%M:%S}", label = "Cloc
 def({ key = "date_format", t = "string", default = "{:%a %d}", label = "Date format", hint = "For example {:%a %d} or {:%d.%m}" })
 def({ key = "panel_glow", t = "bool", default = true, label = "Light around the panel", hint = "The pill's light continues around the open panel" })
 
+-- Chosen in the Docker tab itself.
+def({ key = "docker_view", t = "select", default = "grouped", options = opts({ { "grouped", "Grouped" }, { "list", "List" } }) })
+def({ key = "docker_sort", t = "select", default = "status", options = opts({ { "status", "Running first" }, { "name", "Name" }, { "newest", "Newest" }, { "port", "Port" }, { "image", "Image" } }) })
+
 S.PILL_ROWS = { DEFS.idle_width, DEFS.max_width, DEFS.clock_format, DEFS.date_format, DEFS.panel_glow }
 
 -- An event's own rows, next to its animation.

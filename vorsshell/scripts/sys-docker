@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""VorsShell Docker helper. Talks to the local Docker Engine API over its unix socket and prints one JSON object.
+  list | draft ID                          read only
+  start|stop|restart|pause|remove|prune ID...   start also resumes; remove stops first; prune never stops anything
+  apply FILE                               FILE holds {"op": "new"|"clone"|"ports", ...} and is deleted after reading
+Run with `python3 -I`. Environment variables of containers are never printed: they often hold passwords."""
+import concurrent.futures, copy, errno, http.client, ipaddress, json, os, re, socket, subprocess, sys
+from datetime import datetime
+from urllib.parse import quote
+
+COMPOSE = "com.docker.compose."
+COPY_OF = "vorsshell.copy-of-project"  # groups our copies with their project without Compose managing them
+NAME_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]+\Z")
+IMAGE_RE = re.compile(r"[a-zA-Z0-9][\w./:@-]*\Z", re.A)
+
+
+class Fail(Exception):
+    def __init__(self, text, kind="error", status=0):
+        super().__init__(text)
+        self.kind, self.status = kind, status
+
+
+# ── Engine API ──────────────────────────────────────────────────────────────
+
+def socket_path():
+    host = os.environ.get("DOCKER_HOST", "")
+    if host.startswith("unix://"):
+        return host[7:]
+    if host:
+        raise Fail("DOCKER_HOST points at another computer (%s). Only the local Docker is supported." % host)
+    rootless = os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "docker.sock")
+    return "/var/run/docker.sock" if os.path.exists("/var/run/docker.sock") or not os.path.exists(rootless) else rootless
+
+
+class Connection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(socket_path())
+
+
+def api(method, path, body=None, timeout=None):
+    conn = Connection("localhost", timeout=timeout)
+    try:
+        conn.request(method, path, None if body is None else json.dumps(body), {"Content-Type": "application/json"})
+        res = conn.getresponse()
+        data = res.read()
+    except PermissionError:
+        raise Fail("Your user may not use Docker. Add it to the docker group and log in again.", "denied")
+    except (FileNotFoundError, ConnectionRefusedError):
+        raise Fail("Docker is not running.", "down")
+    except (OSError, http.client.HTTPException) as e:
+        raise Fail("Docker did not answer: %s" % (e or type(e).__name__))
+    finally:
+        conn.close()
+    if res.status >= 400:
+        try:
+            text = json.loads(data)["message"]
+        except (ValueError, KeyError, TypeError):
+            text = "Docker error %d" % res.status
+        raise Fail(text, status=res.status)
+    return json.loads(data) if data.strip() else None
+
+
+def path_of(cid, action=""):
+    return "/containers/" + quote(cid, safe="") + action
+
+
+def inspect(cid):
+    return api("GET", path_of(cid, "/json"), timeout=10)
+
+
+# ── Ports ───────────────────────────────────────────────────────────────────
+# In a form: host "127.0.0.1:8000", "*:8000" (every address) or "8000" (this computer only), target "8000/tcp".
+
+def port_number(text):
+    if not re.fullmatch(r"[0-9]{1,5}", text) or not 1 <= int(text) <= 65535:
+        raise Fail("“%s” is not a port. Use a number from 1 to 65535." % text)
+    return str(int(text))
+
+
+def parse_host(text):
+    """-> (HostIp, HostPort) as Docker wants them. An empty port lets Docker pick a free one."""
+    ip, _, port = text.strip().rpartition(":")
+    ip = ip.strip("[]")
+    if ip == "*":
+        ip = ""
+    elif ip == "":
+        ip = "127.0.0.1"
+    else:
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            raise Fail("“%s” is not an address. Use 8080, *:8080 or 127.0.0.1:8080." % text)
+    return ip, port_number(port.strip()) if port.strip() else ""
+
+
+def format_host(ip, port):
+    return "%s:%s" % ("*" if not ip else "[%s]" % ip if ":" in ip else ip, "" if port in ("", "0", None) else port)
+
+
+def parse_target(text):
+    port, _, proto = text.strip().lower().partition("/")
+    if (proto or "tcp") not in ("tcp", "udp", "sctp"):
+        raise Fail("“%s” is not a protocol. Use tcp or udp." % proto)
+    return "%s/%s" % (port_number(port), proto or "tcp")
+
+
+def parse_ports(rows):
+    """Form rows -> HostConfig.PortBindings."""
+    out, seen = {}, []
+    for row in rows or []:
+        host, target = str(row.get("host") or ""), str(row.get("target") or "")
+        if not host.strip() and not target.strip():
+            continue
+        if not target.strip():
+            raise Fail("Enter the container port for %s." % host)
+        target = parse_target(target)
+        ip, port = parse_host(host)
+        want = (ip, port, target.split("/")[1])
+        if port and any(overlaps(want, s) for s in seen):
+            raise Fail("Port %s is listed twice." % port)
+        seen.append(want)
+        out.setdefault(target, []).append({"HostIp": ip, "HostPort": port})
+    return out
+
+
+def is_any(ip):
+    return ip in ("", "0.0.0.0", "::")
+
+
+def overlaps(a, b):
+    return a[1:] == b[1:] and (a[0] == b[0] or is_any(a[0]) or is_any(b[0]))
+
+
+def used_ports(containers):
+    """[((ip, port, proto), container id, name)] of running containers, from /containers/json."""
+    return [((p.get("IP", ""), str(p["PublicPort"]), p["Type"]), c["Id"], c["Names"][0].lstrip("/"))
+            for c in containers for p in c.get("Ports") or [] if p.get("PublicPort")]
+
+
+def busy(ip, port, proto):
+    """Why this host port cannot be bound, or None. A port we may not bind (<1024) counts as free: Docker may."""
+    if proto == "sctp":
+        return None
+    v6 = ":" in ip
+    with socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_DGRAM if proto == "udp" else socket.SOCK_STREAM) as s:
+        if proto == "tcp":
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # ignore old connections, still sees listeners
+        try:
+            s.bind((ip, int(port)))
+        except OSError as e:
+            if e.errno == errno.EADDRINUSE:
+                return "Port %s is already used by another program." % port
+            if e.errno == errno.EADDRNOTAVAIL:
+                return "%s is not an address of this computer." % ip
+    return None
+
+
+def check_free(bindings, used, own=""):
+    mine = [u for u, cid, _ in used if cid == own]
+    for target, hosts in bindings.items():
+        for h in hosts:
+            want = (h["HostIp"], h["HostPort"], target.split("/")[1])
+            if not want[1] or any(overlaps(want, m) for m in mine):
+                continue
+            for u, cid, name in used:
+                if cid != own and overlaps(want, u):
+                    raise Fail("Port %s is already used by %s." % (want[1], name))
+            why = busy(*want)
+            if why:
+                raise Fail(why)
+
+
+def port_rows(d):
+    """Configured ports, for the form."""
+    return [{"host": format_host(b.get("HostIp"), b.get("HostPort")), "target": target}
+            for target, hosts in sorted((d["HostConfig"].get("PortBindings") or {}).items(), key=lambda t: int(t[0].split("/")[0]))
+            for b in hosts or [{}]]
+
+
+def open_ports(d):
+    """Ports that are really open now; a stopped container has none."""
+    out = []
+    for target, hosts in (d["NetworkSettings"].get("Ports") or {}).items():
+        for b in hosts or []:
+            ip, port = b.get("HostIp", ""), b.get("HostPort", "")
+            row = {"host": format_host("" if is_any(ip) else ip, port), "target": target, "port": int(port or 0), "lan": is_any(ip)}
+            if target.endswith("/tcp"):
+                at = "localhost" if is_any(ip) or ip in ("127.0.0.1", "::1") else "[%s]" % ip if ":" in ip else ip
+                row["url"] = "%s://%s:%s" % ("https" if target == "443/tcp" else "http", at, port)
+            if row not in out:  # IPv4 and IPv6 of the same port
+                out.append(row)
+    return sorted(out, key=lambda r: r["port"])
+
+
+# ── List ────────────────────────────────────────────────────────────────────
+
+def project_of(labels):
+    # `compose build` bakes the project and service labels into the image, so a plain `docker run` of it
+    # carries them too. Only containers that Compose itself made have "oneoff".
+    if COMPOSE + "oneoff" in labels:
+        return labels.get(COMPOSE + "project", "")
+    return labels.get(COPY_OF, "")
+
+
+def epoch(text):
+    try:
+        t = datetime.fromisoformat(re.sub(r"\.\d+", "", text or "").replace("Z", "+00:00")).timestamp()
+        return int(t) if t > 0 else 0
+    except ValueError:
+        return 0
+
+
+def own_network(mode):
+    """False when the container has no ports of its own: it uses the host's or another container's network."""
+    return not (mode == "host" or mode == "none" or mode.startswith("container:"))
+
+
+def named_volumes(d):
+    """Volumes and folders the user chose. Anonymous volumes are not in the configuration."""
+    asked = [b.split(":")[0] for b in d["HostConfig"].get("Binds") or []] + [m.get("Source") for m in d["HostConfig"].get("Mounts") or []]
+    return [m for m in d.get("Mounts") or [] if (m.get("Name") if m.get("Type") == "volume" else m.get("Source")) in asked]
+
+
+def summary(d, status=""):
+    cfg, host, st = d["Config"], d["HostConfig"], d["State"]
+    labels = cfg.get("Labels") or {}
+    project = project_of(labels)
+    composed = COMPOSE + "oneoff" in labels
+    return {
+        "id": d["Id"], "name": d["Name"].lstrip("/"), "image": cfg.get("Image", ""),
+        "state": st.get("Status", ""), "status": status, "health": (st.get("Health") or {}).get("Status", ""),
+        "exit": st.get("ExitCode", 0), "created": epoch(d.get("Created")),
+        "project": project, "service": labels.get(COMPOSE + "service", "") if composed else "",
+        "copy": bool(project) and not composed, "oneoff": composed and labels.get(COMPOSE + "oneoff") == "True",
+        "file": labels.get(COMPOSE + "project.config_files", "").split(",")[0] if composed else "",
+        "temporary": bool(host.get("AutoRemove")), "restart": (host.get("RestartPolicy") or {}).get("Name") or "no",
+        "networks": sorted((d["NetworkSettings"].get("Networks") or {})),
+        "volumes": [{"from": m.get("Name") or m.get("Source", ""), "to": m.get("Destination", "")} for m in d.get("Mounts") or []],
+        "ports": port_rows(d), "open": open_ports(d), "canPorts": own_network(host.get("NetworkMode") or ""),
+    }
+
+
+def cmd_list():
+    out = []
+    # ponytail: one inspect per container (a few ms each); switch to /events if someone runs hundreds.
+    for c in api("GET", "/containers/json?all=1", timeout=5):
+        try:
+            out.append(summary(inspect(c["Id"]), c.get("Status", "")))
+        except Fail as e:
+            if e.status != 404:  # removed in the meantime
+                raise
+    return {"containers": out}
+
+
+def next_name(name, taken):
+    m = re.fullmatch(r"(.*?)([-_])(\d{1,4})", name)
+    base, sep, n = (m[1], m[2], int(m[3])) if m else (name, "-", 1)
+    while True:
+        n += 1
+        if "%s%s%d" % (base, sep, n) not in taken:
+            return "%s%s%d" % (base, sep, n)
+
+
+def cmd_draft(cid):
+    """What a copy could look like: a free name, free ports, and what it would share with the original."""
+    d, everyone = inspect(cid), api("GET", "/containers/json?all=1", timeout=5)
+    used, rows, taken = used_ports(everyone), port_rows(d), []
+    for row in rows:
+        ip, port = parse_host(row["host"])
+        proto = row["target"].split("/")[1]
+        if port:
+            for n in range(int(port) + 1, 65536):
+                want = (ip, str(n), proto)
+                if not any(overlaps(want, u) for u in [u for u, _, _ in used] + taken) and not busy(*want):
+                    taken.append(want)
+                    row["host"] = format_host(ip, str(n))
+                    break
+    names = {n.lstrip("/") for c in everyone for n in c["Names"]}
+    return {"name": next_name(d["Name"].lstrip("/"), names), "ports": rows,
+            "shared": [m.get("Name") or m.get("Source") for m in named_volumes(d) if m.get("RW")]}
+
+
+# ── Actions ─────────────────────────────────────────────────────────────────
+
+def ignore(statuses, method, path):
+    try:
+        api(method, path)
+    except Fail as e:
+        if e.status not in statuses:
+            raise
+
+
+def start(cid):
+    api("POST", path_of(cid, "/unpause" if inspect(cid)["State"].get("Paused") else "/start"))
+
+
+def stop(cid):
+    if inspect(cid)["State"].get("Paused"):  # a paused process cannot react to the stop signal
+        api("POST", path_of(cid, "/unpause"))
+    api("POST", path_of(cid, "/stop"))
+
+
+def remove(cid):
+    temporary = inspect(cid)["HostConfig"].get("AutoRemove")
+    stop(cid)
+    # A --rm container removes itself when it stops: 404 when done, 409 while busy with it.
+    ignore((404, 409) if temporary else (404,), "DELETE", path_of(cid))
+
+
+ACTIONS = {
+    "start": start, "stop": stop, "remove": remove,
+    "restart": lambda cid: api("POST", path_of(cid, "/restart")),
+    "pause": lambda cid: api("POST", path_of(cid, "/pause")),
+    "prune": lambda cid: api("DELETE", path_of(cid)),  # Docker refuses this for a running container
+}
+
+
+def compose_first(action, ids):
+    """Compose knows the start order of a project. Whatever it does not manage or finish, the API does after it."""
+    services = {}
+    for cid in ids:
+        labels = inspect(cid)["Config"].get("Labels") or {}
+        if labels.get(COMPOSE + "oneoff") == "False":
+            services.setdefault(labels.get(COMPOSE + "project", ""), set()).add(labels.get(COMPOSE + "service", ""))
+    for project, names in services.items():
+        try:
+            subprocess.run(["docker", "compose", "-p", project, action, *sorted(names)], cwd="/", stdin=subprocess.DEVNULL, capture_output=True)
+        except OSError:
+            pass
+
+
+def cmd_act(action, *ids):
+    if action in ("start", "stop") and len(ids) > 1:
+        compose_first(action, ids)
+    errors = []
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for job in [pool.submit(ACTIONS[action], cid) for cid in ids]:
+            try:
+                job.result()
+            except Fail as e:
+                errors.append(e)
+    if errors:
+        raise Fail("\n".join(dict.fromkeys(map(str, errors))), errors[0].kind)
+    return {}
+
+
+def image_ref(d):
+    """The tag may point at a newer image by now; a copy must run what the original runs."""
+    try:
+        if api("GET", "/images/%s/json" % quote(d["Config"]["Image"], safe="/:@"), timeout=10)["Id"] == d["Image"]:
+            return d["Config"]["Image"]
+    except Fail as e:
+        if e.status != 404:
+            raise
+    return d["Image"]
+
+
+def spec_of(d, bindings, same):
+    """Create request for a container like `d`. `same`: it replaces `d`, so it also keeps its anonymous volumes,
+    fixed addresses and labels. Returns (body, networks to connect afterwards)."""
+    cfg, host = copy.deepcopy(d["Config"]), copy.deepcopy(d["HostConfig"])
+    mode = host.get("NetworkMode") or "default"
+    if cfg.get("Hostname") == d["Id"][:12] or not own_network(mode):
+        cfg.pop("Hostname", None)  # Docker made this one up, or it belongs to the other container
+    if own_network(mode):
+        host["PortBindings"] = bindings
+        cfg["ExposedPorts"] = {**(cfg.get("ExposedPorts") or {}), **{t: {} for t in bindings}}
+    else:
+        cfg.pop("ExposedPorts", None)
+        host["PortBindings"] = {}
+
+    labels = cfg.get("Labels") or {}
+    if same:
+        named = [id(m) for m in named_volumes(d)]
+        for m in d.get("Mounts") or []:
+            if m.get("Type") == "volume" and id(m) not in named:
+                asked = [x for x in host.get("Mounts") or [] if x.get("Target") == m["Destination"]]
+                if asked:
+                    asked[0]["Source"] = m["Name"]
+                else:
+                    host["Binds"] = (host.get("Binds") or []) + ["%s:%s%s" % (m["Name"], m["Destination"], "" if m.get("RW") else ":ro")]
+    else:
+        project = project_of(labels)
+        labels = {k: v for k, v in labels.items() if not k.startswith(COMPOSE)}
+        if project:
+            labels[COPY_OF] = project
+    cfg["Labels"] = labels
+
+    main, rest = {}, {}
+    if own_network(mode):
+        for net, e in (d["NetworkSettings"].get("Networks") or {}).items():
+            end = {k: e[k] for k in ("Links", "DriverOpts") + (("IPAMConfig",) if same else ()) if e.get(k)}
+            aliases = [a for a in e.get("Aliases") or [] if a not in (d["Id"][:12], d["Name"].lstrip("/"))]
+            if aliases:
+                end["Aliases"] = aliases
+            if mode in (net, e.get("NetworkID")):
+                main[net] = end
+            elif not (net == "bridge" and mode == "default"):
+                rest[net] = end
+    main.pop("bridge", None)
+    return {**cfg, "HostConfig": host, "NetworkingConfig": {"EndpointsConfig": main}}, rest
+
+
+def create(name, body, networks):
+    cid = api("POST", "/containers/create" + ("?name=" + quote(name) if name else ""), body)["Id"]
+    try:
+        for net, end in networks.items():
+            api("POST", "/networks/%s/connect" % quote(net, safe=""), {"Container": cid, "EndpointConfig": end})
+    except BaseException:
+        ignore((404,), "DELETE", path_of(cid))  # without v=1: a replacement uses the volumes of the old container
+        raise
+    return cid
+
+
+def check_name(name):
+    if not NAME_RE.match(name):
+        raise Fail("Use letters, numbers, dots, dashes and underscores for the name.")
+    return name
+
+
+def launch(name, body, networks):
+    """Create and start; a container that cannot start is removed again, with the empty volumes made for it."""
+    cid = create(name, body, networks)
+    try:
+        api("POST", path_of(cid, "/start"))
+    except BaseException:
+        ignore((404,), "DELETE", path_of(cid, "?v=1&force=1"))
+        raise
+    return {"id": cid}
+
+
+def op_new(form):
+    image, name = str(form.get("image") or "").strip(), str(form.get("name") or "").strip()
+    if not IMAGE_RE.match(image):
+        raise Fail("Enter an image, for example nginx:alpine.")
+    if name:
+        check_name(name)
+    env = [line.strip() for line in str(form.get("env") or "").splitlines() if line.strip()]
+    for line in env:
+        if not re.match(r"[^=\s]+=", line):
+            raise Fail("Write each variable as NAME=value.")
+    bindings = parse_ports(form.get("ports"))
+    check_free(bindings, used_ports(api("GET", "/containers/json", timeout=5)))
+    body = {"Image": image, "Env": env, "ExposedPorts": {t: {} for t in bindings}, "HostConfig": {"PortBindings": bindings}}
+    try:
+        return launch(name, body, {})
+    except Fail as e:
+        if e.status == 404 and "image" in str(e).lower():
+            raise Fail("The image %s is not on this computer yet." % image, "noimage")
+        raise
+
+
+def op_clone(form):
+    d = inspect(form["id"])
+    name, bindings = check_name(str(form.get("name") or "").strip()), parse_ports(form.get("ports"))
+    if own_network(d["HostConfig"].get("NetworkMode") or ""):
+        check_free(bindings, used_ports(api("GET", "/containers/json", timeout=5)))
+    body, networks = spec_of({**d, "Config": {**d["Config"], "Image": image_ref(d)}}, bindings, same=False)
+    return launch(name, body, networks)
+
+
+def op_ports(form):
+    """Docker cannot change the ports of a container, so replace it. The old one stays until the new one runs."""
+    d, bindings = inspect(form["id"]), parse_ports(form.get("ports"))
+    cid, name, st = d["Id"], d["Name"].lstrip("/"), d["State"]
+    if d["HostConfig"].get("AutoRemove"):
+        raise Fail("%s was started with --rm and would be deleted. Add an instance with other ports instead." % name)
+    if st.get("Paused") or st.get("Restarting"):
+        raise Fail("Resume or stop %s first." % name)
+    if not own_network(d["HostConfig"].get("NetworkMode") or ""):
+        raise Fail("%s uses another network and has no ports of its own." % name)
+    everyone = api("GET", "/containers/json?all=1", timeout=5)
+    for c in everyone:
+        if (c.get("HostConfig") or {}).get("NetworkMode") == "container:" + cid:
+            raise Fail("%s uses the network of %s and would lose it. Change the ports where both are defined." % (c["Names"][0].lstrip("/"), name))
+    check_free(bindings, used_ports(everyone), own=cid)
+    body, networks = spec_of({**d, "Config": {**d["Config"], "Image": image_ref(d)}}, bindings, same=True)
+
+    new = None
+    api("POST", path_of(cid, "/rename?name=" + quote(name + "-before-port-change")))
+    try:
+        new = create(name, body, networks)
+        if st.get("Running"):
+            api("POST", path_of(cid, "/stop"))
+            api("POST", path_of(new, "/start"))
+    except BaseException:
+        if new:
+            ignore((404,), "DELETE", path_of(new, "?force=1"))  # without v=1: its volumes are the old container's
+        api("POST", path_of(cid, "/rename?name=" + quote(name)))
+        if st.get("Running"):
+            api("POST", path_of(cid, "/start"))
+        raise
+    api("DELETE", path_of(cid))  # without v=1: the new container uses its volumes
+    return {"id": new}
+
+
+def cmd_apply(path):
+    with open(path, encoding="utf-8") as f:
+        form = json.load(f)
+    os.unlink(path)  # may hold passwords
+    return {"new": op_new, "clone": op_clone, "ports": op_ports}[form["op"]](form)
+
+
+# ── Main ────────────────────────────────────────────────────────────────────
+
+def run(args):
+    try:
+        cmd, rest = args[0], args[1:]
+        fn = {"list": cmd_list, "draft": cmd_draft, "apply": cmd_apply}.get(cmd) or (lambda *ids: cmd_act(cmd, *ids))
+        return {"ok": True, **fn(*rest)}
+    except Fail as e:
+        return {"ok": False, "kind": e.kind, "error": str(e)}
+    except Exception as e:
+        return {"ok": False, "kind": "error", "error": "%s: %s" % (type(e).__name__, e)}
+
+
+def detached(args):
+    """Noctalia stops a command after 60 s and its whole group with it. Finish the work in a session of its own,
+    so a slow stop never leaves a container half replaced."""
+    r, w = os.pipe()
+    if os.fork():
+        os.close(w)
+        with os.fdopen(r, encoding="utf-8") as f:
+            return f.read()
+    os.close(r)
+    os.setsid()
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)
+    try:
+        with os.fdopen(w, "w", encoding="utf-8") as f:
+            f.write(json.dumps(run(args)))
+    finally:
+        os._exit(0)
+
+
+if __name__ == "__main__":
+    argv = sys.argv[1:]
+    if not argv or argv[0] not in ("list", "draft", "apply", *ACTIONS) or (len(argv) < 2) != (argv[0] == "list"):
+        sys.exit(__doc__)
+    print(json.dumps(run(argv)) if argv[0] in ("list", "draft") else detached(argv))

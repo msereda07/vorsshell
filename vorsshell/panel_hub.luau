@@ -16,6 +16,7 @@ local tabSettingsMod = require("./lib/tab_settings.luau")
 local tabUtilitiesMod = require("./lib/tab_utilities.luau")
 local tabShelfMod = require("./lib/tab_shelf.luau")
 local tabToolsMod = require("./lib/tab_tools.luau")
+local tabDockerMod = require("./lib/tab_docker.luau")
 
 local PANEL_W = 680
 local PANEL_H = 580
@@ -29,7 +30,7 @@ local SECTIONS = {
   { id = "shelf", label = "Shelf", glyph = "box" },
 }
 
--- Each tool is one section of a shared view.
+-- Each tool with a `view` is one section of that shared view.
 local TOOLS = {
   { id = "awake", view = "utilities", label = "Keep Awake", hint = "Prevent idle sleep", glyph = "coffee" },
   { id = "night", view = "utilities", label = "Night Light", hint = "Display warmth", glyph = "moon" },
@@ -38,6 +39,7 @@ local TOOLS = {
   { id = "gaming", view = "utilities", label = "Gaming Mode", hint = "Cooling, Docker, animations & more", glyph = "device-gamepad-2" },
   { id = "capture", view = "tools", label = "Capture", hint = "Screenshots & screen recording", glyph = "camera" },
   { id = "media", view = "tools", label = "Media", hint = "Convert and compress with ffmpeg", glyph = "movie" },
+  { id = "docker", label = "Docker", glyph = "brand-docker" },
   { id = "ports", view = "tools", label = "Ports", hint = "Listening ports", glyph = "plug" },
   { id = "cleaner", view = "tools", label = "Cleaner", hint = "Nix store, journal & old downloads", glyph = "trash" },
   { id = "packages", view = "tools", label = "Packages", hint = "Nix profile & Flatpak apps", glyph = "package" },
@@ -79,6 +81,7 @@ local views = {
   utilities = tabUtilitiesMod.create(function() if isOpen then render() end end),
   shelf = tabShelfMod.create(function() if isOpen then render() end end),
   tools = tabToolsMod.create(function() if isOpen then render() end end),
+  docker = tabDockerMod.create(function() if isOpen then render() end end),
 }
 
 local function currentView(): any
@@ -497,6 +500,10 @@ end
 function update()
   if not isOpen then
     return
+  end
+  local view = currentView()
+  if view.onTick then
+    view.onTick()
   end
   render()
 end

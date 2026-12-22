@@ -12,11 +12,11 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - `vorsshell/panel_menu.luau` — optional quick popup on pill click while an agent is working/waiting/done (`agent_popup_enabled`, off by default; `menu_glow`); when it is off the glow goes around the hub or the whole Control Center (`panel_glow`).
 - `vorsshell/layer_shelf_{strip,card}.luau` — `[[layer]]` edge strip that opens the minimal shelf card on hover. Their settings live in the hub's Shelf tab.
 - `vorsshell/panel_{agents,system,utilities,tools}.luau` — optional standalone individual tab panels.
-- `vorsshell/lib/{common,settings,pill_view,ui_helpers,question_card,tab_agents,tab_settings,tab_system,tab_gaming,tab_utilities,tab_shelf,tab_tools}.luau` — shared modules. `tab_utilities`/`tab_tools` take a `section` (one tool) or nil (all).
+- `vorsshell/lib/{common,settings,pill_view,ui_helpers,question_card,tab_agents,tab_settings,tab_system,tab_gaming,tab_utilities,tab_shelf,tab_tools,tab_docker}.luau` — shared modules. `tab_utilities`/`tab_tools` take a `section` (one tool) or nil (all).
 - `vorsshell/shortcut_gaming.luau` — Gaming Mode Control Center tile.
-- `vorsshell/scripts/` — `agent-usage.py`, `pill_wave.c`, `pill-wave.py`, `sys-fanctl`, `sys-gaming`, `sys-gcc`, `tool-sys`, `pill-tool` (notification/connection events, answering T3 questions, focusing agent windows), `shelf-tool`, `shelf-sync` (paired-device sync: mTLS + 6-digit code, off by default, TCP 47850 / UDP 47851; no external binaries, the shell's PATH has no `openssl`).
+- `vorsshell/scripts/` — `agent-usage.py`, `pill_wave.c`, `pill-wave.py`, `sys-fanctl`, `sys-gaming`, `sys-gcc`, `tool-sys`, `sys-docker` (see "Docker"), `pill-tool` (notification/connection events, answering T3 questions, focusing agent windows), `shelf-tool`, `shelf-sync` (paired-device sync: mTLS + 6-digit code, off by default, TCP 47850 / UDP 47851; no external binaries, the shell's PATH has no `openssl`).
 - `vorsshell/resources/agent-prices.json` — model pricing table.
-- `tests/` — `test_fanctl.py`, `test_gaming.py`, `test_gcc.py`, `test_shelf_sync.py`, `test_pill.py`, `test_ui.py` (renders every entry on a fake host).
+- `tests/` — `test_fanctl.py`, `test_gaming.py`, `test_gcc.py`, `test_shelf_sync.py`, `test_pill.py`, `test_docker.py`, `test_ui.py` (renders every entry on a fake host).
 
 ## Settings
 - All settings are in the plugin's own `settings.json` (in `noctalia.pluginDataDir()`), shared between entries as state `settings`. `lib/settings.luau` holds the list (`DEFS`), the styles and the store. Use `S.get(key)`, `S.set(key, value)` and `S.onChange(fn)`.
@@ -32,6 +32,14 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - A fan helper reads its config from a file through `feedCommand`: rewrite the file for a new profile, remove it to stop the helper. Never restart a helper to change a profile.
 - `sys-fanctl` drives the motherboard fans. `sys-gcc gpu-fans` drives the NVIDIA fans, needs root and reports a failure through the IPC event `gpu-fans-failed`. Both give the fans back when their input ends or goes silent.
 - For root use `common.rootRunner()` (`root_runner()` in `sys-gaming`): `run0`, else `pkexec`. NixOS has no setuid `pkexec`. The password prompt needs a polkit agent, and Noctalia's is off by default.
+
+## Docker
+- `lib/tab_docker.luau` only draws; `scripts/sys-docker` does the work through the Engine API on the local unix socket (the CLI cannot copy a container). It never prints environment variables: they hold passwords. Forms reach it as a file that it deletes, not as arguments.
+- Group by `project_of()`, never by the project label alone: `compose build` bakes that label into the image, so any `docker run` of it carries it.
+- Copies ("Add instance") drop the Compose labels, or Compose would remove them as surplus. `vorsshell.copy-of-project` keeps them in their group.
+- Changing ports replaces the container: the old one is renamed and only deleted once the new one runs. Never pass `v=1` when deleting there, it would delete volumes that the other container uses.
+- Every removal has two confirmations whose buttons swap sides. A `--rm` container is deleted when it stops, so its Stop button asks too.
+- Test on the real Docker only with throwaway containers, and compare `docker ps -a` and `docker volume ls` before and after.
 
 ## Opening panels from the pill
 - "Open VorsShell as" (`open_as`): `tab` opens Control Center on the VorsShell tab, so Noctalia's sidebar comes first and the VorsShell rail second (without a mounted tab it opens the standalone hub); `pill` opens the standalone hub; `float` opens the same panel in the middle of the screen, where the pill stays visible. A right click on the pill opens the Settings tab.
@@ -53,7 +61,7 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - Offline lint: `noctalia plugins lint vorsshell`
 - Config validate: `noctalia config validate`
 - C wave companion compile check: `cc -O2 -std=c11 -Wall -Wextra -Werror vorsshell/scripts/pill_wave.c -o /tmp/pw -lm`
-- Unit tests: `python3 -I tests/test_gaming.py && python3 -I tests/test_gcc.py && python3 -I tests/test_fanctl.py && python3 -I tests/test_shelf_sync.py && python3 -I tests/test_pill.py && python3 -I vorsshell/scripts/shelf-tool selftest`
+- Unit tests: `python3 -I tests/test_gaming.py && python3 -I tests/test_gcc.py && python3 -I tests/test_fanctl.py && python3 -I tests/test_shelf_sync.py && python3 -I tests/test_pill.py && python3 -I tests/test_docker.py && python3 -I vorsshell/scripts/shelf-tool selftest`
 - UI render test: `nix shell nixpkgs#luau -c python3 -I tests/test_ui.py`
 - Live install: see "Always update the running Noctalia" below.
 - Logs: `tail -f ~/.cache/noctalia/noctalia.log`

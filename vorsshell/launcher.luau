@@ -17,6 +17,7 @@ local ACTIONS = {
   { id = "hub:gaming", title = "VorsShell: Gaming Mode", subtitle = "Toggle and options", glyph = "device-gamepad-2" },
   { id = "hub:capture", title = "VorsShell: Capture", subtitle = "Screenshots & screen recording", glyph = "camera" },
   { id = "hub:media", title = "VorsShell: Media Tools", subtitle = "Convert and compress with ffmpeg", glyph = "movie" },
+  { id = "hub:docker", title = "VorsShell: Docker", subtitle = "Containers, new instances & their ports", glyph = "brand-docker" },
   { id = "hub:ports", title = "VorsShell: Ports", subtitle = "Listening ports", glyph = "plug" },
   { id = "hub:cleaner", title = "VorsShell: Cleaner", subtitle = "Nix store, journal & old downloads", glyph = "trash" },
   { id = "hub:packages", title = "VorsShell: Packages", subtitle = "Nix profile & Flatpak apps", glyph = "package" },
