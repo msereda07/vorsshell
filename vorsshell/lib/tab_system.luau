@@ -179,7 +179,7 @@ function M.create(onRedraw: () -> ())
           local pct = tonumber(ch.pct) or 0
           local rpm = tonumber(ch.rpm) or 0
           local ov = overrides[cid]
-          local perm = if ch.writable == false then " (pkexec)" else ""
+          local perm = if ch.writable == false then " (password)" else ""
           local tag = if ov ~= nil then (" · Manual " .. tostring(ov) .. "%") else ""
           local rowNodes = {
             ui_h.metricRow(
@@ -324,7 +324,7 @@ function M.create(onRedraw: () -> ())
               flexGrow = 1,
               onClick = function()
                 local argv = {
-                  "pkexec", "python3", "-I", sysGcc, "gpu-set",
+                  common.rootRunner() or "pkexec", "python3", "-I", sysGcc, "gpu-set",
                   "power=" .. tostring(state.gpuPower),
                   "core=" .. tostring(state.gpuCore),
                   "mem=" .. tostring(state.gpuMem),
@@ -345,7 +345,7 @@ function M.create(onRedraw: () -> ())
               variant = "outline",
               controlSize = "sm",
               onClick = function()
-                noctalia.runAsync({ "pkexec", "python3", "-I", sysGcc, "gpu-set", "power=0", "core=0", "mem=0", "fan=-1" }, function(r)
+                noctalia.runAsync({ common.rootRunner() or "pkexec", "python3", "-I", sysGcc, "gpu-set", "power=0", "core=0", "mem=0", "fan=-1" }, function(r)
                   if r.exitCode == 0 then
                     noctalia.osd.show("cpu", "GPU defaults restored")
                     refreshGpu()

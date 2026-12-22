@@ -60,7 +60,6 @@ local lastClipboardChangedMs = 0
 local keepAwakeActive = false
 local keepAwakeUntilMs = 0
 local keepAwakeLabel = ""
-local keepAwakePid: number? = nil
 
 local btTurnedOffByUs = false
 local waveRunning = false
@@ -68,7 +67,9 @@ local waveRunning = false
 local fanProfile = "auto"
 local fanManualOverrides: { [string]: number } = {}
 local fanStatus: { [string]: any } = { available = false, profile = "auto", channels = {}, message = "Idle (BIOS Auto)" }
-local fanPidPath = dataDir .. "/fanctl.pid"
+local fanCfgPath: string? = nil -- config file of the running sys-fanctl, see feedCommand
+local gpuFanCfgPath: string? = nil -- the same for sys-gcc gpu-fans
+local gamingCooling = false -- Gaming Mode chose the fan profile
 
 local gamingActive = false
 local gamingBusy = false
@@ -77,7 +78,6 @@ local gamingCaps: { [string]: any } = {}
 local gamingApplied: { string } = {}
 local gamingWarnings: { string } = {}
 local gamingError = ""
-local gamingAwakePid: number? = nil
 local gamingPython = "python3"
 
 local shelfItems: { any } = {}
@@ -720,11 +720,52 @@ local function publishKeepAwake()
   })
 end
 
-local function stopKeepAwake()
-  if keepAwakePid ~= nil then
-    noctalia.runAsync({ "kill", tostring(keepAwakePid) })
-    keepAwakePid = nil
+-- Holds a sleep lock until stopped or until Noctalia is gone. Not a `runStream`: the host allows a
+-- service 4 of them, and the light, pill events, shelf sync and the fans use those.
+local function newInhibitor(why: string)
+  local self = {}
+  local group: number? = nil
+  local turn = 0 -- a process that reports late, after stop(), must end too
+
+  local function kill(pgid: number)
+    noctalia.runAsync({ "kill", "--", "-" .. tostring(pgid) })
   end
+
+  function self.stop()
+    turn += 1
+    self.active = false
+    if group ~= nil then
+      kill(group)
+      group = nil
+    end
+  end
+
+  function self.start()
+    self.stop()
+    self.active = true
+    local mine = turn
+    local cmd = "systemd-inhibit --what=idle:sleep --who=VorsShell --why='" .. why
+      .. "' sh -c 'while kill -0 $0 2>/dev/null; do sleep 5; done' $PPID >/dev/null 2>&1 & echo $$"
+    noctalia.runAsync({ "/bin/sh", "-c", cmd }, function(res)
+      local pgid = tonumber(noctalia.string.trim(tostring(res.stdout or "")))
+      if pgid == nil or pgid <= 1 then
+        return
+      elseif turn == mine then
+        group = pgid
+      else
+        kill(pgid)
+      end
+    end, 5000)
+  end
+
+  return self
+end
+
+local keepAwake = newInhibitor("Keep awake")
+local gamingAwake = newInhibitor("Gaming mode")
+
+local function stopKeepAwake()
+  keepAwake.stop()
   keepAwakeActive = false
   keepAwakeUntilMs = 0
   keepAwakeLabel = ""
@@ -732,13 +773,10 @@ local function stopKeepAwake()
 end
 
 local function startKeepAwake(minutes: number?)
-  stopKeepAwake()
   local mins = tonumber(minutes) or 0
-  local cmd = "systemd-inhibit --what=idle:sleep --who=VorsShell --why='Keep awake' sleep infinity & echo $!; wait"
-  if mins > 0 then
-    local secs = math.floor(mins * 60)
-    cmd = string.format("systemd-inhibit --what=idle:sleep --who=VorsShell --why='Keep awake' sleep %d & echo $!; wait", secs)
-    keepAwakeUntilMs = noctalia.nowMs() + secs * 1000
+  keepAwake.start()
+  if mins > 0 then -- update() ends it
+    keepAwakeUntilMs = noctalia.nowMs() + math.floor(mins * 60) * 1000
     keepAwakeLabel = tostring(math.floor(mins)) .. "m"
   else
     keepAwakeUntilMs = 0
@@ -746,12 +784,6 @@ local function startKeepAwake(minutes: number?)
   end
   keepAwakeActive = true
   publishKeepAwake()
-  noctalia.runStream(cmd, function(line)
-    local pid = tonumber(noctalia.string.trim(line))
-    if pid ~= nil and pid > 1 then
-      keepAwakePid = pid
-    end
-  end)
 end
 
 -- ── Shelf persistence, hover overlay & TwinDesk-style P2P sync ───────────────
@@ -1259,12 +1291,19 @@ local FAN_PRESETS: { [string]: { { number } } } = {
   balanced = { { 35, 35 }, { 55, 52 }, { 72, 78 }, { 82, 100 } },
   performance = { { 30, 45 }, { 50, 68 }, { 68, 92 }, { 78, 100 } },
 }
+-- By GPU temperature, which runs higher than the CPU's under load.
+local GPU_FAN_PRESETS: { [string]: { { number } } } = {
+  silent = { { 50, 30 }, { 65, 40 }, { 78, 60 }, { 86, 100 } },
+  balanced = { { 45, 30 }, { 60, 45 }, { 74, 70 }, { 84, 100 } },
+  performance = { { 40, 40 }, { 55, 60 }, { 68, 80 }, { 78, 100 } },
+  full = { { 0, 100 } },
+}
 
 local function publishFanStatus()
   noctalia.state.set("fan_status", fanStatus)
 end
 
-local function probeFanStatus()
+local function probeFanStatus(onDone: (() -> ())?)
   local cfg = readCfg()
   if not cfg.fanEnabled then
     fanStatus = { available = false, profile = "auto", channels = {}, message = "Disabled in plugin settings" }
@@ -1311,21 +1350,134 @@ print(json.dumps({'available': len(chans) > 0, 'channels': chans}))
         publishFanStatus()
       end
     end
+    if onDone ~= nil then
+      onDone()
+    end
   end, 4000)
 end
 
+-- Shell command that feeds a fan helper: the config file whenever it changed, else a heartbeat. It
+-- ends when the file is removed or Noctalia is gone, and the helper then gives the fans back. A new
+-- profile only rewrites the file, so nothing restarts and no password is asked again.
+local function feedCommand(cfgPath: string): string
+  return string.format(
+    [[(f=%q; last=; while kill -0 $PPID && [ -e "$f" ]; do if read -r now < "$f" && [ "$now" != "$last" ]; then last=$now; printf '%%s\n' "$now"; else echo '{"cmd":"hb"}'; fi || exit; sleep 1; done) 2>/dev/null]],
+    cfgPath
+  )
+end
+
 local function stopFanHelper()
-  local raw = noctalia.readFile(fanPidPath)
-  if raw ~= nil and raw ~= "" then
-    local pid = tonumber(noctalia.string.trim(raw))
-    if pid ~= nil and pid > 1 then
-      noctalia.runAsync({ "kill", "-TERM", tostring(pid) })
-    end
-    noctalia.removeFile(fanPidPath)
+  if fanCfgPath ~= nil then
+    noctalia.removeFile(fanCfgPath)
+    fanCfgPath = nil
   end
 end
 
-local function applyFanProfile(profile: string, keepManual: boolean?)
+local function stopGpuFans()
+  if gpuFanCfgPath ~= nil then
+    noctalia.removeFile(gpuFanCfgPath)
+    gpuFanCfgPath = nil
+  end
+end
+
+-- The GPU's fans follow the profile too, when the `gpu_fans` setting says so. NVML only lets root
+-- set them, so starting the helper asks for the password. Returns whether they follow it now.
+local GPU_FANS_REFUSED = "GPU fans: no permission, the driver keeps control. If no password prompt came up, turn on Settings > Privacy & Security > Polkit Agent."
+local function updateGpuFans(): boolean
+  local cfg = readCfg()
+  local when = S.get("gpu_fans")
+  local curve = GPU_FAN_PRESETS[fanProfile]
+  local wanted = curve ~= nil
+    and cfg.fanEnabled
+    and (when == "always" or (when == "gaming" and gamingCooling))
+    and noctalia.fileExists("/dev/nvidia0")
+  if not wanted then
+    stopGpuFans()
+    return false
+  end
+  local payload = (noctalia.json.encode({ cmd = "config", curve = curve }) or "") .. "\n"
+  if gpuFanCfgPath ~= nil then
+    noctalia.writeFile(gpuFanCfgPath, payload)
+    return true
+  end
+  local path = string.format("%s/gpufans-%d.json", dataDir, noctalia.nowMs())
+  gpuFanCfgPath = path
+  noctalia.writeFile(path, payload)
+  -- In the background, without one of the 4 streams; a failure comes back through onIpc.
+  local cmd = string.format(
+    "(%s | %s python3 -I %q gpu-fans || noctalia msg plugin %s:service all gpu-fans-failed %q) </dev/null >/dev/null 2>&1 &",
+    feedCommand(path),
+    common.rootRunner() or "pkexec",
+    pluginDir .. "/scripts/sys-gcc",
+    common.PLUGIN_ID,
+    path
+  )
+  noctalia.runAsync({ "/bin/sh", "-c", cmd }, function() end, 5000)
+  return true
+end
+
+local function fanHelperEnded(message: string)
+  stopFanHelper()
+  fanProfile = "auto"
+  fanManualOverrides = {}
+  updateGpuFans()
+  noctalia.notifyError("Fan control", message)
+  probeFanStatus()
+end
+
+local function onFanLine(path: string, line: string)
+  local msg = noctalia.json.decode(line)
+  if type(msg) ~= "table" or fanCfgPath ~= path then
+    return
+  elseif msg.t == "exit" then
+    fanHelperEnded("The fan helper stopped. The motherboard controls the fans again.")
+  elseif msg.t == "status" and type(msg.chans) == "table" then
+    local list = {}
+    for _, ch in ipairs(msg.chans) do
+      table.insert(list, {
+        id = ch.id,
+        hwmon = ch.chip or "",
+        index = tostring(ch.pwmIdx or ""),
+        pct = math.floor((tonumber(ch.pct) or 0) + 0.5),
+        rpm = math.floor((tonumber(ch.rpm) or 0) + 0.5),
+        state = ch.state or fanProfile,
+        temp = ch.temp,
+        writable = true,
+      })
+    end
+    fanStatus = {
+      available = #list > 0,
+      profile = fanProfile,
+      channels = list,
+      manualOverrides = fanManualOverrides,
+      failsafe = msg.failsafe == true,
+      message = msg.error or "",
+    }
+    publishFanStatus()
+  end
+end
+
+-- The host refuses a 5th stream, and one that is just ending still counts: try again for a while.
+local function startFanStream(path: string, cmd: string, tries: number)
+  if fanCfgPath ~= path then
+    return
+  end
+  local ok = noctalia.runStream(cmd, function(line)
+    onFanLine(path, line)
+  end)
+  if ok ~= false then
+    return
+  elseif tries <= 0 then
+    fanHelperEnded("Noctalia did not start the fan helper.")
+    return
+  end
+  noctalia.runAsync({ "sleep", "1" }, function()
+    startFanStream(path, cmd, tries - 1)
+  end, 5000)
+end
+
+local applyFanProfile
+applyFanProfile = function(profile: string, keepManual: boolean?)
   local cfg = readCfg()
   if not cfg.fanEnabled then
     return
@@ -1334,6 +1486,7 @@ local function applyFanProfile(profile: string, keepManual: boolean?)
     fanManualOverrides = {}
   end
   fanProfile = profile
+  updateGpuFans()
 
   local hasManual = false
   for _ in pairs(fanManualOverrides) do
@@ -1347,6 +1500,16 @@ local function applyFanProfile(profile: string, keepManual: boolean?)
     fanStatus.manualOverrides = {}
     publishFanStatus()
     probeFanStatus()
+    return
+  end
+
+  if #(fanStatus.channels or {}) == 0 then
+    -- Right after the start the fans are not known yet. The profile may have changed again by then.
+    probeFanStatus(function()
+      if #(fanStatus.channels or {}) > 0 then
+        applyFanProfile(fanProfile, true)
+      end
+    end)
     return
   end
 
@@ -1387,6 +1550,14 @@ local function applyFanProfile(profile: string, keepManual: boolean?)
   if not payload then
     return
   end
+  payload ..= "\n"
+  fanStatus.profile = profile
+  fanStatus.manualOverrides = fanManualOverrides
+  publishFanStatus()
+  if fanCfgPath ~= nil then
+    noctalia.writeFile(fanCfgPath, payload)
+    return
+  end
 
   local needRoot = false
   for _, ch in ipairs(fanStatus.channels or {}) do
@@ -1396,11 +1567,11 @@ local function applyFanProfile(profile: string, keepManual: boolean?)
     end
   end
 
-  stopFanHelper()
   local runner = string.format("python3 -I %q", script)
   if needRoot then
-    if not cfg.fanPkexec or not noctalia.commandExists("pkexec") then
-      noctalia.notifyError("Fan control", "PWM files are not writable and pkexec is disabled or unavailable.")
+    local root = common.rootRunner()
+    if not cfg.fanPkexec or root == nil then
+      noctalia.notifyError("Fan control", "The fans need administrator rights, and asking for the password is off or not possible.")
       fanProfile = "auto"
       fanManualOverrides = {}
       fanStatus.profile = "auto"
@@ -1408,45 +1579,13 @@ local function applyFanProfile(profile: string, keepManual: boolean?)
       publishFanStatus()
       return
     end
-    runner = string.format("pkexec python3 -I %q", script)
+    runner = string.format("%s python3 -I %q", root, script)
   end
 
-  local cmd = string.format(
-    "(echo $$ > %q; printf '%%s\\n' %q; while sleep 5; do printf '{\"cmd\":\"hb\"}\\n'; done) | %s",
-    fanPidPath,
-    payload,
-    runner
-  )
-  fanStatus.profile = profile
-  fanStatus.manualOverrides = fanManualOverrides
-  publishFanStatus()
-  noctalia.runStream(cmd, function(line)
-    local msg = noctalia.json.decode(line)
-    if type(msg) == "table" and msg.t == "status" and type(msg.chans) == "table" then
-      local list = {}
-      for _, ch in ipairs(msg.chans) do
-        table.insert(list, {
-          id = ch.id,
-          hwmon = ch.chip or "",
-          index = tostring(ch.pwmIdx or ""),
-          pct = math.floor((tonumber(ch.pct) or 0) + 0.5),
-          rpm = math.floor((tonumber(ch.rpm) or 0) + 0.5),
-          state = ch.state or profile,
-          temp = ch.temp,
-          writable = true,
-        })
-      end
-      fanStatus = {
-        available = #list > 0,
-        profile = fanProfile,
-        channels = list,
-        manualOverrides = fanManualOverrides,
-        failsafe = msg.failsafe == true,
-        message = msg.error or "",
-      }
-      publishFanStatus()
-    end
-  end)
+  local path = string.format("%s/fanctl-%d.json", dataDir, noctalia.nowMs())
+  fanCfgPath = path
+  noctalia.writeFile(path, payload)
+  startFanStream(path, feedCommand(path) .. " | " .. runner .. "; echo '{\"t\":\"exit\"}'", 8)
 end
 
 -- ── Gaming Mode controller (scripts/sys-gaming + fan profile + keep-awake) ───
@@ -1482,28 +1621,6 @@ local function publishGamingStatus()
   })
 end
 
-local function stopGamingAwake()
-  if gamingAwakePid ~= nil then
-    noctalia.runAsync({ "kill", tostring(gamingAwakePid) })
-    gamingAwakePid = nil
-  end
-end
-
-local function startGamingAwake()
-  stopGamingAwake()
-  if not noctalia.commandExists("systemd-inhibit") then
-    return false
-  end
-  local cmd = "systemd-inhibit --what=idle:sleep --who=VorsShell --why='Gaming mode' sleep infinity & echo $!; wait"
-  noctalia.runStream(cmd, function(line)
-    local pid = tonumber(noctalia.string.trim(line))
-    if pid ~= nil and pid > 1 then
-      gamingAwakePid = pid
-    end
-  end)
-  return true
-end
-
 local function gamingSummaryFromState(st: { [string]: any }): { string }
   if type(st) ~= "table" or st.active ~= true then
     return {}
@@ -1512,6 +1629,9 @@ local function gamingSummaryFromState(st: { [string]: any }): { string }
   local svc = if type(st.service) == "table" then st.service else {}
   if type(svc.fanProfile) == "string" and svc.fanProfile ~= "" then
     table.insert(out, "Fans: " .. tostring(svc.fanSet or fanProfile))
+  end
+  if svc.gpuFans == true then
+    table.insert(out, "GPU fans: " .. tostring(svc.fanSet or fanProfile))
   end
   if svc.keepAwake == true then
     table.insert(out, "Keep awake: on")
@@ -1574,7 +1694,8 @@ local function runGamingHelper(args: { string }, cb: (any, number) -> ())
   end, 120000)
 end
 
-local function refreshGamingStatus()
+-- `boot`: Gaming Mode may still be on from before a restart; take its fan profile again.
+local function refreshGamingStatus(boot: boolean?)
   runGamingHelper({ "status" }, function(j, _code)
     if type(j) ~= "table" or j.ok ~= true then
       return
@@ -1587,12 +1708,16 @@ local function refreshGamingStatus()
         gamingApplied = gamingSummaryFromState(gamingState)
       end
       local svc = if type(gamingState.service) == "table" then gamingState.service else {}
-      if svc.keepAwake == true and gamingAwakePid == nil then
-        startGamingAwake()
+      if boot and type(svc.fanSet) == "string" and svc.fanSet ~= "" then
+        gamingCooling = true
+        applyFanProfile(svc.fanSet, false)
+      end
+      if svc.keepAwake == true and not gamingAwake.active then
+        gamingAwake.start()
       end
     else
       gamingApplied = {}
-      stopGamingAwake()
+      gamingAwake.stop()
     end
     publishGamingStatus()
   end)
@@ -1603,13 +1728,16 @@ local function rollbackServiceGaming(snap: { [string]: any }?): { string }
   if type(snap) ~= "table" then
     return restored
   end
-  stopGamingAwake()
+  gamingAwake.stop()
   if snap.keepAwake == true then
     table.insert(restored, "Keep awake: off")
   end
+  gamingCooling = false
   if type(snap.fanProfile) == "string" and snap.fanProfile ~= "" then
     applyFanProfile(snap.fanProfile, false)
     table.insert(restored, "Fans: " .. snap.fanProfile)
+  else
+    updateGpuFans()
   end
   if type(snap.rgbMode) == "string" and snap.rgbMode ~= "" then
     local sysGcc = pluginDir .. "/scripts/sys-gcc"
@@ -1639,19 +1767,27 @@ local function gamingEnter()
   if type(eff.fanProfile) == "string" and eff.fanProfile ~= "" and eff.fanProfile ~= "unchanged" then
     if not cfg.fanEnabled then
       table.insert(svcWarnings, "Fans: fan control is disabled in settings")
-    elseif fanProfile ~= eff.fanProfile then
-      svcSnap.fanProfile = fanProfile
-      svcSnap.fanSet = eff.fanProfile
-      applyFanProfile(eff.fanProfile, false)
-      table.insert(svcApplied, "Fans: " .. eff.fanProfile)
     else
-      table.insert(svcApplied, "Fans: already " .. eff.fanProfile)
+      gamingCooling = true
+      svcSnap.fanSet = eff.fanProfile
+      if fanProfile ~= eff.fanProfile then
+        svcSnap.fanProfile = fanProfile
+        applyFanProfile(eff.fanProfile, false)
+        table.insert(svcApplied, "Fans: " .. eff.fanProfile)
+      else
+        table.insert(svcApplied, "Fans: already " .. eff.fanProfile)
+      end
+      if updateGpuFans() then
+        svcSnap.gpuFans = true
+        table.insert(svcApplied, "GPU fans: " .. eff.fanProfile)
+      end
     end
   end
 
   -- 2. Keep awake (dedicated systemd-inhibit process)
   if eff.keepAwake == true then
-    if startGamingAwake() then
+    if noctalia.commandExists("systemd-inhibit") then
+      gamingAwake.start()
       svcSnap.keepAwake = true
       table.insert(svcApplied, "Keep awake: on")
     else
@@ -1698,6 +1834,9 @@ local function gamingEnter()
       gamingWarnings = {}
       for _, w in ipairs(svcWarnings) do
         table.insert(gamingWarnings, w)
+      end
+      if svcSnap.gpuFans and gpuFanCfgPath == nil then
+        table.insert(gamingWarnings, GPU_FANS_REFUSED) -- refused while the rest was being set up
       end
       for _, w in ipairs(j.warnings or {}) do
         table.insert(gamingWarnings, tostring(w))
@@ -2124,6 +2263,8 @@ local function applySettings()
   ensurePillEvents()
   if cfg.fanProfileDefault ~= fanProfile and fanProfile == "auto" and cfg.fanProfileDefault ~= "auto" then
     applyFanProfile(cfg.fanProfileDefault, false)
+  else
+    updateGpuFans()
   end
 end
 S.onChange(applySettings)
@@ -2204,6 +2345,15 @@ function onIpc(event, payload)
     else
       handleCommand("keep_awake_start", { minutes = tonumber(payload) or 0 })
     end
+  elseif event == "gpu-fans-failed" then
+    if payload ~= nil and payload == gpuFanCfgPath then
+      stopGpuFans()
+      if gamingActive then
+        table.insert(gamingWarnings, GPU_FANS_REFUSED)
+        publishGamingStatus()
+      end
+      noctalia.notifyError("Fan control", GPU_FANS_REFUSED)
+    end
   elseif event == "fan-profile" then
     handleCommand("fan_profile", { profile = payload or "auto" })
   elseif event == "gaming-toggle" then
@@ -2255,8 +2405,9 @@ end
 
 function onExit(_signal, _reason)
   stopKeepAwake()
-  stopGamingAwake()
+  gamingAwake.stop()
   stopFanHelper()
+  stopGpuFans()
   if type(noctalia.layer) == "table" then
     noctalia.layer.hide("shelf_card")
     noctalia.layer.hide("shelf_strip")
@@ -2280,6 +2431,12 @@ publishLiveAndInput(bootCfg)
 noctalia.state.set("pill_event", nil)
 ensureWaveCompanion()
 ensurePillEvents()
+-- Configs of helpers that a crash left behind; without them those end.
+for _, name in ipairs(noctalia.listDir(dataDir) or {}) do
+  if string.match(name, "^fanctl[-.]") or string.match(name, "^gpufans%-") then
+    noctalia.removeFile(dataDir .. "/" .. name)
+  end
+end
 probeFanStatus()
 
 noctalia.runAsync({ "sh", "-c", 'readlink -f "$(command -v python3)"' }, function(res)
@@ -2289,7 +2446,7 @@ noctalia.runAsync({ "sh", "-c", 'readlink -f "$(command -v python3)"' }, functio
       gamingPython = p
     end
   end
-  refreshGamingStatus()
+  refreshGamingStatus(true)
 end, 4000)
 
 if bootCfg.agentsEnabled then

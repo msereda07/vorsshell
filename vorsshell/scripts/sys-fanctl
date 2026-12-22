@@ -2,7 +2,7 @@
 """VorsShell fan controller: the only process that writes hwmon pwm files.
 
 Run as the user (`python3 -I sys-fanctl`) when the pwm files are writable (udev rule + group fanctl), or as
-root through pkexec otherwise. It reads temperatures itself, applies the per-channel config sent by QML and
+root through run0 or pkexec otherwise. It reads temperatures itself, applies the per-channel config sent by QML and
 returns every channel it took to its saved pwmN_enable/pwmN on: config mode auto, `restore`, `quit`, stdin
 EOF, SIGTERM/SIGINT/SIGHUP, parent death, heartbeat loss (>15 s without a stdin line) and normal exit.
 Originals are also kept in a state file so a successor restores them if this process was SIGKILLed.
@@ -572,7 +572,7 @@ class Ctl:
         try:
             g = grp.getgrnam("fanctl")
         except KeyError:
-            return "denied", "No write permission - the fanctl group and udev rule are not set up (see README), or allow the pkexec fallback"
+            return "denied", "No write permission - the fanctl group and udev rule are not set up (see README), or allow the password fallback"
         user = pwd.getpwuid(os.getuid()).pw_name
         if g.gr_gid in os.getgroups():
             return "denied", "No write permission - you are in group fanctl but the pwm files are not group-writable; the udev rule did not run (reboot)"

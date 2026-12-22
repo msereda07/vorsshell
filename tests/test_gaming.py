@@ -138,7 +138,7 @@ class FlowTests(unittest.TestCase):
 
             with mock.patch.object(G, "run_cmd", side_effect=fake_run), \
                  mock.patch.object(G.shutil, "which", return_value="/usr/bin/fake"), \
-                 mock.patch.object(G, "invoke_pkexec") as mock_pk:
+                 mock.patch.object(G, "invoke_root") as mock_pk:
                 plan = {
                     "docker": "containers",
                     "stopAnimations": True,
@@ -215,7 +215,7 @@ class FlowTests(unittest.TestCase):
 
             with mock.patch.object(G, "run_cmd", side_effect=fake_run), \
                  mock.patch.object(G.shutil, "which", return_value="/usr/bin/fake"), \
-                 mock.patch.object(G, "invoke_pkexec", side_effect=fake_pk):
+                 mock.patch.object(G, "invoke_root", side_effect=fake_pk):
                 plan = {
                     "docker": "service",
                     "cpuGovernor": "performance",
@@ -242,7 +242,7 @@ class FlowTests(unittest.TestCase):
             # pkexec cancelled -> warning, un-applied root actions not saved, leave needs no pkexec
             with mock.patch.object(G, "run_cmd", side_effect=fake_run), \
                  mock.patch.object(G.shutil, "which", return_value="/usr/bin/fake"), \
-                 mock.patch.object(G, "invoke_pkexec", return_value=(None, "pkexec authorization was cancelled")) as mock_pk:
+                 mock.patch.object(G, "invoke_root", return_value=(None, "authorization was cancelled")) as mock_pk:
                 res = G.cmd_enter(paths, {"docker": "service", "cpuGovernor": "performance", "stopServices": "syncthing.service"}, cpu_root=cpudir)
                 self.assertTrue(res["active"])
                 self.assertTrue(any("cancelled" in w for w in res["warnings"]))

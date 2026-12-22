@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Parser checks for scripts/sys-gcc (ddcutil + openrgb output, gpu-set/rgb-set args). Run: python3 -I scripts/test_gcc.py"""
+"""Checks for scripts/sys-gcc (ddcutil + openrgb output, gpu-set/rgb-set args, the GPU fan curve). Run: python3 -I scripts/test_gcc.py"""
 import importlib.machinery, importlib.util, os, sys
 
 sys.dont_write_bytecode = True
@@ -68,4 +68,47 @@ try:
     raise AssertionError("unknown mode accepted")
 except ValueError:
     pass
+
+
+class FakeGpu:
+    """Temperatures come from a list; the last one closes the pipe, as the plugin does when it stops."""
+    def __init__(self, temps, w, error=None):
+        self.temps, self.w, self.error, self.set, self.manual = temps, w, error, [], 0
+
+    def call(self, fn, *_, args=()):
+        if fn == "GetFanControlPolicy_v2":
+            return self.manual
+        t = self.temps.pop(0)
+        os.write(self.w, b'{"cmd":"hb"}\n') if self.temps else os.close(self.w)
+        return t
+
+    def apply(self, want):
+        self.set.append(want["fan"])
+        self.manual = int(want["fan"] >= 0)
+        return {"fans": [{}], **({"error": self.error} if self.error else {})}
+
+
+def fans(temps, first=b'{"cmd":"config","curve":[[40,40],[60,60],[80,100]]}\n', **kw):
+    rd, w = os.pipe()
+    os.write(w, first)
+    gpu = FakeGpu(temps, w, **kw)
+    try:
+        return G.gpu_fans(gpu, rd), gpu.set
+    finally:
+        os.close(rd)
+
+
+assert fans([30, 50, 70, 68, 60, 90, None]) == ("", [40, 50, 80, 66, 100, -1])     # 68: within 3 C, no change; 60 counts as 63
+assert fans([50], error="Insufficient Permissions") == ("Insufficient Permissions", [50, -1])
+rd, w = os.pipe()
+os.write(w, b'{"cmd":"config","curve":[[0,100]]}\n')
+idle = FakeGpu([50] * 9, w)
+idle.call = lambda fn, *_, args=(): 1 if "Policy" in fn else 50
+assert G.gpu_fans(idle, rd, silence=0.5) == "" and idle.set == [100, -1], "no heartbeat must give the fans back"
+os.write(w, b"nonsense\n")
+try:
+    G.gpu_fans(idle, rd)
+    raise AssertionError("bad line accepted")
+except ValueError:
+    assert idle.set[-1] == -1
 print("ok")

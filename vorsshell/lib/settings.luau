@@ -340,9 +340,10 @@ S.PAGES = {
     { title = "Fans", glyph = "propeller", rows = {
       def({ key = "fan_control_enabled", t = "bool", default = true, label = "Fan control", hint = "Control the fans, and give them back to the BIOS on exit" }),
       def({ key = "fan_profile", t = "select", default = "auto", label = "Profile at start", options = opts(FAN_OPTIONS), when = "fan_control_enabled" }),
+      def({ key = "gpu_fans", t = "select", default = "gaming", label = "GPU fans follow the profile", hint = "NVIDIA only. Asks for your password, so Noctalia's Polkit Agent must be on.", when = "fan_control_enabled", options = opts({ { "off", "Never" }, { "gaming", "In Gaming Mode" }, { "always", "Always" } }) }),
       def({ key = "fan_crit_cpu", t = "int", default = 85, min = 65, max = 100, step = 1, unit = "°C", label = "CPU emergency limit", hint = "All fans go to 100% at this CPU temperature", when = "fan_control_enabled" }),
       def({ key = "fan_crit_gpu", t = "int", default = 90, min = 70, max = 105, step = 1, unit = "°C", label = "GPU emergency limit", hint = "All fans go to 100% at this GPU temperature", when = "fan_control_enabled" }),
-      def({ key = "fan_pkexec_fallback", t = "bool", default = true, label = "Ask for the password", hint = "Ask through pkexec when the fans need administrator rights", when = "fan_control_enabled" }),
+      def({ key = "fan_pkexec_fallback", t = "bool", default = true, label = "Ask for the password", hint = "When the fans need administrator rights", when = "fan_control_enabled" }),
     } },
     { title = "Graphics and monitors", glyph = "device-desktop", rows = {
       def({ key = "gpu_control_enabled", t = "bool", default = true, label = "GPU tuning and lighting", hint = "NVIDIA tuning and OpenRGB" }),
@@ -351,7 +352,7 @@ S.PAGES = {
   },
   gaming = {
     { title = "While Gaming Mode is on", glyph = "device-gamepad-2", rows = {
-      def({ key = "gaming_fan_profile", t = "select", default = "performance", label = "Cooling", options = opts({ { "unchanged", "Leave as is" }, FAN_OPTIONS[3], FAN_OPTIONS[4], FAN_OPTIONS[5] }) }),
+      def({ key = "gaming_fan_profile", t = "select", default = "performance", label = "Cooling", hint = "Case, CPU and GPU fans", options = opts({ { "unchanged", "Leave as is" }, FAN_OPTIONS[3], FAN_OPTIONS[4], FAN_OPTIONS[5] }) }),
       def({ key = "gaming_docker", t = "select", default = "containers", label = "Docker", hint = "Stopping the service needs the password", options = opts({ { "off", "Keep running" }, { "containers", "Stop containers" }, { "service", "Stop the service" } }) }),
       def({ key = "gaming_cpu_governor", t = "select", default = "unchanged", label = "CPU governor", options = opts({ { "unchanged", "Leave as is" }, { "performance", "Performance" } }) }),
       def({ key = "gaming_power_profile", t = "select", default = "unchanged", label = "Power profile", options = opts({ { "unchanged", "Leave as is" }, { "performance", "Performance" }, { "balanced", "Balanced" } }) }),

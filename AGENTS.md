@@ -27,6 +27,12 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - A new setting: add a `def` to the right list in `lib/settings.luau`; the Settings tab draws it. The first start imports values from the old Noctalia config (`MOVED` and `S.load`).
 - A new animation: add it to `pill_wave.c`, to `ANIM_OPTIONS` in `lib/common.luau` (same number) and to the styles that should offer it.
 
+## Background helpers and fans
+- Noctalia allows a service **4 `noctalia.runStream` processes** and refuses a 5th without an error (it returns `false`). The pill light, `pill-tool events`, `shelf-sync` and `sys-fanctl` use all four. Start anything else with `noctalia.runAsync` and `&` (see `newInhibitor` and `updateGpuFans` in `service.luau`).
+- A fan helper reads its config from a file through `feedCommand`: rewrite the file for a new profile, remove it to stop the helper. Never restart a helper to change a profile.
+- `sys-fanctl` drives the motherboard fans. `sys-gcc gpu-fans` drives the NVIDIA fans, needs root and reports a failure through the IPC event `gpu-fans-failed`. Both give the fans back when their input ends or goes silent.
+- For root use `common.rootRunner()` (`root_runner()` in `sys-gaming`): `run0`, else `pkexec`. NixOS has no setuid `pkexec`. The password prompt needs a polkit agent, and Noctalia's is off by default.
+
 ## Opening panels from the pill
 - "Open VorsShell as" (`open_as`): `tab` opens Control Center on the VorsShell tab, so Noctalia's sidebar comes first and the VorsShell rail second (without a mounted tab it opens the standalone hub); `pill` opens the standalone hub; `float` opens the same panel in the middle of the screen, where the pill stays visible. A right click on the pill opens the Settings tab.
 - The pill hides while a panel grows out of it, so the Settings tab pins its own preview pill, with the real light, above the scroll (`pinned` and `onFrame` in `lib/tab_settings.luau`).

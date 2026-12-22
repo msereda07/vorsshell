@@ -18,11 +18,11 @@ A native **Noctalia v5** plugin (`msereda07/vorsshell`) centered around live **A
 - **Control Center Embedded Suite (`msereda07/vorsshell:hub`)**:
   - Mounts as a single `[[control_center.extra_tabs]]` entry (`context = "embedded"`) and provides a **second thin vertical pill rail** matching Noctalia's compact sidebar:
     - **Agents** — running agents, agents waiting for you (answer here), and plan limits.
-    - **Hardware** — hwmon PWM **Fan Control** (profiles + per-fan manual % override via `sys-fanctl`), **NVIDIA GPU tuning** & **OpenRGB lighting** (`sys-gcc`), and **Monitor DDC/CI**.
+    - **Hardware** — hwmon PWM **Fan Control** (profiles + per-fan manual % override via `sys-fanctl`), **GPU fans** that follow the profile in Gaming Mode, always or never (NVIDIA; asks for your password when it starts), **NVIDIA GPU tuning** & **OpenRGB lighting** (`sys-gcc`), and **Monitor DDC/CI**.
     - **Shelf** — park files, links, and text; pin favorites; copy, open, reveal in file manager, **ZIP parked files** (`shelf-tool`), and share via **KDE Connect**. A thin **screen-edge strip** opens a minimal shelf card on hover, and **paired-device sync** (`shelf-sync`: mTLS + 6-digit code, off by default, TCP 47850 / UDP 47851) keeps shelves in step across machines. Both are configured in this tab.
     - **Tools** — every tool is its own rail item (the rail scrolls): **Keep Awake**, **Night Light**, **Clipboard** (URL cleaner, auto-clear), **Snippets**, **Gaming Mode**, **Capture** (OCR, color pick, recording), **Media** (`ffmpeg`), **Ports**, **Cleaner** (Nix GC, journal), and **Packages**.
     - **Settings** (gear at the bottom) — every setting, on the pages Pill, Agents, Hardware, Gaming and Tools, with a live preview of the pill that is always in view. Every change shows at once in the preview and in the bar (a new width stretches the pill for a second), and the panel stays open.
-- **Gaming Mode tile (`msereda07/vorsshell:gaming`)** — one-click toggle in Control Center: cooling profile, stop Docker, disable animations/blur, DND, keep awake and more, all restored on exit. Right click opens its options.
+- **Gaming Mode tile (`msereda07/vorsshell:gaming`)** — one-click toggle in Control Center: cooling profile for the case, CPU and GPU fans, stop Docker, disable animations/blur, DND, keep awake and more, all restored on exit. Right click opens its options.
 - **Launcher Provider**: `/vs` in Noctalia's launcher for jumping straight to any VorsShell section, toggling Gaming Mode, fan profiles, or snippets.
 
 ## Installation & Configuration

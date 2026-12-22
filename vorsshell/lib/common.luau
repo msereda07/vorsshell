@@ -6,6 +6,12 @@ local M = {}
 
 M.PLUGIN_ID = "msereda07/vorsshell"
 
+-- The command that runs another one as root, or nil. As in Noctalia: run0 first, because pkexec needs
+-- to be setuid and NixOS installs it without that. Both ask for the password through a polkit agent.
+function M.rootRunner(): string?
+  return if noctalia.commandExists("run0") then "run0" elseif noctalia.commandExists("pkexec") then "pkexec" else nil
+end
+
 -- Listed in the order of `enum AnimKind` in scripts/pill_wave.c.
 M.ANIM_OPTIONS = {
   { id = "wave_around", label = "Wave around" },

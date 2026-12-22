@@ -209,8 +209,8 @@ function M.create(onRedraw: () -> ())
       if listHas(cpuCaps.available, "performance") then
         local govTip = if cpuCaps.writable == true
           then "Set cpufreq scaling_governor to performance"
-          else "Set cpufreq scaling_governor to performance (uses pkexec)"
-        table.insert(extraRow, prefBtn("gm-p-gov", "CPU Perf" .. (if cpuCaps.writable == true then "" else " (pkexec)"), govSel == "performance", "gaming_cpu_governor", if govSel == "performance" then "unchanged" else "performance", govTip))
+          else "Set cpufreq scaling_governor to performance (asks for the password)"
+        table.insert(extraRow, prefBtn("gm-p-gov", "CPU Perf" .. (if cpuCaps.writable == true then "" else " (password)"), govSel == "performance", "gaming_cpu_governor", if govSel == "performance" then "unchanged" else "performance", govTip))
       end
       if listHas(ppCaps.available, "performance") then
         table.insert(extraRow, prefBtn("gm-p-pp", "Power Perf", ppSel == "performance", "gaming_power_profile", if ppSel == "performance" then "unchanged" else "performance", "Switch powerprofilesctl to performance"))

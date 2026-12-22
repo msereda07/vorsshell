@@ -132,6 +132,54 @@ assert(ran("answer t1 r1 1") and S.agent_answer_state.status == "sending")
 cmd("agent_focus", { src = "codex", project = "api" }); assert(ran("focus codex api"))
 cmd("set_panel_glow", {}); assert(FILE.panel_glow == false)
 """),
+    "fans": ("service.luau", r"""
+-- What the host does: at most 4 streams, files on disk, and answers that come later.
+local FILES, STREAMS, SHELL, LATER, REPLY = {}, {}, {}, {}, nil
+noctalia.json.decode = function(v) return if v == "reply" then REPLY elseif type(v) == "table" then v else nil end
+local write = noctalia.writeFile
+noctalia.json.encode = function(v) return setmetatable(v, { __concat = function(a) return a end }) end
+noctalia.writeFile = function(p, t) FILES[p] = t; return write(p, t) end
+noctalia.removeFile = function(p) FILES[p] = nil; return true end
+noctalia.fileExists = function(p) return p == "/dev/nvidia0" end
+noctalia.commandExists = function(c) return c == "run0" or c == "pkexec" or c == "systemd-inhibit" end
+noctalia.runStream = function(c, cb) if #STREAMS >= 4 then return false end; table.insert(STREAMS, { cmd = c, cb = cb }); return true end
+noctalia.runAsync = function(a, cb)
+  local c = ""; for _, w in ipairs(a) do c ..= tostring(w) .. " " end; table.insert(SHELL, c)
+  if not cb then return true end
+  if string.find(c, "/sys/class/hwmon", 1, true) then table.insert(LATER, function() cb({ exitCode = 0, stdout = { available = true, channels = { { id = "it:1", writable = true } } } }) end)
+  elseif string.find(c, "sys-gaming", 1, true) then table.insert(LATER, function()
+    if a[6] == "enter" then ENTERED = a[7] end
+    REPLY = { ok = true, active = false, state = { service = SERVICE }, service = SERVICE }; cb({ exitCode = 0, stdout = "reply" }) end)
+  elseif a[1] == "sleep" then table.insert(LATER, function() cb({ exitCode = 0 }) end) end
+  return true
+end
+local function later() while #LATER > 0 do table.remove(LATER, 1)() end end
+local function file(kind) for p, t in pairs(FILES) do if string.find(p, kind, 1, true) then return t end end return nil end
+local function fanStreams() local n = 0; for _, st in ipairs(STREAMS) do if string.find(st.cmd, "sys-fanctl", 1, true) then n += 1 end end return n end
+local function shell(t) for _, c in ipairs(SHELL) do if string.find(c, t, 1, true) then return true end end return false end
+local cmd = function(a, x) noctalia.state.set("service_cmd", { seq = 1, action = a, args = x or {} }) end
+STREAMS = { { cmd = "" }, { cmd = "" }, { cmd = "" } } -- the light, pill events and shelf sync
+-- a profile asked for before the fans are known is applied once they are
+S.fan_status = nil; cmd("fan_profile", { profile = "balanced" }); later()
+assert(fanStreams() == 1 and file("fanctl-").chans["it:1"].curve[1][2] == 35, "no config for the fans")
+-- another profile reaches the running helper; a second one would be the 5th stream
+cmd("fan_profile", { profile = "performance" }); assert(#STREAMS == 4 and file("fanctl-").chans["it:1"].curve[1][2] == 45, "the profile did not change")
+cmd("fan_profile", { profile = "balanced" }); assert(not shell("sys-gcc"), "no password for the GPU outside Gaming Mode")
+-- Gaming Mode: case and GPU fans, and Keep awake without a stream
+SHELL = {}; cmd("gaming_on"); later()
+assert(file("fanctl-").chans["it:1"].curve[1][2] == 45, "gaming: case fans"); assert(shell("run0 python3 -I") and shell("gpu-fans") and file("gpufans-").curve[1][2] == 40, "gaming: GPU fans")
+assert(shell("systemd-inhibit") and #STREAMS == 4 and S.gaming_status.active)
+SERVICE = ENTERED.service; assert(SERVICE.fanProfile == "balanced" and SERVICE.fanSet == "performance" and SERVICE.gpuFans)
+cmd("gaming_off"); later(); assert(file("fanctl-").chans["it:1"].curve[1][2] == 35 and not file("gpufans-"), "gaming off: back to before")
+-- the password was refused
+cmd("gaming_on"); later(); local gone; for p in pairs(FILES) do if string.find(p, "gpufans-", 1, true) then gone = p end end
+onIpc("gpu-fans-failed", "/d/gpufans-0.json"); assert(file("gpufans-"), "an older helper failed"); onIpc("gpu-fans-failed", gone); assert(not file("gpufans-") and #S.gaming_status.warnings == 1)
+cmd("gaming_off"); later()
+-- the helper dies by itself: say so, do not pretend; then stop and start while the old stream still counts
+STREAMS[4].cb({ t = "exit" }); later(); assert(S.fan_status.profile == "auto" and not file("fanctl-"))
+cmd("fan_profile", { profile = "full" }); assert(fanStreams() == 1 and file("fanctl-")); STREAMS[4] = nil; later(); assert(fanStreams() == 1, "no retry")
+cmd("fan_profile", { profile = "auto" }); assert(not file("fanctl-"), "auto must end the helper")
+"""),
     "island": ("island.luau", r"""
 local function width() for _ = 1, 60 do NOW += 50; update() end return key("pill").props.width end
 look("custom")
@@ -295,7 +343,7 @@ def main():
     luau = shutil.which("luau")
     if not luau:
         sys.exit("SKIPPED: luau not found (run inside `nix shell nixpkgs#luau`)")
-    head = "VERTICAL = false\nEXTRA_TABS = nil\nFRAMES = false\n"
+    head = "VERTICAL = false\nEXTRA_TABS = nil\nFRAMES = false\nSERVICE = nil\nENTERED = nil\n"
     failed = False
     for name, (entry, body) in CASES.items():
         with tempfile.NamedTemporaryFile("w", suffix=".luau", encoding="utf-8") as f:

@@ -472,9 +472,9 @@ function M.create(onRedraw: () -> ())
           variant = "outline",
           controlSize = "sm",
           tooltip = "Vacuum systemd journal older than 7 days",
-          enabled = noctalia.commandExists("journalctl") and noctalia.commandExists("pkexec"),
+          enabled = noctalia.commandExists("journalctl") and common.rootRunner() ~= nil,
           onClick = function()
-            noctalia.runAsync({ "pkexec", "journalctl", "--vacuum-time=7d" }, function(r)
+            noctalia.runAsync({ common.rootRunner() or "pkexec", "journalctl", "--vacuum-time=7d" }, function(r)
               if r.exitCode == 0 then
                 noctalia.osd.show("trash", "Journal vacuumed")
               end
