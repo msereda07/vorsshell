@@ -12,7 +12,10 @@ Noctalia shell animations, Noctalia DND & desktop widgets, powerprofilesctl, use
 closing background apps, custom user hooks) run without elevation. Root-only actions (stopping
 docker.socket/docker.service, system systemd units, non-writable cpufreq scaling_governor) are
 batched into a single pkexec invocation.
-State is stored in $XDG_RUNTIME_DIR/vorsshell-gaming.json (cleared automatically on reboot).
+The backup of everything changed lives in $XDG_STATE_HOME/vorsshell-gaming-backup.json with the
+boot id. A reboot during Gaming Mode leaves it behind; the next `status` then restores what a reboot
+does not undo (Noctalia's saved animation setting, stopped containers, power profile, user units,
+GPU lighting) and drops the rest.
 """
 import glob
 import json
@@ -34,9 +37,9 @@ PROTECTED_APPS = {"noctalia", "dev.duxlabs.shell", "umbriel", "niri"}
 
 
 def default_paths():
-    rundir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    statedir = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     return {
-        "state": os.path.join(rundir, "vorsshell-gaming.json"),
+        "state": os.path.join(statedir, "vorsshell-gaming-backup.json"),
         "python": sys.executable or "python3",
     }
 
@@ -68,6 +71,29 @@ def write_json_atomic(path, data):
     with open(tmp, "w") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp, path)
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def survives_reboot(st):
+    """The part of a backup a reboot leaves changed; compositor/shell runtime, fans, governor and root units reset."""
+    noc = st.get("noctalia") or {}
+    dk = st.get("docker") or {}
+    svc = st.get("service") or {}
+    return {
+        "active": True,
+        "noctalia": {"shellAnimPrev": noc.get("shellAnimPrev")},
+        "docker": dk if dk.get("mode") == "containers" else {},
+        "powerProfile": st.get("powerProfile") or {},
+        "services": {"user": (st.get("services") or {}).get("user") or []},
+        "service": {"rgbMode": svc["rgbMode"]} if svc.get("rgbMode") else {},
+    }
 
 
 def remove_file(path):
@@ -408,6 +434,8 @@ def invoke_pkexec(python_path, subcmd, payload):
 def cmd_status(paths, cpu_root=None):
     st = read_json(paths["state"])
     active = bool(st and st.get("active") is True)
+    if active and st.get("bootId") and st["bootId"] != boot_id():
+        return cmd_leave(paths, {"afterReboot": True}, cpu_root)
     return {
         "ok": True,
         "active": active,
@@ -433,6 +461,7 @@ def cmd_enter(paths, plan, cpu_root=None):
     state = {
         "active": True,
         "enteredAt": int(time.time()),
+        "bootId": boot_id(),
         "docker": {},
         "umbrielUnset": [],
         "noctalia": {},
@@ -662,6 +691,8 @@ def cmd_leave(paths, opts=None, cpu_root=None):
             "warnings": [],
             "caps": detect_caps(cpu_root),
         }
+    if opts.get("afterReboot"):
+        st = survives_reboot(st)
 
     svc_snap = st.get("service") if isinstance(st.get("service"), dict) else {}
     restored, warnings = [], []

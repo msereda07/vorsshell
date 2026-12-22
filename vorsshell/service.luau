@@ -1673,30 +1673,6 @@ local function runGamingHelper(args: { string }, cb: (any, number) -> ())
   end, 120000)
 end
 
-local function refreshGamingStatus()
-  runGamingHelper({ "status" }, function(j, _code)
-    if type(j) ~= "table" or j.ok ~= true then
-      return
-    end
-    gamingActive = j.active == true
-    gamingState = if type(j.state) == "table" then j.state else {}
-    gamingCaps = if type(j.caps) == "table" then j.caps else {}
-    if gamingActive then
-      if #gamingApplied == 0 then
-        gamingApplied = gamingSummaryFromState(gamingState)
-      end
-      local svc = if type(gamingState.service) == "table" then gamingState.service else {}
-      if svc.keepAwake == true and gamingAwakePid == nil then
-        startGamingAwake()
-      end
-    else
-      gamingApplied = {}
-      stopGamingAwake()
-    end
-    publishGamingStatus()
-  end)
-end
-
 local function rollbackServiceGaming(snap: { [string]: any }?): { string }
   local restored = {}
   if type(snap) ~= "table" then
@@ -1716,6 +1692,40 @@ local function rollbackServiceGaming(snap: { [string]: any }?): { string }
     table.insert(restored, "GPU lighting: " .. snap.rgbMode)
   end
   return restored
+end
+
+local function refreshGamingStatus()
+  runGamingHelper({ "status" }, function(j, _code)
+    if type(j) ~= "table" or j.ok ~= true then
+      return
+    end
+    gamingActive = j.active == true
+    gamingState = if type(j.state) == "table" then j.state else {}
+    if type(j.restored) == "table" then
+      -- the helper found a backup from before a reboot and undid it
+      local restored = rollbackServiceGaming(j.service)
+      for _, r in ipairs(j.restored) do
+        table.insert(restored, tostring(r))
+      end
+      if #restored > 0 then
+        noctalia.notify("Gaming Mode restored after reboot", table.concat(restored, "\n"))
+      end
+    end
+    gamingCaps = if type(j.caps) == "table" then j.caps else {}
+    if gamingActive then
+      if #gamingApplied == 0 then
+        gamingApplied = gamingSummaryFromState(gamingState)
+      end
+      local svc = if type(gamingState.service) == "table" then gamingState.service else {}
+      if svc.keepAwake == true and gamingAwakePid == nil then
+        startGamingAwake()
+      end
+    else
+      gamingApplied = {}
+      stopGamingAwake()
+    end
+    publishGamingStatus()
+  end)
 end
 
 local function gamingEnter()

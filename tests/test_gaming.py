@@ -90,6 +90,49 @@ class FlowTests(unittest.TestCase):
             "python": sys.executable,
         }
 
+    def test_backup_from_before_reboot_restores_what_reboot_kept(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self.make_paths(td)
+            G.write_json_atomic(paths["state"], {
+                "active": True,
+                "bootId": "old-boot",
+                "umbrielUnset": ["animation.enabled"],
+                "noctalia": {"shellAnimPrev": True, "dndPrev": False, "desktopWidgetsHidden": True},
+                "docker": {"mode": "containers", "containers": [{"id": "aaa111", "name": "web"}]},
+                "powerProfile": {"prev": "balanced", "set": "performance"},
+                "cpuGovernor": {"prev": {"cpu0": "schedutil"}, "set": "performance"},
+                "services": {"user": ["syncthing.service"], "system": ["ollama.service"]},
+                "service": {"fanProfile": "silent", "keepAwake": True, "rgbMode": "Breathing"},
+            })
+            calls = []
+
+            def fake_run(cmd, timeout=30):
+                calls.append(cmd)
+                return 0, "", ""
+
+            with mock.patch.object(G, "run_cmd", side_effect=fake_run), \
+                 mock.patch.object(G.shutil, "which", return_value="/usr/bin/fake"), \
+                 mock.patch.object(G, "detect_caps", return_value={}), \
+                 mock.patch.object(G, "boot_id", return_value="new-boot"), \
+                 mock.patch.object(G, "invoke_pkexec") as mock_pk:
+                res = G.cmd_status(paths)
+            self.assertFalse(res["active"])
+            self.assertEqual(res["service"], {"rgbMode": "Breathing"})
+            self.assertEqual(calls, [
+                ["noctalia", "msg", "config-set", "shell.animation.enabled", "true"],
+                ["docker", "start", "aaa111"],
+                ["powerprofilesctl", "set", "balanced"],
+                ["systemctl", "--user", "start", "--", "syncthing.service"],
+            ])
+            mock_pk.assert_not_called()
+            self.assertFalse(os.path.exists(paths["state"]))
+
+            # Same boot: the backup is live Gaming Mode, nothing is touched
+            G.write_json_atomic(paths["state"], {"active": True, "bootId": "new-boot"})
+            with mock.patch.object(G, "detect_caps", return_value={}), \
+                 mock.patch.object(G, "boot_id", return_value="new-boot"):
+                self.assertTrue(G.cmd_status(paths)["active"])
+
     def test_umbriel_noctalia_docker_containers_apps_governor_and_hooks(self):
         with tempfile.TemporaryDirectory() as td:
             paths = self.make_paths(td)
