@@ -48,6 +48,17 @@ local PEEKS: { [string]: (any) -> { [string]: any } } = {
     return { event = "idle" }
   end,
 }
+-- Settings that show when the pointer comes and goes.
+for _, d in ipairs(S.HOVER_ROWS) do
+  PEEKS[d.key] = function()
+    return if S.get("hover") then { hover = "flip" } else { event = "idle" }
+  end
+end
+for _, e in ipairs(S.EVENTS) do
+  PEEKS["hover_" .. e.id] = function()
+    return { hover = true }
+  end
+end
 local AGENT_COLORS = {
   color_claude = "claude",
   color_codex = "codex",
@@ -79,20 +90,19 @@ function M.create(onRedraw: () -> ())
   local eventId = "working"
   local previewing = false
   local expanded: { [string]: boolean } = {} -- "Additional" sections, by id
+  local onHover = false -- the text editor is about the hover text
   local addTo: string? = nil -- lane whose "Add" list is open
   local drafts: { [string]: any } = {} -- slider values while dragging
   local newSnippet = { name = "", text = "" }
   local peek: { [string]: any }? = nil -- what the preview shows for a moment
   local onlyAgent: string? = nil -- family whose color was just changed
-  local shownW: number? = nil -- the preview's width right now
-  local wantedW = 0
-  local peeking, animating = false, false
-  local lastFrameMs = 0
+  local swap = pillView.swapper()
+  local moving, peeking, animating = false, false, false
+  local pointed = false -- the pointer is on the preview
 
   local function animate()
     if not animating then
       animating = true
-      lastFrameMs = noctalia.nowMs()
       panel.setNeedsFrameTick(true)
     end
   end
@@ -126,6 +136,10 @@ function M.create(onRedraw: () -> ())
   -- Lets the preview, and the pill in the bar, show what a setting does. `dragging`: a slider is
   -- still held, so stay there.
   local function showEffect(key: string, value: any, dragging: boolean)
+    if key == "hover_dots" and not (previewing and eventId == "working") then
+      eventId = "working" -- the dots are its agents
+      play("working")
+    end
     local now = noctalia.nowMs()
     local event = shownEvent()
     peek = nil
@@ -360,8 +374,17 @@ function M.create(onRedraw: () -> ())
 
   -- ── Text lanes ──
 
+  local function hoverText(): boolean
+    return onHover and S.get("hover")
+  end
+
+  -- The text being edited: the usual one, or the one on hover.
+  local function textKey(): string
+    return (if hoverText() then "hover_" else "text_") .. eventId
+  end
+
   local function setLane(change: ({ [string]: { string } }) -> ())
-    local key = "text_" .. eventId
+    local key = textKey()
     local cur = S.get(key)
     local copy = { left = table.clone(cur.left), center = table.clone(cur.center), right = table.clone(cur.right) }
     change(copy)
@@ -390,7 +413,7 @@ function M.create(onRedraw: () -> ())
   end
 
   local function laneEditor(): { any }
-    local layout = S.get("text_" .. eventId)
+    local layout = S.get(textKey())
     local m = ui_h.metrics()
     local columns = {}
     local used = {}
@@ -506,12 +529,22 @@ function M.create(onRedraw: () -> ())
     return out
   end
 
+  -- The setting behind "Expanded".
+  local function fullKey(): string?
+    return if eventId ~= "notification" then nil elseif hoverText() then "full_hover" else "full_message"
+  end
+
+  local function opensFull(): boolean
+    local key = fullKey()
+    return key ~= nil and S.get(key)
+  end
+
   local function layoutPicker(): any
-    local layouts = S.LAYOUTS[eventId]
-    local cur = S.get("text_" .. eventId)
+    local layouts = (if hoverText() then S.HOVER_LAYOUTS else S.LAYOUTS)[eventId]
+    local cur, full = S.get(textKey()), opensFull()
     local names, selected = labels(layouts), #layouts
     for i, l in ipairs(layouts) do
-      if S.sameLanes(l.value, cur) then
+      if if full then l.full else (l.value ~= nil and S.sameLanes(l.value, cur)) then
         selected = i - 1
       end
     end
@@ -526,10 +559,15 @@ function M.create(onRedraw: () -> ())
       controlSize = "sm",
       onChange = function(idx)
         local l = layouts[(tonumber(idx) or 0) + 1]
-        if l ~= nil and not S.sameLanes(l.value, cur) then
-          addTo = nil
-          save("text_" .. eventId, l.value)
+        if l == nil or idx == selected then
+          return
         end
+        addTo = nil
+        local key = fullKey()
+        if key ~= nil then
+          S.set(key, l.full == true)
+        end
+        save(textKey(), l.value or cur)
       end,
     })
   end
@@ -539,7 +577,7 @@ function M.create(onRedraw: () -> ())
   end
 
   local function clockRow(): any
-    local on = hasClock(S.get("text_" .. eventId))
+    local on = hasClock(S.get(textKey()))
     return rowOf("clock", "Show the clock", "Next to the text above", ui.toggle({
       key = "event-clock",
       checked = on,
@@ -574,6 +612,7 @@ function M.create(onRedraw: () -> ())
         local a = table.clone(agent)
         a.color = agentColor(a.family)
         a.start = now / 1000 - 60 * i
+        a.createdAt = now / 1000 - 40
         table.insert(items, a)
       end
     end
@@ -584,6 +623,7 @@ function M.create(onRedraw: () -> ())
       ctx.glyph, ctx.message, ctx.duration = "circle-check", "shop finished · 2m 14s", 134
     elseif eventId == "notification" then
       ctx.glyph, ctx.app, ctx.message = "bell", "Messages", "Alex: Are we still on for lunch tomorrow?"
+      ctx.title, ctx.body = "Alex", "Are we still on for lunch tomorrow? I booked a table for half past twelve."
     elseif eventId == "connection" then
       ctx.glyph, ctx.message = "headphones", "Headphones"
     end
@@ -600,21 +640,22 @@ function M.create(onRedraw: () -> ())
     local lit = previewing and ctx.event ~= "idle" and S.get("anim_" .. ctx.event) ~= "none"
     local socket = noctalia.state.get("wave_socket")
     local streamed = ctx.event ~= "idle" and type(socket) == "string" and socket ~= ""
-    if pillView.peeking(peek, noctalia.nowMs()) then
+    local now = noctalia.nowMs()
+    if pillView.peeking(peek, now) then
       ctx = pillView.applyPeek(ctx, peek :: any)
+      ctx.now = now
     end
-    local build
-    wantedW, build = pillView.layout(ctx)
-    shownW = shownW or wantedW
-    if shownW ~= wantedW then
+    local hovered = pillView.peekHover(pointed or (hoverText() and page == "pill"), peek, now)
+    moving = swap.step(pillView.view(ctx, hovered), now)
+    if moving then
       animate()
     end
-    local w = math.floor((shownW :: number) + 0.5)
+    local w = swap.width()
     local layers = {}
     if streamed then
       table.insert(layers, ui.pixelStream({ key = "preview-wave", path = socket, width = w, height = PREVIEW_H, radius = PREVIEW_H / 2, fit = "stretch" }))
     end
-    for _, lane in ipairs(build(w, PREVIEW_H, #layers * PREVIEW_H)) do
+    for _, lane in ipairs(swap.lanes(w, PREVIEW_H, #layers * PREVIEW_H)) do
       table.insert(layers, lane)
     end
     -- A pill wider than the panel is shown smaller. It is laid out from the left edge (a row
@@ -642,6 +683,10 @@ function M.create(onRedraw: () -> ())
         fill = "surface_container",
         border = if lit then nil else "outline_variant",
         borderWidth = if lit then 0 else 1,
+        onHover = function(entered)
+          pointed = tostring(entered) == "true"
+          onRedraw()
+        end,
       }, layers),
     })
   end
@@ -794,12 +839,37 @@ function M.create(onRedraw: () -> ())
         add(rows({ S.DEFS["anim_" .. eventId] }))
         add(rows(S.EVENT_MAIN[eventId]))
       end
-      table.insert(nodes, rowOf("text", "Text", "Drag the parts, or pick a ready-made layout", layoutPicker()))
-      add(laneEditor())
+      if S.get("hover") then
+        table.insert(nodes, ui.segmented({
+          key = "text-when",
+          options = { { label = "Usual text", value = "usual" }, { label = "On hover", value = "hover" } },
+          selectedIndex = if onHover then 1 else 0,
+          onChange = function(idx)
+            onHover = tonumber(idx) == 1
+            addTo = nil
+            onRedraw()
+          end,
+        }))
+      end
+      if hoverText() and eventId == "working" and S.get("hover_dots") ~= "off" then
+        table.insert(nodes, ui.label({
+          text = "The agents' dots spread over the pill. What stands under them, or text instead, is under Hover and transitions below.",
+          fontSize = 11,
+          color = "on_surface_variant",
+          maxLines = 2,
+        }))
+      else
+        table.insert(nodes, rowOf("text", "Text", if opensFull()
+          then "The whole message opens out of the pill; Try on the bar shows it. The parts below are for when another panel is open."
+          else "Drag the parts, or pick a ready-made layout", layoutPicker()))
+        add(laneEditor())
+      end
       if eventId ~= "idle" then
         table.insert(nodes, additional(eventId, function()
           local more = rows({ S.DEFS["seconds_" .. eventId] })
-          table.insert(more, clockRow())
+          if not hoverText() then
+            table.insert(more, clockRow())
+          end
           for _, node in ipairs(rows({ S.DEFS["speed_" .. eventId], S.DEFS["strength_" .. eventId] })) do
             table.insert(more, node)
           end
@@ -828,7 +898,8 @@ function M.create(onRedraw: () -> ())
 
   function api.onOpen()
     drafts = {}
-    peek, shownW = nil, nil
+    peek, pointed, onHover = nil, false, false
+    swap = pillView.swapper()
   end
 
   api.pinned = function(room: number): any
@@ -838,20 +909,16 @@ function M.create(onRedraw: () -> ())
   -- One step of the preview's width. Returns whether it has to be drawn again.
   function api.onFrame(): boolean
     local now = noctalia.nowMs()
-    local oldW, wasPeeking = shownW, peeking
+    local wasPeeking = peeking
     peeking = pillView.peeking(peek, now)
     if peek ~= nil and now >= peek.untilMs then
       peek = nil
     end
-    if shownW ~= nil then
-      shownW = pillView.ease(shownW, wantedW, now - lastFrameMs)
-    end
-    lastFrameMs = now
-    if peek == nil and shownW == wantedW then
+    if peek == nil and not moving and peeking == wasPeeking then
       animating = false
       panel.setNeedsFrameTick(false)
     end
-    return shownW ~= oldW or peeking ~= wasPeeking
+    return moving or peeking ~= wasPeeking
   end
 
   function api.onClose()
@@ -884,6 +951,7 @@ function M.create(onRedraw: () -> ())
       table.insert(nodes, openAsCard())
       table.insert(nodes, styleCard())
       table.insert(nodes, eventCard())
+      table.insert(nodes, ui_h.card("Hover and transitions", { key = "card-hover", glyph = "pointer" }, rows(S.HOVER_ROWS)))
       table.insert(nodes, ui_h.card("Size and clock", { key = "card-size", glyph = "ruler" }, rows(S.PILL_ROWS)))
     else
       for _, card in ipairs(S.PAGES[page]) do

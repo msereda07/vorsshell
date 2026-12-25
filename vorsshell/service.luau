@@ -218,7 +218,7 @@ local function collectActiveColors(cfg: { [string]: any }): { string }
     end
   else
     for _, item in ipairs(liveData.items or {}) do
-      if #cols >= 8 then
+      if #cols >= math.min(8, liveData.count or 0) then
         break
       end
       table.insert(cols, familyHex(cfg, item.family or item.src, item.who))
@@ -241,12 +241,14 @@ local function writeWaveState()
   local cfg = readCfg()
   local effectiveCount = if demoWorkingCount ~= nil then demoWorkingCount else (liveData.count or 0)
   local effectiveInput = if demoInputItem ~= nil then 1 else (inputData.count or 0)
+  -- Waiting agents get a light that stands still, unless the user turned the light off.
+  local waiting = liveData.waiting and S.get("anim_working") ~= "none"
 
   -- One pulse, shared: an agent finishing wins over a notification or connection event. After it
   -- ended, 0 seconds lets the light fade out in the color it had.
   local pulse = { event = "finish", seconds = 0 }
   if activeFinish ~= nil then
-    pulse = { event = "finish", seconds = messageSeconds("finish") }
+    pulse = { event = "finish", seconds = activeFinish.seconds }
     lastPulse = pulse
   elseif pillEvent ~= nil then
     pulse = { event = pillEvent.kind, seconds = pillEvent.seconds }
@@ -272,7 +274,7 @@ local function writeWaveState()
     S.get("strength_working") / 100,
     S.get("speed_working"),
     if noctalia.isDarkMode() then 1 else 0,
-    layerToken("working", previewAnimWork),
+    layerToken("working", previewAnimWork or (if waiting then "static_outline" else nil)),
     layerToken("input"),
     layerToken(pulse.event),
     common.COLOR_MODE_INDEX[effColorMode],
@@ -361,6 +363,7 @@ local function triggerFinishPulse(info: { [string]: any })
     family = info.family,
     color = familyHex(cfg, info.family, who),
     startedAtMs = now,
+    seconds = seconds,
     sticky = S.get("seconds_finish") == 0,
     expiresAtMs = now + seconds * 1000,
   }
@@ -438,12 +441,28 @@ local function setPillEvent(ev: { [string]: any }?)
     ev.seconds = messageSeconds(ev.kind)
     ev.sticky = S.get("seconds_" .. ev.kind) == 0
     ev.color = S.get("color_" .. ev.kind)
-    ev.expiresAtMs = noctalia.nowMs() + ev.seconds * 1000
+    ev.startedAtMs = noctalia.nowMs()
+    ev.expiresAtMs = ev.startedAtMs + ev.seconds * 1000
     if activeFinish == nil then
       pulseSeq += 1
     end
   end
   noctalia.state.set("pill_event", ev)
+  writeWaveState()
+end
+
+-- A message stays while the pointer is on the pill, and a moment longer, so there is time to read
+-- it. At most a minute: a pill that is gone never says that the pointer left.
+local function holdMessage(on: boolean)
+  local now = noctalia.nowMs()
+  local msg = activeFinish or pillEvent
+  if msg == nil or msg.sticky or now >= msg.expiresAtMs then
+    return
+  end
+  msg.dueMs = msg.dueMs or msg.expiresAtMs
+  msg.expiresAtMs = math.max(msg.dueMs, now + (if on then 60000 else 1500))
+  msg.seconds = (msg.expiresAtMs - msg.startedAtMs) / 1000 -- the light stays as long
+  noctalia.state.set(if msg == activeFinish then "agent_finish" else "pill_event", msg)
   writeWaveState()
 end
 
@@ -457,6 +476,7 @@ local function handlePillEvent(ev: { [string]: any })
         return
       end
     end
+    local long = body ~= "" or common.len(title) > 34
     setPillEvent({
       kind = "notification",
       glyph = "bell",
@@ -464,7 +484,8 @@ local function handlePillEvent(ev: { [string]: any })
       title = title,
       body = body,
       message = common.truncate(if body ~= "" then (title .. ": " .. body) else title, 80),
-      full = S.get("full_message") and (body ~= "" or common.len(title) > 34),
+      long = long, -- there is more to it than one line
+      full = long and S.get("full_message"),
     })
   elseif ev.t == "conn" and cfg.connPill then
     local allowed = if ev.kind == "bluetooth" then cfg.connBluetooth else cfg.connNetwork
@@ -550,6 +571,8 @@ local function publishLiveAndInput(cfg: { [string]: any })
 
   liveData.effectiveCount = effCount
   liveData.demo = demoWorkingCount ~= nil
+  -- Working agents come first in the list.
+  liveData.waiting = not liveData.demo and effCount > 0 and displayItems[1].waiting == true
   liveData.displayItems = displayItems
   noctalia.state.set("agents_live", liveData)
 
@@ -568,28 +591,42 @@ local function publishLiveAndInput(cfg: { [string]: any })
   noctalia.state.set("agents_input", inputData)
 end
 
-local function processAgentPayload(d: { [string]: any }, isFull: boolean)
+-- A full scan takes seconds, so fast ones that started later may answer first.
+local pollSeq, appliedPoll = 0, 0
+
+local function processAgentPayload(d: { [string]: any }, isFull: boolean, seq: number)
+  if isFull then
+    usageData = d
+    noctalia.state.set("agents_usage", d)
+  end
+  if seq < appliedPoll then
+    return
+  end
+  appliedPoll = seq
   local cfg = readCfg()
   local live = if type(d.live) == "table" then d.live else {}
   local needsIn = if type(d.needsInput) == "table" then d.needsInput else {}
   local finished = if type(d.finished) == "table" then d.finished else {}
 
-  local prevCount = liveData.count or 0
-  local prevInCount = inputData.count or 0
-  local liveChanged = (#live ~= prevCount) or (#needsIn ~= prevInCount)
+  local liveChanged = (#live ~= #(liveData.items or {})) or (#needsIn ~= (inputData.count or 0))
   if not liveChanged then
     local prevItems = liveData.items or {}
     for i, item in ipairs(live) do
       local p = prevItems[i]
-      if p == nil or p.session ~= item.session or p.project ~= item.project or p.family ~= item.family then
+      if p == nil or p.session ~= item.session or p.project ~= item.project or p.family ~= item.family or p.waiting ~= item.waiting then
         liveChanged = true
         break
       end
     end
   end
 
+  -- Agents that only wait for background work are listed, but count only when nobody works.
+  local working = 0
+  for _, item in ipairs(live) do
+    working += if item.waiting then 0 else 1
+  end
   liveData = {
-    count = #live,
+    count = if working > 0 then working else #live,
     items = live,
     updatedAt = tonumber(d.generated) or (noctalia.nowMs() / 1000),
   }
@@ -632,10 +669,7 @@ local function processAgentPayload(d: { [string]: any }, isFull: boolean)
     writeWaveState()
   end
 
-  if isFull then
-    usageData = d
-    noctalia.state.set("agents_usage", d)
-  elseif (liveChanged or newestTrigger ~= nil) and not fullPollBusy then
+  if not isFull and (liveChanged or newestTrigger ~= nil) and not fullPollBusy then
     lastFullPollMs = 0
   end
 end
@@ -647,6 +681,8 @@ local function pollAgentsFast()
   end
   fastPollBusy = true
   lastFastPollMs = noctalia.nowMs()
+  pollSeq += 1
+  local seq = pollSeq
   noctalia.runAsync(buildAgentArgv(true), function(res)
     fastPollBusy = false
     if res.exitCode ~= 0 or not res.stdout or res.stdout == "" then
@@ -654,7 +690,7 @@ local function pollAgentsFast()
     end
     local parsed = noctalia.json.decode(res.stdout)
     if type(parsed) == "table" then
-      processAgentPayload(parsed, false)
+      processAgentPayload(parsed, false, seq)
     end
   end, 8000)
 end
@@ -666,6 +702,8 @@ local function pollAgentsFull()
   end
   fullPollBusy = true
   lastFullPollMs = noctalia.nowMs()
+  pollSeq += 1
+  local seq = pollSeq
   noctalia.runAsync(buildAgentArgv(false), function(res)
     fullPollBusy = false
     if res.exitCode ~= 0 or not res.stdout or res.stdout == "" then
@@ -673,7 +711,7 @@ local function pollAgentsFull()
     end
     local parsed = noctalia.json.decode(res.stdout)
     if type(parsed) == "table" then
-      processAgentPayload(parsed, true)
+      processAgentPayload(parsed, true, seq)
     end
   end, 20000)
 end
@@ -1974,6 +2012,7 @@ handleCommand = function(action: string, args: { [string]: any })
         project = tostring(args.project or "shop"),
         title = tostring(args.title or "Fix the login page"),
         color = cfg.colorNeedsInput,
+        createdAt = noctalia.nowMs() / 1000 - 40,
         requestId = "demo-" .. tostring(noctalia.nowMs()),
         answerable = true,
         questions = {
@@ -1997,6 +2036,8 @@ handleCommand = function(action: string, args: { [string]: any })
     focusAgent(tostring(args.src or ""), tostring(args.project or ""))
   elseif action == "dismiss_event" then
     setPillEvent(nil)
+  elseif action == "hold_message" then
+    holdMessage(args.on == true)
   elseif action == "test_notification" then
     handlePillEvent({
       t = "notify",

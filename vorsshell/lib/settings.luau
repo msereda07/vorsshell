@@ -40,7 +40,15 @@ S.ITEMS = {
   icon = { label = "Icon", glyph = "circle-dot" },
   message = { label = "Text", glyph = "message" },
   app = { label = "App", glyph = "apps" },
+  sender = { label = "Sender", glyph = "user" },
   state = { label = "On / off", glyph = "plug-connected" },
+  fulltext = { label = "Two lines", glyph = "article" },
+  cpu = { label = "CPU heat", glyph = "temperature" },
+  load = { label = "CPU load", glyph = "cpu" },
+  ram = { label = "Memory", glyph = "stack-2" },
+  cost = { label = "Cost today", glyph = "coin" },
+  tokens = { label = "Tokens today", glyph = "coins" },
+  limit = { label = "Plan limit", glyph = "gauge" },
 }
 
 local AGENT_ITEMS = { "icons", "dots", "count", "names", "threads", "project", "status", "elapsed", "clock", "date" }
@@ -49,9 +57,17 @@ S.EVENT_ITEMS = {
   working = AGENT_ITEMS,
   input = { "icon", table.unpack(AGENT_ITEMS) },
   finish = { "icon", "message", "icons", "names", "threads", "project", "elapsed", "clock", "date" },
-  notification = { "icon", "message", "app", "clock", "date" },
-  connection = { "icon", "message", "state", "clock", "date" },
+  notification = { "icon", "message", "app", "sender", "clock", "date" },
+  connection = { "icon", "message", "state", "status", "clock", "date" },
 }
+table.insert(S.EVENT_ITEMS.notification, 3, "fulltext")
+for _, items in pairs(S.EVENT_ITEMS) do
+  for _, stat in ipairs({ "cpu", "load", "ram", "cost", "tokens", "limit" }) do
+    if table.find(items, stat) == nil then -- working and input share one list
+      table.insert(items, stat)
+    end
+  end
+end
 
 S.LANES = { "left", "center", "right" }
 
@@ -59,6 +75,8 @@ local function lanes(left: { string }, center: { string }, right: { string }): {
   return { left = left, center = center, right = right }
 end
 
+-- A layout with `full` instead of a `value` opens the whole message out of the pill; the parts stay
+-- as they are, for when another panel is in the way.
 S.LAYOUTS = {
   idle = {
     { label = "Clock", value = lanes({}, { "gaming", "clock" }, {}) },
@@ -94,15 +112,54 @@ S.LAYOUTS = {
     { label = "Icon and clock", value = lanes({ "icon" }, { "clock" }, {}) },
   },
   notification = {
-    { label = "Message", value = lanes({}, { "icon", "message" }, {}) },
-    { label = "Message and clock", value = lanes({ "icon" }, { "message" }, { "clock" }) },
-    { label = "App name only", value = lanes({}, { "icon", "app" }, {}) },
+    { label = "Just the app", value = lanes({}, { "icon", "app" }, {}) },
+    { label = "App and sender", value = lanes({}, { "icon", "app", "sender" }, {}) },
+    { label = "Compact", value = lanes({}, { "icon", "message" }, {}) },
+    { label = "Expanded", full = true },
+    { label = "Compact and clock", value = lanes({ "icon" }, { "message" }, { "clock" }) },
     { label = "Icon and clock", value = lanes({ "icon" }, { "clock" }, {}) },
   },
   connection = {
     { label = "Name", value = lanes({ "icon", "message" }, {}, { "state" }) },
     { label = "Icons", value = lanes({ "icon" }, {}, { "state" }) },
     { label = "Icons and clock", value = lanes({ "icon" }, { "clock" }, { "state" }) },
+  },
+}
+
+-- What the pill shows while the pointer is on it. The first one is the default.
+S.HOVER_LAYOUTS = {
+  idle = {
+    { label = "Heat, date, cost", value = lanes({ "cpu" }, { "date" }, { "cost" }) },
+    { label = "Computer", value = lanes({ "cpu" }, { "load" }, { "ram" }) },
+    { label = "Agent usage", value = lanes({ "limit" }, { "cost" }, { "tokens" }) },
+    { label = "Date and clock", value = lanes({}, { "date", "clock" }, {}) },
+    { label = "Nothing", value = lanes({}, {}, {}) },
+  },
+  working = {
+    { label = "Names, time, cost", value = lanes({ "icons" }, { "names", "elapsed" }, { "cost" }) },
+    { label = "Thread and time", value = lanes({ "icons" }, { "threads" }, { "elapsed" }) },
+    { label = "Agent usage", value = lanes({ "limit" }, { "cost" }, { "tokens" }) },
+    { label = "Nothing", value = lanes({}, {}, {}) },
+  },
+  input = {
+    { label = "Who and how long", value = lanes({ "icons" }, { "names", "project" }, { "elapsed" }) },
+    { label = "Thread and time", value = lanes({ "icons" }, { "threads" }, { "elapsed" }) },
+    { label = "Nothing", value = lanes({}, {}, {}) },
+  },
+  finish = {
+    { label = "Thread and time", value = lanes({ "icon" }, { "threads" }, { "elapsed" }) },
+    { label = "Who and where", value = lanes({ "icons" }, { "names", "project" }, { "elapsed" }) },
+    { label = "Nothing", value = lanes({}, {}, {}) },
+  },
+  notification = {
+    { label = "App and two lines", value = lanes({}, { "icon", "app", "fulltext" }, {}) },
+    { label = "Two lines", value = lanes({}, { "icon", "fulltext" }, {}) },
+    { label = "Expanded", full = true },
+    { label = "Nothing", value = lanes({}, {}, {}) },
+  },
+  connection = {
+    { label = "Name and state", value = lanes({ "icon" }, { "message", "status" }, {}) },
+    { label = "Nothing", value = lanes({}, {}, {}) },
   },
 }
 
@@ -243,7 +300,9 @@ def({ key = "style", t = "select", default = "google", options = STYLE_OPTIONS }
 def({ key = "color_source", t = "select", look = true, default = "agents", label = "Light colors", hint = "The agents' own colors, or one set of colors for everything",
   options = opts({ { "agents", "From the agents" }, { "google", "Google" }, { "gemini", "Gemini" }, { "siri", "Siri" } }) })
 def({ key = "color_mode", t = "select", look = true, default = "smooth_gradient", label = "Color blend", hint = "How several colors share the outline", options = common.COLOR_MODE_OPTIONS })
-def({ key = "full_message", t = "bool", look = true, default = false, label = "Grow down for the full message", hint = "Long notifications open the pill sideways and down. While another panel is open they stay on one line." })
+-- "Expanded" in the layouts of a message: when it arrives, and while the pointer is on it.
+def({ key = "full_message", t = "bool", look = true, default = false })
+def({ key = "full_hover", t = "bool", look = true, default = false })
 
 local EVENT_DEFAULTS = {
   idle = { text = lanes({}, { "gaming", "clock" }, {}) },
@@ -255,6 +314,7 @@ local EVENT_DEFAULTS = {
 }
 for id, d in pairs(EVENT_DEFAULTS) do
   def({ key = "text_" .. id, t = "lanes", look = true, default = d.text, event = id })
+  def({ key = "hover_" .. id, t = "lanes", look = true, default = S.HOVER_LAYOUTS[id][1].value, event = id })
   if d.anim ~= nil then
     local lasting = id == "working" or id == "input"
     def({ key = "anim_" .. id, t = "select", look = true, default = d.anim, label = "Animation", options = common.ANIM_OPTIONS })
@@ -280,6 +340,15 @@ def({ key = "clock_format", t = "string", default = "{:%H:%M:%S}", label = "Cloc
 def({ key = "date_format", t = "string", default = "{:%a %d}", label = "Date format", hint = "For example {:%a %d} or {:%d.%m}" })
 def({ key = "panel_glow", t = "bool", default = true, label = "Light around the panel", hint = "The pill's light continues around the open panel" })
 
+-- While the pointer is on the pill, and how one text makes room for the next.
+S.HOVER_ROWS = {
+  def({ key = "hover", t = "bool", default = true, label = "Show stats on hover", hint = "The pill shows more while the pointer is on it. You choose what for each event above, under On hover." }),
+  def({ key = "hover_size", t = "select", default = "expand", label = "Size on hover", hint = "Inside the pill only the first stats fit", when = "hover", options = opts({ { "expand", "Expand the pill" }, { "fit", "Stay inside" } }) }),
+  def({ key = "hover_dots", t = "select", default = "time", label = "While agents work", hint = "The dots spread over the pill, each with a word or two", when = "hover", options = opts({ { "time", "Dots with times" }, { "name", "Dots with agents" }, { "project", "Dots with projects" }, { "project_time", "Project and time" }, { "off", "Text, no dots" } }) }),
+  def({ key = "transition", t = "select", default = "updown", label = "Transition", hint = "On hover, and whenever the pill changes its text", options = opts({ { "updown", "Up and down" }, { "slide", "Slide sideways" }, { "sides", "Apart to the sides" }, { "vanish", "Vanish" } }) }),
+  def({ key = "transition_ms", t = "int", default = 320, min = 120, max = 900, step = 20, unit = "ms", label = "Transition time" }),
+}
+
 -- Chosen in the Docker tab itself.
 def({ key = "docker_view", t = "select", default = "grouped", options = opts({ { "grouped", "Grouped" }, { "list", "List" } }) })
 def({ key = "docker_sort", t = "select", default = "status", options = opts({ { "status", "Running first" }, { "name", "Name" }, { "newest", "Newest" }, { "port", "Port" }, { "image", "Image" } }) })
@@ -291,7 +360,7 @@ S.EVENT_MAIN = {
   working = { DEFS.color_source, DEFS.color_mode },
   input = { DEFS.color_input },
   finish = { DEFS.color_finish },
-  notification = { DEFS.color_notification, DEFS.full_message },
+  notification = { DEFS.color_notification },
   connection = { DEFS.color_connection },
 }
 -- Its extra rows under "Additional", after the ones every event has.
@@ -634,13 +703,12 @@ function S.animOptions(): { any }
   return out
 end
 
+function S.laneText(lanes: any): string
+  return table.concat(lanes.left, ",") .. "|" .. table.concat(lanes.center, ",") .. "|" .. table.concat(lanes.right, ",")
+end
+
 function S.sameLanes(a: any, b: any): boolean
-  for _, lane in ipairs(S.LANES) do
-    if table.concat(a[lane], ",") ~= table.concat(b[lane], ",") then
-      return false
-    end
-  end
-  return true
+  return S.laneText(a) == S.laneText(b)
 end
 
 return S

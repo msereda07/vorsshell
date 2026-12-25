@@ -3,7 +3,8 @@
 --
 -- Draws the light (a pixel stream from scripts/pill_wave.c) and, on top of it, the text lanes the
 -- user laid out for whatever is going on. Priority: finished > notification or connection > an
--- agent asks > agents work > lyrics > idle.
+-- agent asks > agents work > lyrics > idle. While the pointer is on the pill it shows more about the
+-- same thing.
 --
 -- A click answers a waiting agent, opens the latest notification, or opens VorsShell. A right
 -- click opens the settings.
@@ -20,7 +21,6 @@ local visualsState: { [string]: any } = noctalia.state.get("agent_visuals") or {
   needsInputColor = "#FF9F0A",
   finishColor = "#30D158",
 }
-local usageState: { [string]: any }? = noctalia.state.get("agents_usage")
 local finishState: { [string]: any }? = noctalia.state.get("agent_finish")
 local pillEvent: { [string]: any }? = noctalia.state.get("pill_event")
 -- Slot for the lyrics feature: whoever owns lyrics sets `pill_lyrics` = { active, text }.
@@ -33,10 +33,19 @@ local function isGamingActive(): boolean
   return type(gamingState) == "table" and gamingState.active == true
 end
 
-local currentWidth: number = 112
+local swap = pillView.swapper()
 local targetWidth: number = 0
-local lastTickMs: number = noctalia.nowMs()
 local tickMs: number = 1000
+
+-- The pointer has to stay for a moment, so crossing the pill on the way elsewhere does nothing.
+local ENTER_MS, LEAVE_MS = 80, 150
+local onPill, onMessage = false, false -- the message panel covers the pill it grew out of
+local pointerIn = false -- on either of them
+local pointerSinceMs = 0
+local hovered = false
+local openedByHover = false -- the message panel, which then closes when the pointer leaves
+local askedSeq: any, blockedSeq: any = nil, nil -- the message to open; the one another panel keeps in the pill
+local heldSeq: any = nil -- the message that stays because of the pointer
 
 local function capsuleHeight(): number
   local thickness = tonumber(noctalia.getSetting("bar.default.thickness")) or 38
@@ -116,7 +125,7 @@ local knownSessions: { [string]: { [string]: boolean } } = { working = {}, input
 local function trackSessions(event: string, items: { any })
   local current = {}
   for i, item in ipairs(items) do
-    local id = tostring(item.session or i)
+    local id = tostring(item.session or i) .. (if item.waiting then " waits" else "")
     current[id] = true
     if not knownSessions[event][id] then
       shownSince[event] = noctalia.nowMs()
@@ -135,25 +144,32 @@ local function currentText(now: number): { [string]: any }
   if isFinishVisible(now) then
     local f = finishState :: any
     return {
-      event = "finish", glyph = "circle-check", color = S.get("color_finish"), message = f.message,
+      event = "finish", seq = f.seq, glyph = "circle-check", color = S.get("color_finish"), message = f.message,
       items = { f }, count = 1, duration = f.duration,
     }
   end
   local event = visibleEvent(now)
   if event ~= nil then
     return {
-      event = event.kind, glyph = event.glyph, color = event.color, message = event.message,
-      app = event.app, up = event.up, items = {}, count = 0,
+      event = event.kind, seq = event.seq, glyph = event.glyph, color = event.color, message = event.message,
+      title = event.title, body = event.body, app = event.app, long = event.long, up = event.up, items = {}, count = 0,
     }
   end
   local inCount, count = needsInputCount(), activeCount()
-  if inCount > 0 and textVisible("input", now) then
+  if inCount > 0 and (hovered or textVisible("input", now)) then
     return { event = "input", glyph = "help-circle", color = S.get("color_input"), items = displayInputItems(), count = inCount }
   end
-  if count > 0 and textVisible("working", now) then
-    return { event = "working", glyph = "sparkles", color = visualsState.lightColor or "primary", items = displayLiveItems(), count = count }
+  if count > 0 and (hovered or textVisible("working", now)) then
+    return {
+      event = "working", glyph = "sparkles", color = visualsState.lightColor or "primary", items = displayLiveItems(), count = count,
+      waiting = liveState.waiting,
+      -- Most layouts have no status text, and without it waiting looks like working.
+      layout = if liveState.waiting then { left = { "icons" }, center = { "status" }, right = { "clock" } } else nil,
+    }
   end
-  return pillView.idleContext()
+  local idle = pillView.idleContext()
+  idle.lyric = lyricsLine()
+  return idle
 end
 
 -- Is the light on for something the user gave an animation?
@@ -182,7 +198,7 @@ local function updateTooltip(count: number, inCount: number, finished: boolean)
     table.insert(rows, { key = "Needs input", value = common.truncate(val, 28) })
   end
   if count > 0 then
-    local lbl = if count == 1 then "1 agent working" else (tostring(count) .. " agents working")
+    local lbl = common.agentsText(count, liveState.waiting)
     if liveState.demo == true then
       lbl = lbl .. " (preview)"
     end
@@ -199,40 +215,34 @@ local function updateTooltip(count: number, inCount: number, finished: boolean)
     table.insert(rows, { key = "Agents", value = "Idle" })
   end
 
-  if type(usageState) == "table" and type(usageState.cards) == "table" then
-    local todayCost = 0.0
-    local todayTok = 0
-    for _, c in ipairs(usageState.cards) do
-      if type(c.today) == "table" then
-        todayCost += tonumber(c.today.cost) or 0
-        todayTok += tonumber(c.today.tokens) or 0
-      end
-    end
-    if todayTok > 0 or todayCost > 0 then
-      table.insert(rows, {
-        key = "Today",
-        value = common.formatMoney(todayCost) .. " · " .. common.formatTokens(todayTok),
-      })
-    end
+  local today = pillView.today()
+  if today.cost ~= "" then
+    table.insert(rows, { key = "Today", value = today.cost .. " · " .. today.tokens })
   end
 
   table.insert(rows, { key = "Date", value = noctalia.formatTime("{:%A, %b %d}") })
   barWidget.setTooltip(rows)
 end
 
-local function lyricLayout(lyric: string): (number, (number, number, number) -> { any })
-  return common.clamp(42 + common.len(lyric) * 7.4, S.get("idle_width"), S.get("max_width")), function(w: number, h: number, above: number)
-    return { ui.row({ key = "lane-center", width = w, height = h, translateY = -above, align = "center", justify = "center", paddingH = 14 }, {
-      ui.label({ key = "lyric", text = lyric, fontSize = 13, fontWeight = "medium", color = "on_surface", maxLines = 1, maxWidth = math.max(60, w - 28) }),
-    }) }
+-- Tells the service to keep the message that is under the pointer.
+local function holdMessage(ctx: { [string]: any })
+  local seq = if pointerIn and ctx.message ~= nil then ctx.seq else nil
+  if seq ~= heldSeq then
+    heldSeq = seq
+    common.sendServiceCmd("hold_message", { on = seq ~= nil })
   end
 end
+
+local openMessage: (event: { [string]: any }, byHover: boolean) -> ()
 
 local function renderPill()
   local now = noctalia.nowMs()
   local count = activeCount()
   local inCount = needsInputCount()
   local pillH = capsuleHeight()
+  if pointerIn ~= hovered and now - pointerSinceMs >= (if pointerIn then ENTER_MS else LEAVE_MS) then
+    hovered = pointerIn
+  end
   local ctx = currentText(now)
   local peeking = pillView.peeking(peek, now)
   if peeking then
@@ -240,10 +250,10 @@ local function renderPill()
   end
   ctx.gaming = isGamingActive()
   ctx.now = now
-  updateTooltip(count, inCount, ctx.event == "finish")
 
   -- Compact fallback on a vertical bar
   if barWidget.isVertical() then
+    updateTooltip(count, inCount, ctx.event == "finish")
     local idle = ctx.event == "idle"
     local col = if idle then "on_surface" else ctx.color
     barWidget.render(ui.column({ align = "center", justify = "center", gap = 3, paddingV = 6 }, {
@@ -258,27 +268,40 @@ local function renderPill()
     return
   end
 
-  local lyric = if ctx.event == "idle" and not peeking then lyricsLine() else nil
-  local wanted, build
-  if lyric ~= nil then
-    wanted, build = lyricLayout(lyric)
+  -- The hover text says what the tooltip says.
+  if S.get("hover") then
+    barWidget.clearTooltip()
   else
-    wanted, build = pillView.layout(ctx)
-  end
-  if wanted ~= targetWidth then
-    targetWidth = wanted
-    noctalia.state.set("pill_width", wanted) -- the light draws its dots and bars for this width
+    updateTooltip(count, inCount, ctx.event == "finish")
   end
 
-  currentWidth = pillView.ease(currentWidth, targetWidth, now - lastTickMs)
-  local tick = if currentWidth ~= targetWidth then 24 elseif peeking then 100 else 1000
+  holdMessage(ctx)
+  local showMore = hovered
+  if not hovered then
+    askedSeq, blockedSeq = nil, nil
+    if openedByHover then
+      openedByHover = false
+      noctalia.state.set("pill_message_close", now)
+    end
+  elseif ctx.event == "notification" and ctx.long and S.get("hover") and S.get("full_hover") then
+    -- The hover text is only for a message that cannot open.
+    showMore = blockedSeq == ctx.seq
+    if askedSeq ~= ctx.seq then
+      openMessage(visibleEvent(now) :: any, true)
+    end
+  end
+  local moving = swap.step(pillView.view(ctx, pillView.peekHover(showMore, peek, now)), now)
+  if swap.target() ~= targetWidth then
+    targetWidth = swap.target()
+    noctalia.state.set("pill_width", targetWidth) -- the light draws its dots and bars for this width
+  end
+  local tick = if moving or pointerIn ~= hovered then 16 elseif peeking then 100 else 1000
   if tick ~= tickMs then
     tickMs = tick
     noctalia.setUpdateInterval(tick)
   end
-  lastTickMs = now
 
-  local w = math.floor(currentWidth + 0.5)
+  local w = swap.width()
   local r = pillH / 2
   local layers = {}
   if waveSocket ~= "" then
@@ -291,7 +314,7 @@ local function renderPill()
       fit = "stretch",
     }))
   end
-  for _, lane in ipairs(build(w, pillH, #layers * pillH)) do
+  for _, lane in ipairs(swap.lanes(w, pillH, #layers * pillH)) do
     table.insert(layers, lane)
   end
 
@@ -318,16 +341,35 @@ end
 
 -- Opens the message panel, which the shell grows out of the pill to both sides and down. Only one
 -- panel can be open, so while the user has one open the message stays a line in the pill.
-local function openMessage(event: { [string]: any })
-  -- With a pill on several monitors only the first instance to see the event acts on it.
-  if (tonumber(noctalia.state.get("pill_message_claimed")) or 0) >= event.seq then
+openMessage = function(event, byHover)
+  local now = noctalia.nowMs()
+  if not byHover then
+    -- With a pill on several monitors only the first instance to see the event acts on it.
+    if (tonumber(noctalia.state.get("pill_message_claimed")) or 0) >= event.seq then
+      return
+    end
+    noctalia.state.set("pill_message_claimed", event.seq)
+  end
+  -- A second toggle, from an arrival and the pointer at the same time, would close it again.
+  if noctalia.state.get("pill_message_open") == true or now - (tonumber(noctalia.state.get("pill_message_opening")) or 0) < 1000 then
     return
   end
-  noctalia.state.set("pill_message_claimed", event.seq)
+  noctalia.state.set("pill_message_opening", now)
+  if byHover then
+    askedSeq = event.seq
+  end
   noctalia.runAsync({ "noctalia", "msg", "status" }, function(res)
     local status = if res.exitCode == 0 then noctalia.json.decode(res.stdout or "") else nil
-    if type(status) == "table" and status.panelOpen == false and visibleEvent(noctalia.nowMs()) ~= nil then
+    local free = type(status) == "table" and status.panelOpen == false
+    if free and visibleEvent(noctalia.nowMs()) ~= nil and (hovered or not byHover) then
+      openedByHover = byHover
       noctalia.togglePanel(common.PLUGIN_ID .. ":" .. common.messagePanel(event).id)
+      return
+    end
+    noctalia.state.set("pill_message_opening", 0)
+    if byHover and not free then
+      blockedSeq = event.seq
+      renderPill()
     end
   end, 2000)
 end
@@ -364,11 +406,6 @@ noctalia.state.watch("agent_visuals", function(val)
   end
 end)
 
-noctalia.state.watch("agents_usage", function(val)
-  usageState = val
-  updateTooltip(activeCount(), needsInputCount(), isFinishVisible(noctalia.nowMs()))
-end)
-
 noctalia.state.watch("agent_finish", function(val)
   finishState = val
   renderPill()
@@ -376,10 +413,11 @@ end)
 
 noctalia.state.watch("pill_event", function(val)
   pillEvent = val
-  renderPill()
+  -- Before drawing: a pointer that is already here must not count as what opened it.
   if type(val) == "table" and val.full == true then
-    openMessage(val)
+    openMessage(val, false)
   end
+  renderPill()
 end)
 
 noctalia.state.watch("pill_lyrics", function(val)
@@ -451,6 +489,31 @@ function update()
   renderPill()
 end
 
+local function pointerMoved()
+  if pointerIn ~= (onPill or onMessage) then
+    pointerIn = not pointerIn
+    pointerSinceMs = noctalia.nowMs()
+  end
+  renderPill()
+end
+
+function onHover(entered)
+  onPill = entered == true
+  pointerMoved()
+end
+
+noctalia.state.watch("pill_message_pointer", function(val)
+  onMessage = val == true
+  pointerMoved()
+end)
+
+noctalia.state.set("pill_message_open", false)
+noctalia.state.watch("pill_message_open", function(val)
+  if val ~= true then
+    openedByHover = false
+  end
+end)
+
 function onConfigChanged()
   renderPill()
 end
@@ -506,8 +569,8 @@ end
 
 -- Boot
 S.load()
-currentWidth = S.get("idle_width")
 trackSessions("working", displayLiveItems())
 trackSessions("input", displayInputItems())
 noctalia.setUpdateInterval(1000)
+noctalia.systemStats() -- the first call only turns the CPU sensor on; it has to know the heat before a hover
 renderPill()

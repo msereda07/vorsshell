@@ -95,7 +95,7 @@ function M.create(onRedraw: () -> ())
       return tostring(inCount) .. (if inCount == 1 then " agent needs input" else " agents need input")
     end
     if count > 0 then
-      return if count == 1 then "1 agent actively working" else (tostring(count) .. " agents actively working")
+      return common.agentsText(count, state.live.waiting)
     end
     return "All agents idle"
   end
@@ -180,7 +180,7 @@ function M.create(onRedraw: () -> ())
             }),
           }),
           ui.label({
-            text = elapsed,
+            text = if item.waiting then "Waiting" else elapsed,
             fontSize = 12,
             fontWeight = "medium",
             color = col,
@@ -190,7 +190,7 @@ function M.create(onRedraw: () -> ())
     end
 
     local primaryDot = if type(state.visuals.colors) == "table" and state.visuals.colors[1] then tostring(state.visuals.colors[1]) else "#4285F4"
-    local liveBadge = if effCount > 0 then ui_h.badge(tostring(effCount) .. (if state.live.demo then " preview" else " active"), primaryDot .. "28", primaryDot) else ui_h.badge("Idle", "surface_container_high", "on_surface_variant")
+    local liveBadge = if effCount > 0 then ui_h.badge(tostring(effCount) .. (if state.live.demo then " preview" elseif state.live.waiting then " waiting" else " active"), primaryDot .. "28", primaryDot) else ui_h.badge("Idle", "surface_container_high", "on_surface_variant")
     table.insert(sections, ui_h.card("Live Sessions", {
       key = "ag-live-card",
       glyph = "activity",
