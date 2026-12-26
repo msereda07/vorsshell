@@ -42,6 +42,10 @@ local tickMs: number = 1000
 local ENTER_MS, LEAVE_MS = 80, 150
 local onPill, onMessage = false, false -- the message panel covers the pill it grew out of
 local onMark: string? = nil -- the button of a recording or a share it is on
+local onShelf = false -- on the shelf's part of the pill, which keeps the pointer to itself
+local shelfDueMs: number? = nil -- when the pointer has been there long enough to open the shelf
+local shelfQuietMs = 0 -- until then the pill moves under the pointer, so that does not count
+local cardShown: string? = nil -- the mark that the list of what is in use was told about, "" for none
 local pointerIn = false -- on any of them, as far as the hover text goes
 local pointerSinceMs = 0
 local hovered = false
@@ -177,14 +181,6 @@ local function currentText(now: number): { [string]: any }
       layout = if liveState.waiting then { left = { "icons" }, center = { "status" }, right = { "clock" } } else nil,
     }
   end
-  if hovered then
-    for _, item in ipairs(captures) do
-      -- The mark of a recording already says all there is, so then the usual hover text is worth more.
-      if item.app ~= "" or S.get("mark_" .. item.kind) == "none" then
-        return pillView.captureContext(captures)
-      end
-    end
-  end
   local idle = pillView.idleContext()
   idle.lyric = lyricsLine()
   return idle
@@ -272,6 +268,50 @@ local function stopCapture(item: { [string]: any })
   common.sendServiceCmd("stop_capture", { kind = item.kind, app = item.app })
 end
 
+local function shelfPrefs(): { [string]: any }
+  local prefs = noctalia.state.get("shelf_prefs")
+  return if type(prefs) == "table" then prefs else {}
+end
+
+-- How many items are parked, as a part of the pill's text, when the shelf lives in the pill.
+local function shelfPart(event: string): { [string]: any }?
+  local prefs, items = shelfPrefs(), noctalia.state.get("shelf_items")
+  local brief = event ~= "idle" and event ~= "working" and event ~= "input"
+  if brief or type(items) ~= "table" or #items == 0 or prefs.showBadge == false or prefs.openOn == "off" or not common.shelfInPill(prefs) then
+    return nil
+  end
+  return {
+    count = #items,
+    over = onShelf,
+    onClick = function()
+      shelfDueMs = nil
+      common.sendServiceCmd("shelf_overlay_toggle", { output = barWidget.outputName() })
+    end,
+    onHover = function(entered)
+      onShelf = tostring(entered) == "true"
+      local now = noctalia.nowMs()
+      shelfDueMs = if onShelf and prefs.openOn ~= "drag" and now >= shelfQuietMs then now + (tonumber(prefs.dwellMs) or 120) else nil
+      pointerMoved()
+    end,
+  }
+end
+
+-- The list of what is in use, below the pill. Without the hover text the tooltip is there instead.
+local function showCard(event: string)
+  local on = #captures > 0 and (hovered or onMark ~= nil) and not onMessage and event ~= "notification" and S.get("hover")
+  local card = if on then (onMark or "") else nil
+  if card ~= cardShown then
+    cardShown = card
+    local here = barWidget.outputName()
+    local shown = noctalia.state.get("capture_card")
+    if on then
+      noctalia.state.set("capture_card", { output = here, pointed = onMark })
+    elseif shown ~= nil and shown.output == here then -- not that of the pill on another monitor
+      noctalia.state.set("capture_card", nil)
+    end
+  end
+end
+
 local function renderPill()
   local now = noctalia.nowMs()
   local count = activeCount()
@@ -290,6 +330,13 @@ local function renderPill()
   ctx.now = now
   ctx.actions, ctx.pointed = hovered or onMark ~= nil, onMark
   ctx.onMark, ctx.onStop = markPointer, stopCapture
+  ctx.shelf = shelfPart(ctx.event)
+  if ctx.shelf == nil then
+    onShelf, shelfDueMs = false, nil
+  elseif shelfDueMs ~= nil and now >= shelfDueMs then
+    shelfDueMs = nil
+    common.sendServiceCmd("shelf_overlay_open", { output = barWidget.outputName(), trigger = "hover" })
+  end
 
   -- Compact fallback on a vertical bar
   if barWidget.isVertical() then
@@ -317,6 +364,7 @@ local function renderPill()
   end
 
   holdMessage(ctx)
+  showCard(ctx.event)
   local showMore = hovered
   if not hovered then
     askedSeq, blockedSeq = nil, nil
@@ -336,7 +384,7 @@ local function renderPill()
     targetWidth = swap.target()
     noctalia.state.set("pill_width", targetWidth) -- the light draws its dots and bars for this width
   end
-  local tick = if moving or pointerIn ~= hovered then 16 elseif peeking then 100 else 1000
+  local tick = if moving or pointerIn ~= hovered or shelfDueMs ~= nil then 16 elseif peeking or cardShown ~= nil then 100 else 1000 -- the list ticks at the same moment
   if tick ~= tickMs then
     tickMs = tick
     noctalia.setUpdateInterval(tick)
@@ -466,8 +514,9 @@ noctalia.state.watch("pill_capture", function(val)
   for _, item in ipairs(captures) do
     there = there or onMark == "mark-" .. item.kind .. "-" .. item.app
   end
-  if not there then
+  if onMark ~= nil and not there then
     onMark = nil
+    shelfQuietMs = noctalia.nowMs() + 1000
   end
   pointerMoved()
 end)
@@ -537,14 +586,71 @@ noctalia.state.watch("pill_menu_request", function(val)
   end
 end)
 
+-- ── The shelf in the pill ────────────────────────────────────────────────────
+
+-- The service asks for it. It opens in the smallest panel that fits, or closes when it is open.
+local shelfReq = noctalia.state.get("pill_shelf_request")
+local shelfOpeningMs = 0
+local lastShelfSeq: number = if type(shelfReq) == "table" then (tonumber(shelfReq.seq) or 0) else 0
+noctalia.state.watch("pill_shelf_request", function(req)
+  local seq = if type(req) == "table" then (tonumber(req.seq) or 0) else 0
+  if seq <= lastShelfSeq then
+    return
+  end
+  lastShelfSeq = seq
+  local here = barWidget.outputName()
+  if req.output ~= "" and here ~= nil and req.output ~= here then
+    return
+  end
+  -- Without a monitor only the first pill to see the request acts on it.
+  if (tonumber(noctalia.state.get("pill_shelf_claimed")) or 0) >= seq or noctalia.state.get("pill_shelf_open") == true then
+    return
+  end
+  noctalia.state.set("pill_shelf_claimed", seq)
+  local function open()
+    -- A second toggle, before the panel is there, would close it again.
+    local now = noctalia.nowMs()
+    if now - shelfOpeningMs < 1000 then
+      return
+    end
+    shelfOpeningMs = now
+    local size = common.shelfPanelNow()
+    noctalia.state.set("pill_shelf_panel", size)
+    noctalia.togglePanel(common.PLUGIN_ID .. ":" .. size.id)
+  end
+  if req.trigger ~= "hover" then
+    open()
+    return
+  end
+  -- The pointer alone must not close what the user has open.
+  noctalia.runAsync({ "noctalia", "msg", "status" }, function(res)
+    local status = if res.exitCode == 0 then noctalia.json.decode(res.stdout or "") else nil
+    if type(status) == "table" and status.panelOpen == false and onShelf then
+      open()
+    end
+  end, 2000)
+end)
+noctalia.state.set("pill_shelf_open", false)
+noctalia.state.set("shelf_pointer", false)
+noctalia.state.watch("shelf_items", function()
+  renderPill()
+end)
+noctalia.state.watch("shelf_prefs", function()
+  renderPill()
+end)
+
 function update()
   renderPill()
 end
 
 pointerMoved = function()
-  -- A button keeps the hover text, but does not ask for it: the pill would grow, and the button
-  -- would move away from under the pointer.
-  if pointerIn ~= (onPill or onMessage or (onMark ~= nil and hovered)) then
+  -- The button of a mark keeps the hover text, but does not ask for it: the pill would grow, and the
+  -- button would move away from under the pointer.
+  local there = onPill or onMessage or onShelf
+  if common.shelfInPill(shelfPrefs()) and noctalia.state.get("shelf_pointer") ~= (there or onMark ~= nil) then
+    noctalia.state.set("shelf_pointer", there or onMark ~= nil) -- scripts/shelf-drag then stays out of the way
+  end
+  if pointerIn ~= (there or (onMark ~= nil and hovered)) then
     pointerIn = not pointerIn
     pointerSinceMs = noctalia.nowMs()
   end

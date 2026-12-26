@@ -1,30 +1,21 @@
 --!nonstrict
 -- VorsShell launcher provider (prefix `vs` -> `/vs` in Noctalia Launcher).
 -- Fast access to all VorsShell sections, Agent controls, Fan profiles, Keep Awake,
--- URL Cleaner, Shelf, Snippets, and Plugin Settings.
+-- Shelf, and Plugin Settings.
 
 local common = require("./lib/common.luau")
-local S = require("./lib/settings.luau")
 
 local ACTIONS = {
   { id = "hub:agents", title = "VorsShell: Agents", subtitle = "Running agents, waiting questions & plan limits", glyph = "sparkles" },
   { id = "hub:system", title = "VorsShell: Hardware", subtitle = "Fan curves, GPU tuning, lighting & monitors", glyph = "cpu" },
-  { id = "hub:shelf", title = "VorsShell: Quick Shelf", subtitle = "Parked files, links, ZIP & KDE Connect", glyph = "box" },
+  { id = "hub:shelf", title = "VorsShell: Quick Shelf", subtitle = "Parked files & links, convert, ZIP & KDE Connect", glyph = "box" },
   { id = "hub:awake", title = "VorsShell: Keep Awake", subtitle = "Prevent idle sleep", glyph = "coffee" },
-  { id = "hub:night", title = "VorsShell: Night Light", subtitle = "Display warmth", glyph = "moon" },
-  { id = "hub:clipboard", title = "VorsShell: Clipboard", subtitle = "URL cleaner & quick actions", glyph = "clipboard" },
-  { id = "hub:snippets", title = "VorsShell: Snippets", subtitle = "Reusable text", glyph = "scissors" },
   { id = "hub:gaming", title = "VorsShell: Gaming Mode", subtitle = "Toggle and options", glyph = "device-gamepad-2" },
-  { id = "hub:capture", title = "VorsShell: Capture", subtitle = "Screenshots & screen recording", glyph = "camera" },
-  { id = "hub:media", title = "VorsShell: Media Tools", subtitle = "Convert and compress with ffmpeg", glyph = "movie" },
   { id = "hub:docker", title = "VorsShell: Docker", subtitle = "Containers, new instances & their ports", glyph = "brand-docker" },
   { id = "hub:ports", title = "VorsShell: Ports", subtitle = "Listening ports", glyph = "plug" },
-  { id = "hub:cleaner", title = "VorsShell: Cleaner", subtitle = "Nix store, journal & old downloads", glyph = "trash" },
-  { id = "hub:packages", title = "VorsShell: Packages", subtitle = "Nix profile & Flatpak apps", glyph = "package" },
   { id = "hub:settings", title = "VorsShell: Settings", subtitle = "Pill style, animations, text, agents, hardware & tools", glyph = "settings" },
   { id = "cmd:refresh_agents", title = "Refresh AI Agents", subtitle = "Rescan active sessions and usage logs", glyph = "refresh" },
   { id = "cmd:test_done", title = "Test Agent Finish Animation", subtitle = "Trigger completion animation on the center pill", glyph = "circle-check" },
-  { id = "cmd:clean_url", title = "Clean Clipboard URL", subtitle = "Strip tracking parameters from copied URL", glyph = "link" },
   { id = "cmd:gaming_toggle", title = "Toggle Gaming Mode", subtitle = "Cooling profile, stop Docker, disable animations/blur, DND & keep awake", glyph = "device-gamepad-2" },
   { id = "cmd:gaming_on", title = "Enable Gaming Mode", subtitle = "Apply Gaming Mode performance tweaks", glyph = "device-gamepad-2" },
   { id = "cmd:gaming_off", title = "Disable Gaming Mode", subtitle = "Restore previous cooling, Docker, animations & DND state", glyph = "device-gamepad-2" },
@@ -64,16 +55,6 @@ function onQuery(text)
     })
   end
 
-  local snippets = S.get("snippets_list")
-  for k, tpl in pairs(snippets) do
-    consider({
-      id = "snip:" .. tostring(k),
-      title = "Snippet: " .. tostring(k),
-      subtitle = common.truncate(tostring(tpl or ""), 48),
-      glyph = "scissors",
-    })
-  end
-
   launcher.setResults(text, items)
 end
 
@@ -87,13 +68,5 @@ function onActivate(id)
     common.sendServiceCmd(string.sub(id, 5))
   elseif string.sub(id, 1, 4) == "fan:" then
     common.sendServiceCmd("fan_profile", { profile = string.sub(id, 5) })
-  elseif string.sub(id, 1, 5) == "snip:" then
-    local key = string.sub(id, 6)
-    local snippets = S.get("snippets_list")
-    if snippets[key] ~= nil then
-      local expanded = common.expandSnippet(tostring(snippets[key]), noctalia.clipboardText())
-      noctalia.copyToClipboard(expanded, "text/plain")
-      noctalia.osd.show("copy", "Copied snippet: " .. key)
-    end
   end
 end

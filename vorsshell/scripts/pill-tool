@@ -91,7 +91,7 @@ def snapshot(kind):
 
 
 # ---------- microphone, camera, screen ----------
-RECORDERS = ("gpu-screen-reco", "wf-recorder", "wl-screenrec")  # as in /proc/<pid>/comm: 15 characters
+RECORDERS = {"gpu-screen-reco": "GPU Screen Recorder", "wf-recorder": "wf-recorder", "wl-screenrec": "wl-screenrec"}  # by /proc/<pid>/comm: 15 characters
 CAMERA_SERVERS = ("pipewire", "wireplumber")  # open cameras for others; the graph says for whom
 IN_CLOSE_WRITE, IN_CLOSE_NOWRITE, IN_OPEN, IN_CREATE, IN_DELETE = 0x8, 0x10, 0x20, 0x100, 0x200
 
@@ -105,16 +105,20 @@ def app_name(props):
     """Who a stream belongs to. Some only name the library they use; then the program says more."""
     name, binary = (str(props.get("application." + k) or "") for k in ("name", "process.binary"))
     name = name.removesuffix(" input")
-    if not name or (binary and re.match(r"WEBRTC|Chromium$|ALSA plug-in|PipeWire|Lavf|gsr-", name)):
+    if not name or (binary and (name == binary or re.match(r"WEBRTC|Chromium$|ALSA plug-in|PipeWire|Lavf|gsr-", name))):
         name = program(binary)[:1].upper() + program(binary)[1:] or name
     return clean(name, 40) or "An app"
 
 
+def is_recorder(app):
+    return app.lower().startswith(tuple(RECORDERS))
+
+
 class Graph:
-    """PipeWire's nodes and links, from the lines of `pw-dump --monitor`."""
+    """PipeWire's clients, nodes and links, from the lines of `pw-dump --monitor`."""
 
     def __init__(self):
-        self.lines, self.nodes, self.links = [], {}, {}
+        self.lines, self.clients, self.nodes, self.links = [], {}, {}, {}
 
     def feed(self, line):
         """Returns whether a list of changes is complete and used."""
@@ -132,28 +136,45 @@ class Graph:
         for o in objects:
             info = o.get("info")
             if info is None:
-                self.nodes.pop(o["id"], None)
-                self.links.pop(o["id"], None)
+                for known in (self.clients, self.nodes, self.links):
+                    known.pop(o["id"], None)
+            elif o["type"].endswith(":Client"):
+                self.clients[o["id"]] = info.get("props") or {}
             elif o["type"].endswith(":Node"):
                 self.nodes[o["id"]] = info.get("props") or {}
             elif o["type"].endswith(":Link"):
                 self.links[o["id"]] = (info.get("output-node-id"), info.get("input-node-id"), info.get("state"))
 
+    def titles(self):
+        """{program: name} where an app says a better one: "chrome" is "Google Chrome". It says so on its
+        sound, but not on a screen it shares, and both are the same app."""
+        found = {}
+        for props in map(self.owner, self.nodes.values()):
+            key = program(str(props.get("application.process.binary") or "")).lower()
+            if key and app_name(props).lower() != key:
+                found[key] = app_name(props)
+        return found
+
+    def owner(self, node):
+        """A stream that comes through the portal does not say whose it is, only its client does."""
+        return {**self.clients.get(node.get("client.id"), {}), **node}
+
     def streams(self):
         """{(kind, app, node id)}. The source of a stream decides: recording what the speakers play is
         a capture stream too, but not the microphone."""
-        found = set()
+        found, titles = set(), self.titles()
         for out, into, state in self.links.values():
             src, dst = self.nodes.get(out), self.nodes.get(into)
             # A level meter does not listen, and a filter is not the app at the end of the chain.
             if state != "active" or not src or not dst or dst.get("stream.monitor") in (True, "true") or "node.link-group" in dst:
                 continue
-            cls, use = str(src.get("media.class")), dst.get("media.class")
+            cls, use, app = str(src.get("media.class")), dst.get("media.class"), app_name(self.owner(dst))
+            app = titles.get(app.lower(), app)
             if use == "Stream/Input/Audio" and cls.startswith("Audio/Source"):
-                found.add(("mic", app_name(dst), into))
+                found.add(("mic", app, into))
             elif use == "Stream/Input/Video":
                 camera = src.get("media.role") == "Camera" or src.get("device.api") in ("v4l2", "libcamera")
-                found.add(("camera" if camera else "screen", app_name(dst), into))
+                found.add(("camera" if camera else "screen", app, into))
         return found
 
     def users(self):
@@ -213,20 +234,30 @@ def is_recording(argv):
 
 
 def recorder_pids():
-    return [int(pid) for pid in filter(str.isdigit, os.listdir("/proc"))
-            if read_proc("/proc/%s/comm" % pid).lstrip(".").startswith(RECORDERS)
-            and is_recording(read_proc("/proc/%s/cmdline" % pid).rstrip("\0").split("\0"))]
+    """{pid: command line} of the screen recorders that run."""
+    found = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        if read_proc("/proc/%s/comm" % pid).lstrip(".").startswith(tuple(RECORDERS)):
+            argv = read_proc("/proc/%s/cmdline" % pid).rstrip("\0").split("\0")
+            if is_recording(argv):
+                found[int(pid)] = argv
+    return found
 
 
-def recorders():
-    """{("screen", ""): when it started} while a screen recorder runs."""
+def recorders(users=()):
+    """(name, when it started) of the recording that goes on, else None. `users`: the streams there are."""
     first = None
-    for pid in recorder_pids():
-        ticks = float((read_proc("/proc/%d/stat" % pid).rsplit(")", 1)[-1].split() + ["0"] * 20)[19])
-        up = float((read_proc("/proc/uptime").split() or ["0"])[0])
-        start = time.time() - up + ticks / os.sysconf("SC_CLK_TCK")
-        first = min(first or start, start)
-    return {} if first is None else {("screen", ""): first}
+    for pid, argv in recorder_pids().items():
+        start = 0  # through the portal: with its stream, and until then the user still chooses a screen
+        if "portal" not in argv:
+            ticks = float((read_proc("/proc/%d/stat" % pid).rsplit(")", 1)[-1].split() + ["0"] * 20)[19])
+            up = float((read_proc("/proc/uptime").split() or ["0"])[0])
+            start = time.time() - up + ticks / os.sysconf("SC_CLK_TCK")
+        elif not any(kind == "screen" and is_recorder(app) for kind, app in users):
+            continue
+        name = next(title for key, title in RECORDERS.items() if program(argv[0]).startswith(key))
+        first = min(first or (name, start), (name, start), key=lambda r: r[1])
+    return first
 
 
 class Capture:
@@ -234,21 +265,26 @@ class Capture:
 
     def __init__(self, now=time.time):
         self.now, self.seen, self.since = now, {}, {}
+        self.titles, self.recorder = {}, None  # see Graph.titles and recorders
 
-    def found(self, source, users, starts={}):
+    def found(self, source, users):
         """Returns the event to send, or None when nothing changed."""
         self.seen[source] = users
-        cur = set().union(*self.seen.values())
+        cur = {(kind, self.titles.get(app.lower(), app)) for kind, app in set().union(*self.seen.values())}
         # A recorder is no other app: through the portal it also looks like one that shares the screen,
         # and its microphone is part of the recording. A replay buffer has streams, but does not count.
-        recording = ("screen", "") in cur
-        own = {u for u in cur if u[1].lower().startswith(RECORDERS)}
-        cur = cur - own | {(k, "" if recording else a) for k, a in own if recording or k != "screen"}
+        own = {u for u in cur if is_recorder(u[1])}
+        cur -= own
+        name, start = self.recorder or ("", 0)
+        cur |= {(kind, "") for kind, _ in own} | {("screen", "")} if name else {u for u in own if u[0] != "screen"}
         # A new start time is another recorder: it can begin before anyone saw that the last one ended.
-        if cur == set(self.since) and all(abs(self.since[u] - t) < 1 for u, t in starts.items()):
+        if cur == set(self.since) and not (start and abs(self.since["screen", ""] - start) >= 1):
             return None
-        self.since = {u: starts.get(u) or self.since.get(u) or self.now() for u in cur}
-        return {"t": "capture", "items": [{"kind": k, "app": a, "start": self.since[k, a]} for k, a in sorted(cur)]}
+        self.since = {u: self.since.get(u) or self.now() for u in cur}
+        if start:
+            self.since["screen", ""] = start
+        return {"t": "capture", "items": [dict({"kind": k, "app": a, "start": self.since[k, a]}, **({} if a else {"name": name}))
+                                          for k, a in sorted(cur)]}
 
 
 def stop_recording(wait=15):
@@ -365,8 +401,9 @@ def events():
                             start(name)
                         elif "pw" in due:
                             continue  # a recorder and its streams come and go together, so look at both then
-                        starts = recorders()
-                        ev = capture.found("pw", graph.users() | set(starts), starts)
+                        users = graph.users()
+                        capture.titles, capture.recorder = graph.titles(), recorders(users)
+                        ev = capture.found("pw", users)
                     if ev:
                         emit(ev)
                     continue

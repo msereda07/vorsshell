@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""VorsShell tools helper. Read-only scanners printing JSON: which|cache|downloads DAYS|leftovers NAME|installed|search Q|ports|gcpreview|journal.
-Run with `python3 -I`. Nothing here deletes anything; removals go through dms trash / root from the daemon."""
-import json, os, re, shutil, subprocess, sys, time
+"""VorsShell tools helper (run with `python3 -I`). Usage: tool-sys ports - prints the listening ports as JSON."""
+import json, os, re, subprocess, sys
 
 HOME = os.path.expanduser("~")
 EXTRA = [f"/etc/profiles/per-user/{os.environ.get('USER', '')}/bin", HOME + "/.nix-profile/bin", "/nix/profile/bin",
          HOME + "/.local/state/nix/profile/bin", "/run/current-system/sw/bin", "/run/wrappers/bin", "/usr/bin"]
-PATH = os.pathsep.join([os.environ.get("PATH", "")] + EXTRA)
-os.environ["PATH"] = PATH
+os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", "")] + EXTRA)
 
 
 def run(argv, timeout=120):
@@ -15,114 +13,6 @@ def run(argv, timeout=120):
         return subprocess.run(argv, capture_output=True, text=True, timeout=timeout).stdout
     except Exception:
         return ""
-
-
-def which():
-    names = "ffmpeg magick grim slurp tesseract zbarimg satty swappy wf-recorder gpu-screen-recorder flatpak pkexec nix nix-collect-garbage ss journalctl notify-send xdg-open".split()
-    out = {n: shutil.which(n, path=PATH) or "" for n in names}
-    if not out["magick"]:  # ponytail: newest imagemagick in the store, ceiling = a stale path after GC; re-run `which` on reload
-        import glob
-        g = sorted(glob.glob("/nix/store/*-imagemagick-*/bin/magick"), key=os.path.getmtime)
-        out["magick"] = g[-1] if g else ""
-    out["font"] = run(["fc-match", "-f", "%{file}", "sans"]).strip()  # store magick lacks a default font
-    return out
-
-
-def sizes(paths):
-    res = {}
-    for i in range(0, len(paths), 50):
-        r = subprocess.run(["du", "-sb", "--"] + paths[i:i + 50], capture_output=True, text=True)
-        for line in r.stdout.splitlines():
-            b, _, p = line.partition("\t")
-            res[p] = int(b)
-    return res
-
-
-def cache():
-    base = os.environ.get("XDG_CACHE_HOME") or HOME + "/.cache"
-    ps = [e.path for e in os.scandir(base) if not e.is_symlink()]
-    s = sizes(ps)
-    return sorted(({"name": os.path.basename(p), "path": p, "bytes": s.get(p, 0)} for p in ps), key=lambda x: -x["bytes"])
-
-
-def downloads(days, root=None):
-    root = root or HOME + "/Downloads"
-    cutoff = time.time() - float(days) * 86400
-    dirs = {"telegram desktop", "whatsapp", "discord", "signal"}
-    pre = ("whatsapp", "telegram", "discord", "signal")
-    out = []
-
-    def add(p):
-        try:
-            st = os.lstat(p)
-        except OSError:
-            return
-        if st.st_mtime < cutoff:
-            out.append({"path": p, "bytes": st.st_size, "days": int((time.time() - st.st_mtime) / 86400)})
-
-    if not os.path.isdir(root):
-        return out
-    for e in os.scandir(root):
-        n = e.name.lower()
-        if e.is_dir(follow_symlinks=False) and n in dirs:
-            for d, _, fs in os.walk(e.path):
-                for f in fs:
-                    add(os.path.join(d, f))
-        elif e.is_file(follow_symlinks=False) and n.startswith(pre):
-            add(e.path)
-    return sorted(out, key=lambda x: -x["bytes"])
-
-
-def leftovers(name):
-    n = name.lower()
-    if len(n) < 3:
-        return []
-    cfg = os.environ.get("XDG_CONFIG_HOME") or HOME + "/.config"
-    bases = [cfg, HOME + "/.local/share", HOME + "/.cache", HOME + "/.local/state", HOME + "/.var/app"]
-    hit = []
-    for b in bases:
-        if not os.path.isdir(b):
-            continue
-        for e in os.scandir(b):
-            low = e.name.lower()
-            if low == n or re.match(re.escape(n) + r"[.\-_ ]", low) or low.endswith("." + n):
-                hit.append(e.path)
-    s = sizes(hit) if hit else {}
-    return [{"path": p, "bytes": s.get(p, 0)} for p in hit]
-
-
-def installed():
-    out = []
-    try:
-        els = json.loads(run(["nix", "profile", "list", "--json"])).get("elements", {})
-        if isinstance(els, list):
-            els = {str(i): e for i, e in enumerate(els)}
-        for k, e in els.items():
-            out.append({"kind": "nix", "name": k, "detail": e.get("attrPath") or e.get("originalUrl") or ""})
-    except Exception:
-        pass
-    if shutil.which("flatpak", path=PATH):
-        for l in run(["flatpak", "list", "--app", "--columns=application,name"]).splitlines():
-            a, _, nm = l.partition("\t")
-            if a:
-                out.append({"kind": "flatpak", "name": a, "detail": nm})
-    return out
-
-
-def search(q):
-    out = []
-    try:
-        r = json.loads(run(["nix", "search", "nixpkgs", q, "--json"], 180) or "{}")
-        for k, v in sorted(r.items(), key=lambda kv: (kv[0].rsplit(".", 1)[-1] != q, len(kv[0])))[:40]:
-            out.append({"kind": "nix", "name": "nixpkgs#" + k.split(".", 2)[-1], "detail": (v.get("version", "") + "  " + v.get("description", "")).strip()})
-    except Exception:
-        pass
-    if shutil.which("flatpak", path=PATH):
-        for l in run(["flatpak", "search", "--columns=application,name,description", q]).splitlines()[:20]:
-            p = l.split("\t")
-            if p and p[0]:
-                out.append({"kind": "flatpak", "name": p[0], "detail": " ".join(p[1:])})
-    return out
 
 
 def ports():
@@ -138,18 +28,7 @@ def ports():
     return sorted(out, key=lambda x: x["port"])
 
 
-def gcpreview():
-    dead = run(["nix-store", "--gc", "--print-dead"], 300).splitlines()
-    dead = [d for d in dead if d.startswith("/nix/store/")]
-    return {"dead": len(dead)}
-
-
-def journal():
-    return {"text": (run(["journalctl", "--disk-usage"]) or "").strip()}
-
-
 if __name__ == "__main__":
-    c, a = sys.argv[1], sys.argv[2:]
-    fn = {"which": which, "cache": cache, "downloads": downloads, "leftovers": leftovers, "installed": installed,
-          "search": search, "ports": ports, "gcpreview": gcpreview, "journal": journal}[c]
-    print(json.dumps(fn(*a)))
+    if sys.argv[1:] != ["ports"]:
+        sys.exit(__doc__)
+    print(json.dumps(ports()))

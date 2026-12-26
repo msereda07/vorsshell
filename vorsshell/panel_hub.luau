@@ -6,7 +6,7 @@
 -- Features a second thin vertical pill rail on the left matching Noctalia's
 -- compact sidebar geometry (40px capsule, 30px circular icon buttons, 3x14
 -- active pill indicator, bottom Settings gear). Every tool is its own rail item:
---   Agents | Hardware | Shelf | -- | Keep awake | Night light | ... | Packages | -- | Settings
+--   Agents | Hardware | Shelf | -- | Keep awake | Gaming | Docker | Ports | -- | Settings
 
 local common = require("./lib/common.luau")
 local S = require("./lib/settings.luau")
@@ -33,16 +33,9 @@ local SECTIONS = {
 -- Each tool with a `view` is one section of that shared view.
 local TOOLS = {
   { id = "awake", view = "utilities", label = "Keep Awake", hint = "Prevent idle sleep", glyph = "coffee" },
-  { id = "night", view = "utilities", label = "Night Light", hint = "Display warmth", glyph = "moon" },
-  { id = "clipboard", view = "utilities", label = "Clipboard", hint = "URL cleaner & quick actions", glyph = "clipboard" },
-  { id = "snippets", view = "utilities", label = "Snippets", hint = "Reusable text", glyph = "scissors" },
   { id = "gaming", view = "utilities", label = "Gaming Mode", hint = "Cooling, Docker, animations & more", glyph = "device-gamepad-2" },
-  { id = "capture", view = "tools", label = "Capture", hint = "Screenshots & screen recording", glyph = "camera" },
-  { id = "media", view = "tools", label = "Media", hint = "Convert and compress with ffmpeg", glyph = "movie" },
   { id = "docker", label = "Docker", glyph = "brand-docker" },
   { id = "ports", view = "tools", label = "Ports", hint = "Listening ports", glyph = "plug" },
-  { id = "cleaner", view = "tools", label = "Cleaner", hint = "Nix store, journal & old downloads", glyph = "trash" },
-  { id = "packages", view = "tools", label = "Packages", hint = "Nix profile & Flatpak apps", glyph = "package" },
 }
 
 local META = {
@@ -55,7 +48,7 @@ for _, t in ipairs(TOOLS) do
   META[t.id] = t
 end
 -- Tab ids from before Tools and Utilities were merged and Pill became Settings.
-local ALIASES = { utilities = "awake", tools = "capture", pill = "settings" }
+local ALIASES = { utilities = "awake", tools = "ports", pill = "settings" }
 
 local activeTab = "agents"
 local isOpen = false
@@ -89,12 +82,12 @@ local function currentView(): any
   return views[META[activeTab].view or activeTab]
 end
 
--- "settings:<page>" also opens that page. Returns nil for an unknown tab.
+-- "settings:<page>" also opens that page, "shelf:settings" the shelf's settings. Returns nil for an unknown tab.
 local function tabId(id: string): string?
   local base, sub = string.match(id, "^([^:]+):?(.*)$")
   base = ALIASES[base] or base
-  if base == "settings" and sub ~= "" then
-    views.settings.showPage(sub)
+  if sub ~= "" and views[base] ~= nil and views[base].showPage ~= nil then
+    views[base].showPage(sub)
   end
   return if META[base] ~= nil then base else nil
 end
@@ -394,7 +387,7 @@ render = function()
   end
   -- A page of its own scrolls from its own top.
   local scrollKey = "hub-scroll-" .. activeTab .. (if cur.page ~= nil then "-" .. cur.page() else "")
-  table.insert(content, ui.scroll({ key = scrollKey, flexGrow = 1, gap = 10, opacity = behind }, { cur.build(section) }))
+  table.insert(content, ui.scroll({ key = scrollKey, flexGrow = 1, gap = 10, opacity = behind }, { cur.build(section, if isEmbedded then contentW else contentW - 8) }))
 
   local hubBodyChildren = {
     buildVerticalRail(),

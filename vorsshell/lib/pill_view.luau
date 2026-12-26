@@ -100,11 +100,35 @@ function V.captureContext(items: { any }): { [string]: any }
   }
 end
 
+local function markKey(item: { [string]: any }): string
+  return "mark-" .. item.kind .. (if item.kind == "screen" then "-" .. item.app else "")
+end
+
+-- What is in use, app by app: { { name, items, mark (key of the mark that stops it), stopping } }.
+function V.captureGroups(captures: { any }): { any }
+  local groups, byApp = {}, {}
+  for _, item in ipairs(captures) do
+    local group = byApp[item.app]
+    if group == nil then
+      group = { name = item.name or (if item.app ~= "" then item.app else S.CAPTURE[item.kind].label), items = {} }
+      byApp[item.app] = group
+      table.insert(groups, group)
+    end
+    table.insert(group.items, 1, item) -- the microphone first
+    if item.kind == "screen" then
+      group.mark, group.stopping = markKey(item), item.stopping
+    end
+  end
+  return groups
+end
+
 local function stopwatch(sec: number): string
   local s = math.max(0, math.floor(sec))
   local text = string.format("%d:%02d", math.floor(s / 60) % 60, s % 60)
   return if s >= 3600 then string.format("%d:%s", math.floor(s / 3600), if #text < 5 then "0" .. text else text) else text
 end
+
+V.stopwatch = stopwatch
 
 local function elapsed(ctx: { [string]: any }): string
   if ctx.duration ~= nil then
@@ -362,6 +386,16 @@ local function pieces(id: string, ctx: { [string]: any }): { any }
       end
     end
     return { text(elapsed(ctx), 8, "medium") }
+  elseif id == "shelf" then
+    -- Not a part to choose: the shelf puts it there itself when it lives in the pill.
+    local shelf = ctx.shelf
+    local value = tostring(shelf.count)
+    return { { w = 8 + 17 * size + #value * 7.8 * size + 2, node = function(_, dx: number)
+      return ui.row({ key = "pill-shelf", height = 22, paddingH = 4, radius = 11, align = "center", gap = 3, translateX = dx, fill = if shelf.over then "on_surface/0.14" else nil, onClick = shelf.onClick, onHover = shelf.onHover }, {
+        ui.glyph({ name = "box", size = 14 * size, color = ctx.textColor }),
+        ui.label({ key = "value", text = value, fontSize = 13 * size, fontWeight = "medium", color = ctx.textColor, shadow = ctx.shadow, maxLines = 1 }),
+      })
+    end } }
   end
   return {}
 end
@@ -417,7 +451,7 @@ local function marksAt(where: string, ctx: { [string]: any }): { [string]: any }
   for _, item in ipairs(captures) do
     local how = S.get("mark_" .. item.kind)
     local button = item.kind == "screen" -- each recording and each share is one, a microphone is a microphone
-    local key = "mark-" .. item.kind .. (if button then "-" .. item.app else "")
+    local key = markKey(item)
     if how ~= "none" and S.get("side_" .. item.kind) == where and not seen[key] and (button or not owners[item.app]) then
       seen[key] = true
       local color = S.get("color_" .. item.kind)
@@ -465,7 +499,6 @@ local function marksAt(where: string, ctx: { [string]: any }): { [string]: any }
           border = color .. (if armed then "B3" else "00"),
           borderWidth = 1,
           opacity = if item.stopping then 0.4 else 1,
-          tooltip = if button and ctx.onStop ~= nil then (if shared then "Stop sharing with " .. item.app else "Stop the recording") else nil,
           onHover = if button and ctx.onMark ~= nil then function(entered)
             ctx.onMark(key, tostring(entered) == "true")
           end else nil,
@@ -490,11 +523,16 @@ end
 -- (the other text's `dotsAt`), at (0 = still the other text, 1 = fully here), slot }.
 
 -- ctx: event, seq, count, items (agents), glyph, color, message, title, body, app, up, duration,
--- lyric, gaming, now, room (what the marks take from the pill's width), and from a peek: layout,
--- idleWidth, maxWidth, stretch (as wide as allowed).
+-- lyric, gaming, now, room (what the marks take from the pill's width), shelf ({ count, over, onClick,
+-- onHover } when it is a part of the pill), and from a peek: layout, idleWidth, maxWidth, stretch (as
+-- wide as allowed).
 local function laneView(ctx: { [string]: any }, layout: { [string]: { string } }): { [string]: any }
   local fmt = S.get("clock_format")
   ctx.clock = noctalia.formatTime(if fmt == "" then (noctalia.timeFormat() or "{:%H:%M}") else fmt)
+  if ctx.shelf ~= nil then
+    layout = { left = layout.left, center = layout.center, right = table.clone(layout.right) }
+    table.insert(layout.right, "shelf")
+  end
   local key = ctx.event .. tostring(ctx.seq or "") .. tostring(ctx.lyric or "") .. "/" .. S.laneText(layout)
   local pad = PAD
   if ctx.small then

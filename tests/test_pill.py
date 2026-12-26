@@ -164,20 +164,57 @@ def test_capture_state():
     assert c.found("pw", {("mic", "Firefox")}) == {"t": "capture", "items": [{"kind": "mic", "app": "Firefox", "start": 100.0}]}
     assert c.found("pw", {("mic", "Firefox")}) is None, "no change"
     c.now = lambda: 160.0
-    ev = c.found("rec", {("screen", "")}, {("screen", ""): 42.0})
-    assert ev["items"] == [{"kind": "mic", "app": "Firefox", "start": 100.0}, {"kind": "screen", "app": "", "start": 42.0}]
+    c.recorder = ("GPU Screen Recorder", 42.0)
+    ev = c.found("pw", {("mic", "Firefox")})
+    assert ev["items"] == [{"kind": "mic", "app": "Firefox", "start": 100.0}, {"kind": "screen", "app": "", "start": 42.0, "name": "GPU Screen Recorder"}]
     assert c.found("cam", {("camera", "Zoom")})["items"][0]["start"] == 160.0
     # The same camera seen in two ways is one camera, until both say it is off.
     assert c.found("pw", {("mic", "Firefox"), ("camera", "Zoom")}) is None and c.found("cam", set()) is None
     assert [i["kind"] for i in c.found("pw", set())["items"]] == ["screen"]
-    assert c.found("rec", {("screen", "")}, {("screen", ""): 42.01}) is None
-    assert c.found("rec", {("screen", "")}, {("screen", ""): 50.0})["items"][0]["start"] == 50.0, "stopped and started again between two looks"
-    assert c.found("rec", set())["items"] == []
-    # A recorder that uses the portal and the microphone is one recording, not three things.
-    mine, rec = {("screen", "gpu-screen-recorder"), ("mic", "Gpu-screen-recorder"), ("mic", "Discord")}, {("screen", ""): 60.0}
-    ev = c.found("pw", mine | set(rec), rec)
-    assert [(i["kind"], i["app"]) for i in ev["items"]] == [("mic", ""), ("mic", "Discord"), ("screen", "")]
-    assert [(i["kind"], i["app"]) for i in c.found("pw", mine)["items"]] == [("mic", "Discord"), ("mic", "Gpu-screen-recorder")], "a replay buffer"
+    c.recorder = ("GPU Screen Recorder", 42.01)
+    assert c.found("pw", set()) is None
+    c.recorder = ("GPU Screen Recorder", 50.0)
+    assert c.found("pw", set())["items"][0]["start"] == 50.0, "stopped and started again between two looks"
+    c.recorder = None
+    assert c.found("pw", set())["items"] == []
+
+
+def test_one_app():
+    """What one app uses has one name. As seen in a real recording through the portal, where the video says
+    nothing about its app and only its client does."""
+    mic, screen = node(1, "Audio/Source"), node(2, "Video/Source", media_role="Screen")
+
+    def client(i, name, binary):
+        return {"id": i, "type": "PipeWire:Interface:Client", "info": {"props": {"application.name": name, "application.process.binary": binary}}}
+    g, c = pill.Graph(), pill.Capture(now=lambda: 100.0)
+    g.update([mic, screen, client(5, "gpu-screen-recorder", "gpu-screen-recorder"), node(10, "Stream/Input/Video", client_id=5, node_name="gpu-screen-recorder"),
+              node(11, "Stream/Input/Audio", client_id=6, application_name="gsr-default_input", **{"application.process.binary": "gpu-screen-recorder"}),
+              client(7, "chrome", "chrome"), node(12, "Stream/Input/Video", client_id=7), client(8, ".firefox-wrapped", ".firefox-wrapped"), node(13, "Stream/Input/Video", client_id=8),
+              node(14, "Stream/Input/Audio", application_name="Google Chrome input", **{"application.process.binary": "chrome"})])
+    g.update([link(20, 2, 10), link(21, 1, 11)])
+    c.titles, c.recorder = g.titles(), ("GPU Screen Recorder", 0)
+    assert [(i["kind"], i["app"], i["name"], i["start"]) for i in c.found("pw", g.users())["items"]] == [("mic", "", "GPU Screen Recorder", 100.0), ("screen", "", "GPU Screen Recorder", 100.0)]
+    c.recorder = None
+    assert [(i["kind"], i["app"]) for i in c.found("pw", g.users())["items"]] == [("mic", "Gpu-screen-recorder")], "a replay buffer"
+    g.update([{"id": 20, "info": None}, {"id": 21, "info": None}, link(22, 2, 12), link(23, 1, 14), link(24, 2, 13)])
+    assert g.users() == {("screen", "Google Chrome"), ("mic", "Google Chrome"), ("screen", "Firefox")}
+    c.titles = g.titles()
+    assert ("camera", "Google Chrome") in {(i["kind"], i["app"]) for i in c.found("cam", {("camera", "Chrome")})["items"]}
+
+
+def test_recorder_start():
+    real = pill.recorder_pids
+    try:
+        pill.recorder_pids = lambda: {os.getpid(): ["/x/gpu-screen-recorder", "-w", "DP-1"]}
+        name, start = pill.recorders()
+        assert name == "GPU Screen Recorder" and 0 <= time.time() - start < 600
+        pill.recorder_pids = lambda: {os.getpid(): ["gpu-screen-recorder", "-w", "portal"]}
+        assert pill.recorders({("mic", "Firefox"), ("screen", "Firefox")}) is None, "the user still chooses a screen"
+        assert pill.recorders({("screen", "Gpu-screen-recorder")}) == ("GPU Screen Recorder", 0)
+        pill.recorder_pids = dict
+        assert pill.recorders() is None
+    finally:
+        pill.recorder_pids = real
 
 
 def make_db(path, questions, kind="user_input", status="pending"):

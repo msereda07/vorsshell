@@ -1,5 +1,5 @@
 --!nonstrict
--- Shared formatting, URL cleaning, snippet expansion, animation/color catalogs,
+-- Shared formatting, file conversions, animation/color catalogs,
 -- and state command helpers for VorsShell (Noctalia v5).
 
 local M = {}
@@ -192,88 +192,32 @@ function M.formatResetUntil(epochSec: number?): string
   return string.format("resets in %dm", math.max(1, m))
 end
 
-function M.formatBytes(bytes: number?): string
-  local n = tonumber(bytes) or 0
-  if n >= 1024 ^ 3 then
-    return string.format("%.1f GiB", n / (1024 ^ 3))
-  elseif n >= 1024 ^ 2 then
-    return string.format("%.1f MiB", n / (1024 ^ 2))
-  elseif n >= 1024 then
-    return string.format("%.0f KiB", n / 1024)
+-- What `shelf-tool convert` can make of a file, by its extension. Two are missing on purpose: .ts
+-- is mostly TypeScript, and ffmpeg takes only one tile of a phone's HEIC photo.
+local CONVERT = {}
+for exts, formats in pairs({
+  ["mp4 mov mkv avi webm wmv flv m4v mpg mpeg 3gp ogv"] = { "mp4", "mp3", "gif" },
+  ["wav flac ogg opus m4a aac wma aiff"] = { "mp3" },
+  ["png bmp tif tiff"] = { "jpg", "webp" },
+  ["webp avif"] = { "jpg", "png" },
+  ["gif"] = { "mp4" },
+}) do
+  for ext in string.gmatch(exts, "%S+") do
+    CONVERT[ext] = formats
   end
-  return tostring(math.floor(n)) .. " B"
 end
 
--- Tracking parameters stripped by URL Cleaner
-local TRACKING_EXACT = {
-  fbclid = true, gclid = true, dclid = true, gbraid = true, wbraid = true,
-  msclkid = true, twclid = true, yclid = true, mc_cid = true, mc_eid = true,
-  igshid = true, si = true, spm = true, ref_src = true, ref_url = true,
-  _hsenc = true, _hsmi = true, hsctatracking = true, vero_id = true,
-  mkt_tok = true, oly_anon_id = true, oly_enc_id = true, s_cid = true,
-  rb_clickid = true, wickedid = true,
-}
-
-local function isTrackingParam(key: string): boolean
-  local k = string.lower(key)
-  if TRACKING_EXACT[k] then
-    return true
-  end
-  if string.sub(k, 1, 4) == "utm_" or string.sub(k, 1, 3) == "ga_" or string.sub(k, 1, 4) == "hsa_" then
-    return true
-  end
-  return false
+function M.fileExt(path: any): string
+  return string.lower(string.match(tostring(path), "%.(%w+)$") or "")
 end
 
--- Returns cleanedUrl, changedBool
-function M.cleanUrl(raw: string?): (string, boolean)
-  if type(raw) ~= "string" then
-    return "", false
+-- Formats to offer for a parked item; none when it is not a file or ffmpeg is not installed.
+function M.convertFormats(item: { [string]: any }): { string }
+  if item.kind ~= "file" and item.kind ~= "image" then
+    return {}
   end
-  local trimmed = noctalia.string.trim(raw)
-  if not (string.sub(trimmed, 1, 7) == "http://" or string.sub(trimmed, 1, 8) == "https://") then
-    return trimmed, false
-  end
-  local hashIdx = string.find(trimmed, "#", 1, true)
-  local beforeHash = if hashIdx then string.sub(trimmed, 1, hashIdx - 1) else trimmed
-  local fragment = if hashIdx then string.sub(trimmed, hashIdx) else ""
-  local qIdx = string.find(beforeHash, "?", 1, true)
-  if not qIdx then
-    return trimmed, false
-  end
-  local base = string.sub(beforeHash, 1, qIdx - 1)
-  local query = string.sub(beforeHash, qIdx + 1)
-  local kept = {}
-  local changed = false
-  for part in string.gmatch(query, "[^&]+") do
-    local eq = string.find(part, "=", 1, true)
-    local key = if eq then string.sub(part, 1, eq - 1) else part
-    if isTrackingParam(key) then
-      changed = true
-    else
-      table.insert(kept, part)
-    end
-  end
-  if not changed then
-    return trimmed, false
-  end
-  local out = base
-  if #kept > 0 then
-    out = out .. "?" .. table.concat(kept, "&")
-  end
-  return out .. fragment, true
-end
-
-function M.expandSnippet(template: string, clipText: string?): string
-  local out = template
-  out = string.gsub(out, "{date}", noctalia.formatTime("{:%Y-%m-%d}"))
-  out = string.gsub(out, "{time}", noctalia.formatTime("{:%H:%M}"))
-  out = string.gsub(out, "{datetime}", noctalia.formatTime("{:%Y-%m-%d %H:%M}"))
-  local clip = if type(clipText) == "string" then clipText else ""
-  out = string.gsub(out, "{clipboard}", function()
-    return clip
-  end)
-  return out
+  local formats = CONVERT[M.fileExt(item.value)]
+  return if formats ~= nil and noctalia.commandExists("ffmpeg") then formats else {}
 end
 
 function M.sendServiceCmd(action: string, args: { [string]: any }?)
@@ -362,6 +306,73 @@ function M.messagePanel(event: { [string]: any }): { [string]: any }
     end
   end
   return M.MESSAGE_PANELS[#M.MESSAGE_PANELS]
+end
+
+-- The list of what is in use (layer_captures.luau).
+M.CAPTURE_W, M.CAPTURE_PAD, M.CAPTURE_TITLE_H, M.CAPTURE_ROW_H = 230, 11, 22, 20
+
+-- ── Shelf ────────────────────────────────────────────────────────────────────
+
+M.SHELF_CARD_W = 344
+-- The shelf's panels when it lives in the pill, as wide as a message. Keep the sizes equal to plugin.toml. `glow`: a
+-- message panel of the same size has the light already.
+M.SHELF_PANELS = {
+  { id = "shelf_s", h = 124, glow = "message_m" },
+  { id = "shelf_m", h = 178, glow = "message_l" },
+  { id = "shelf_l", h = 290, glow = "shelf_l" },
+}
+M.SHELF_TILE_W, M.SHELF_TILE_H = 100, 101 -- a tile is at least this wide
+
+function M.shelfColumns(width: number): number
+  return math.max(1, math.floor((width + 6) / (M.SHELF_TILE_W + 6)))
+end
+
+-- How high `n` parked items are in a view: "list", "compact" or "tiles".
+function M.shelfListHeight(view: any, n: number, width: number): number
+  if n == 0 then
+    return 48
+  elseif view == "compact" then
+    return n * 32 - 4
+  elseif view == "tiles" then
+    return math.ceil(n / M.shelfColumns(width)) * (M.SHELF_TILE_H + 6) - 6
+  end
+  return n * 53
+end
+
+M.SHELF_DROP_H = 40 -- the "Drop it here" row
+
+-- How high the list is now. While a file is dragged over the shelf there is room for the drop row, and for the new item.
+local function shelfNowHeight(width: number): number
+  local prefs, items, drag = noctalia.state.get("shelf_prefs"), noctalia.state.get("shelf_items"), noctalia.state.get("shelf_drag")
+  local view, n = if type(prefs) == "table" then prefs.view else "list", if type(items) == "table" then #items else 0
+  local h = M.shelfListHeight(view, n, width)
+  if type(drag) == "table" and drag.active == true then
+    return math.max(if n > 0 then h + M.SHELF_DROP_H + 6 else h, M.shelfListHeight(view, n + 1, width))
+  end
+  return h
+end
+
+function M.shelfCardHeight(): number
+  return 72 + M.clamp(shelfNowHeight(M.SHELF_CARD_W - 32), 48, 330) -- past that it scrolls
+end
+
+-- The smallest panel that shows all items, else the largest one, which scrolls.
+function M.shelfPanelNow(): { [string]: any }
+  local need = shelfNowHeight(M.MESSAGE_W - 28) + 68 -- the panel's padding and the title line
+  for _, p in ipairs(M.SHELF_PANELS) do
+    if need <= p.h then
+      return p
+    end
+  end
+  return M.SHELF_PANELS[#M.SHELF_PANELS]
+end
+
+-- Is the shelf a part of the pill? Its place must be the top edge, and there must be a pill.
+function M.shelfInPill(prefs: { [string]: any }): boolean
+  return prefs.edge == "top"
+    and prefs.inPill ~= false
+    and (noctalia.getSetting("bar.default.position") or "top") == "top"
+    and (tonumber(noctalia.state.get("pill_width")) or 0) > 0
 end
 
 return M

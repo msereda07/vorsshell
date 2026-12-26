@@ -10,9 +10,10 @@
   rm STORE PATH...                 delete shelf-owned payloads
   sweep STORE CUTOFF_MS KEEP...    delete unreferenced payloads written before CUTOFF
   thumb CACHE PATH                 video frame thumbnail (ffmpeg)
+  convert STORE PATH FORMAT        mp4|mp3|gif|jpg|png|webp beside the file, or in STORE for a stored one (ffmpeg)
   reveal PATH...                   show in the file manager (FileManager1, else open the folder)
   selftest"""
-import base64, hashlib, json, os, shutil, subprocess, sys, tempfile, time, uuid, zipfile
+import base64, hashlib, json, os, shutil, signal, subprocess, sys, tempfile, time, uuid, zipfile
 from urllib.parse import quote, unquote
 
 HOME = os.path.expanduser("~")
@@ -311,6 +312,71 @@ def cmd_thumb(cache, path):
     out({"thumb": dst if os.path.exists(dst) else ""})
 
 
+STILL = ["-frames:v", "1", "-update", "1"]
+RECIPES = {
+    # Even sizes and yuv420p, or many players refuse the file.
+    "mp4": ["-map", "0:v:0", "-map", "0:a:0?", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "libx264", "-preset", "fast",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart"],
+    "mp3": ["-map", "0:a:0", "-q:a", "2"],
+    # A palette per frame: one for the whole clip looks the same but keeps every frame in memory.
+    "gif": ["-an", "-vf", "fps=15,scale='min(720,iw)':-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1"],
+    # JPG has no transparency: put the picture on white, not on whatever is under it.
+    "jpg": ["-vf", "format=rgba,split[a][b];[a]drawbox=c=white:replace=1:t=fill[c];[c][b]overlay=format=rgb", "-q:v", "2", *STILL],
+    "png": STILL,
+    "webp": ["-c:v", "libwebp", "-q:v", "85", *STILL],
+}
+GIF_MAX_S = 60
+
+
+def convert(store, src, to):
+    """A new file; never replaces one, and leaves nothing behind when it fails."""
+    if not os.path.isfile(src):
+        raise OSError("The file is gone")
+    if to in ("mp3", "gif"):
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type:format=duration", "-of", "json", src],
+                           capture_output=True, timeout=30)
+        info = json.loads(r.stdout or b"{}")
+        if to == "mp3" and not any(s.get("codec_type") == "audio" for s in info.get("streams", [])):
+            raise OSError("It has no sound")
+        if to == "gif" and float(info.get("format", {}).get("duration") or 0) > GIF_MAX_S:
+            raise OSError(f"Too long for a GIF, {GIF_MAX_S} seconds is the limit")
+    stem, ext = os.path.splitext(os.path.basename(src))
+    shrink = ext.lower() == "." + to
+    if inside(src, store):
+        d = os.path.join(store, uuid.uuid4().hex[:16])
+        private_dir(d)
+    else:
+        d = os.path.dirname(src)
+        if not os.access(d, os.W_OK):
+            d = downloads()
+            os.makedirs(d, exist_ok=True)
+    dst = unique(d, stem + ("-small." if shrink else ".") + to)
+    os.close(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if inside(d, store) else 0o666))
+    try:
+        crf = ["-crf", "26" if shrink else "20"] if to == "mp4" else []
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-i", src, *RECIPES[to], *crf, dst],
+                           capture_output=True)
+        if r.returncode != 0 or not os.path.getsize(dst):
+            lines = r.stderr.decode("utf-8", "replace").strip().splitlines()
+            raise OSError(lines[-1] if lines else "ffmpeg failed")
+        if shrink and os.path.getsize(dst) > 0.9 * os.path.getsize(src):  # not worth the lost quality
+            raise OSError("It is already as small as it gets")
+    except BaseException:
+        if not remove_owned(store, dst):
+            os.unlink(dst)
+        raise
+    return dst
+
+
+def cmd_convert(store, src, to):
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # ends ffmpeg and removes the half-written file
+    os.nice(10)
+    try:
+        out({"path": convert(store, src, to)})
+    except OSError as e:
+        out({"error": str(e)})
+
+
 def cmd_reveal(*paths):
     uris = [f"file://{quote(p)}" for p in paths]
     r = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path",
@@ -319,6 +385,40 @@ def cmd_reveal(*paths):
     if r.returncode != 0:
         subprocess.Popen(["xdg-open", os.path.dirname(paths[0])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     out({"ok": True, "via": "FileManager1" if r.returncode == 0 else "xdg-open"})
+
+
+def selftest_convert(t, store):
+    def make(name, *args):
+        p = os.path.join(t, name)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", *args, p], check=True)
+        return p
+
+    def fails(src, to):
+        before = sorted(os.walk(t))
+        try:
+            convert(store, src, to)
+        except OSError as e:
+            assert sorted(os.walk(t)) == before, "a failed conversion left something behind"
+            return str(e)
+        raise AssertionError(f"{src} -> {to} must fail")
+
+    sound = ["-f", "lavfi", "-i", "sine=duration=1"]
+    clip = make("my clip.mkv", "-f", "lavfi", "-i", "testsrc=s=321x201:d=1", *sound)
+    mute = make("mute.mov", "-f", "lavfi", "-i", "testsrc=s=320x200:d=1")
+    glass = make("glass.png", "-f", "lavfi", "-i", "color=red@0.0:s=16x16,format=rgba", "-frames:v", "1")
+    big = make("big.mp4", "-f", "lavfi", "-i", "testsrc2=s=640x360:d=2", "-crf", "0")
+    for src, to, name in ((clip, "mp4", "my clip.mp4"), (clip, "mp4", "my clip (2).mp4"), (clip, "mp3", "my clip.mp3"), (clip, "gif", "my clip.gif"),
+                          (mute, "mp4", "mute.mp4"), (glass, "webp", "glass.webp"), (glass, "jpg", "glass.jpg"), (big, "mp4", "big-small.mp4"),
+                          (os.path.join(t, "my clip.gif"), "mp4", "my clip (3).mp4"), (os.path.join(t, "glass.webp"), "png", "glass (2).png")):
+        assert os.path.basename(convert(store, src, to)) == name, (src, to)
+    rgb = subprocess.run(["ffmpeg", "-v", "error", "-i", os.path.join(t, "glass.jpg"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
+    assert min(rgb) > 250, "transparent must become white"
+    assert fails(mute, "mp3") == "It has no sound" and "GIF" in fails(make("long.mkv", "-f", "lavfi", "-i", "testsrc=s=32x32:r=1:d=70"), "gif")
+    assert "small" in fails(os.path.join(t, "big-small.mp4"), "mp4") and fails(os.path.join(t, "a.txt"), "mp4") and "gone" in fails(t + "/x.mov", "mp4")
+    owned = store_copy(store, glass)
+    made = convert(store, owned, "jpg")
+    assert inside(made, store) and oct(os.stat(made).st_mode & 0o777) == "0o600" and os.listdir(os.path.dirname(made)) == ["glass.jpg"]
+    assert remove_owned(store, made) and remove_owned(store, owned) and not os.listdir(store)
 
 
 def selftest():
@@ -336,6 +436,8 @@ def selftest():
         assert inside(owned, store) and oct(os.stat(owned).st_mode & 0o777) == "0o600"
         assert not remove_owned(store, os.path.join(t, "a.txt")) and os.path.exists(os.path.join(t, "a.txt"))
         assert remove_owned(store, owned) and not os.listdir(store)
+        if shutil.which("ffmpeg"):
+            selftest_convert(t, store)
     print("shelf-tool: ok")
 
 
@@ -343,7 +445,7 @@ if __name__ == "__main__":
     a = sys.argv[1:]
     cmds = {"restore": cmd_restore, "import": cmd_import, "clip": cmd_clip, "copy-uri": cmd_copy_uri,
             "copy-image": cmd_copy_image, "zip": cmd_zip, "xfer": cmd_xfer, "rm": cmd_rm,
-            "sweep": cmd_sweep, "thumb": cmd_thumb, "reveal": cmd_reveal, "selftest": selftest}
+            "sweep": cmd_sweep, "thumb": cmd_thumb, "convert": cmd_convert, "reveal": cmd_reveal, "selftest": selftest}
     if not a or a[0] not in cmds:
         sys.exit(__doc__)
     try:
