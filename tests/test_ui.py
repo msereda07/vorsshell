@@ -518,7 +518,9 @@ pick("layout-hover_idle", "Network"); frames(900); assert(key("pill-down").child
 pick("layout-hover_idle", "Last agent"); frames(900); assert(text("api · 10m ago")); pick("layout-hover_idle", "Music"); frames(900); assert(text("Nothing playing"))
 noctalia.mediaPlayer = function() return { title = "Song", artists = { "Band" }, status = "Playing" } end; update(); assert(text("Band – Song"))
 noctalia.calendarEvents = function() return { { title = "Late", startMs = NOW + 9e6, endMs = NOW + 9.9e6 }, { title = "Trip", allDay = true, startMs = NOW, endMs = NOW + 9e7 }, { title = "Standup", startMs = NOW + 3e6, endMs = NOW + 4e6 }, { title = "Gone", startMs = NOW - 9e6, endMs = NOW - 8e6 } } end
-pick("layout-hover_idle", "Next event"); frames(900); assert(text("Standup") and not text("Gone"), "the next one")
+pick("layout-hover_idle", "Next event"); frames(900); assert(text("Standup · 50m") and not text("Gone"), "the next one, and how soon")
+do local all = noctalia.calendarEvents; noctalia.calendarEvents = function() return { { title = "Today", allDay = true, startMs = NOW - 1e7, endMs = NOW + 7e7 }, { title = "Far", startMs = NOW + 11 * 864e5, endMs = NOW + 12 * 864e5 }, { title = "Holiday", allDay = true, startMs = NOW + 8.4 * 864e5, endMs = NOW + 9.4 * 864e5 } } end
+update(); frames(900); assert(text("Holiday · 8d"), "all-day and more than a week away"); noctalia.calendarEvents = all; update(); frames(900) end
 for _, l in ipairs(options("layout-hover_idle")) do if l ~= "Your own" then pick("layout-hover_idle", l); frames(700) end end; wait(8000)
 key("open-hover_idle").props.onClick(); key("add-left").props.onClick(); key("pick-gpu").props.onClick(); assert(key("pill-gpu").children[2].props.text == "44°"); key("open-hover_idle").props.onClick(); onOpen(""); assert(GPU == true, "asks for the GPU only when it is shown")
 assert(text("The whole message") and not key("layout-hover_notification")); key("show-hover_notification").props.onClick(); frames(900); assert(key("island").props.height == 124, "full is the default"); wait(8000)

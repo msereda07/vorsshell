@@ -207,20 +207,22 @@ local function uptime(): string
   return if sec ~= nil then common.formatDuration(sec) else ""
 end
 
--- The next appointment of this week, or the one that is going on.
+-- The next event, or the one that is going on, and how long until it starts. An all-day event that
+-- has begun does not count: it would hide the day's appointments.
 local function agenda(now: number): string
   local soon: { [string]: any }? = nil
   for _, e in ipairs(noctalia.calendarEvents() or {}) do
-    if not e.allDay and e.endMs > now and e.startMs < now + 7 * 864e5 and (soon == nil or e.startMs < (soon :: any).startMs) then
+    if e.endMs > now and not (e.allDay and e.startMs <= now) and (soon == nil or e.startMs < (soon :: any).startMs) then
       soon = e
     end
   end
   if soon == nil then
     return "Nothing planned"
   end
-  local start = soon.startMs / 1000
-  local isToday = noctalia.formatTime("{:%F}", start) == noctalia.formatTime("{:%F}")
-  return noctalia.formatTime(if isToday then "{:%H:%M}" else "{:%a %H:%M}", start) .. " " .. tostring(soon.title)
+  -- Only the largest unit: 6d, 4h, 30m.
+  local m = math.max(0, math.ceil((soon.startMs - now) / 6e4))
+  local left = if m <= 0 then "now" elseif m >= 1440 then math.floor(m / 1440) .. "d" elseif m >= 60 then math.floor(m / 60) .. "h" else m .. "m"
+  return tostring(soon.title) .. " · " .. left
 end
 
 -- Some sensors only start once they are asked for, so do that before the pointer comes. The GPU's
