@@ -24,9 +24,10 @@ from datetime import datetime
 
 HOME = os.path.expanduser("~")
 KEEP_DAYS = 120
-VERSION = 3
+VERSION = 4
 LIVE_SECS = 600
 T3_LIVE_MAX_AGE = 6 * 3600
+T3_ACTIVE = ("preparing", "starting", "running", "waiting")
 
 
 # ---------- helpers ----------
@@ -241,7 +242,8 @@ def parse_claude(line, st, out):
                 num(c1h), int(u.get("speed") == "fast"), int(u.get("inference_geo") == "us"),
                 num((u.get("server_tool_use") or {}).get("web_search_requests")),
             )
-        if j.get("isSidechain"):
+        # T3 Code marks the sessions it runs (and its forks of them); their state comes from its database.
+        if j.get("isSidechain") or j.get("entrypoint") == "t3-code":
             return
         if msg.get("stop_reason") in ("end_turn", "stop_sequence", "max_tokens", "refusal"):
             st["last"] = t
@@ -260,6 +262,8 @@ def parse_claude(line, st, out):
                             break
                 st["wait_input"] = waiting
     elif b'"type":"user"' in line:
+        if b'"entrypoint":"t3-code"' in line:
+            return
         st["wait_input"] = False
         if st.get("open") and b"[Request interrupted by user" not in line:
             st["last"] = ts_of(line, st)
@@ -287,7 +291,8 @@ def parse_claude(line, st, out):
             and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
         ):
             st["last"] = t
-        else:
+        elif not j.get("isCompactSummary") and not any(x.startswith("<command-name>") for x in texts):
+            # /compact, /model and the like start no turn. If one does follow, the reply opens it.
             begin_turn(st, t)
 
 
@@ -458,11 +463,49 @@ def compact_questions(raw):
     return out, len(qs) == 1 and not qs[0].get("multiSelect")
 
 
+def t3_rows(con, sql):
+    """Rows from tables that other versions of T3 Code may not have."""
+    try:
+        return con.execute(sql).fetchall()
+    except sqlite3.Error:
+        return []
+
+
+def t3_background(con):
+    """(native session ids, thread -> open background tasks, run -> does it only wait for other threads)
+
+    The rules are T3's own, from derivePendingBackgroundWork and deriveBlockedOnThreadWait."""
+    native, tasks, blocked = set(), {}, {}
+    for thread_id, payload, current in t3_rows(con, """
+            SELECT pt.thread_id, pt.payload_json,
+                   COALESCE(t.active_provider_thread_id, pt.provider_thread_id) = pt.provider_thread_id
+            FROM orchestration_v2_projection_provider_threads pt
+            LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = pt.thread_id
+            """):
+        p = jload(payload) or {}
+        native.add((p.get("nativeThreadRef") or {}).get("nativeId"))
+        if current:
+            tasks.setdefault(thread_id, []).extend(p.get("pendingBackgroundTasks") or [])
+    for thread_id, run_id, typ, payload in t3_rows(con, """
+            SELECT thread_id, run_id, type, payload_json FROM orchestration_v2_projection_turn_items
+            WHERE type IN ('command_execution', 'dynamic_tool', 'subagent') AND status IN ('pending', 'running', 'waiting')
+            """):
+        p = jload(payload) or {}
+        inp = p.get("input") if isinstance(p.get("input"), dict) else {}
+        tool = str(p.get("toolName") or "").split("__")[-1] if typ == "dynamic_tool" else ""
+        if typ == "subagent" or (tool and inp.get("persistent") is not True):
+            tasks.setdefault(thread_id, []).append({"kind": typ})
+        if p.get("origin") != "app_owned":
+            waits = tool == "t3_thread_wait" or (tool == "delegate_task" and inp.get("mode") == "wait")
+            blocked[run_id] = waits and blocked.get(run_id, True)
+    return native, tasks, blocked
+
+
 def scan_t3code_runs(now):
-    """Read live runs, pending user-input/approval requests, and recently completed runs from T3 Code."""
+    """Live runs, recently completed runs, requests that wait for the user, and the native session ids of T3 Code."""
     db_path = os.path.join(HOME, ".t3", "userdata", "statev2.sqlite")
     if not os.path.isfile(db_path):
-        return [], [], []
+        return [], [], [], set()
     live, finished, needs_input = [], [], []
     try:
         con = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True, timeout=1.0)
@@ -471,7 +514,7 @@ def scan_t3code_runs(now):
         ).fetchone()
         if not has:
             con.close()
-            return [], [], []
+            return [], [], [], set()
 
         rows = con.execute(
             """
@@ -480,9 +523,9 @@ def scan_t3code_runs(now):
             FROM orchestration_v2_projection_runs r
             LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
             LEFT JOIN projection_projects p ON p.project_id = t.project_id
-            WHERE (r.status IN ('running', 'starting', 'queued') AND r.completed_at IS NULL)
+            WHERE (r.status IN ('preparing', 'starting', 'running', 'waiting') AND r.completed_at IS NULL)
                OR r.completed_at IS NOT NULL
-            ORDER BY r.requested_at DESC
+            ORDER BY r.completed_at IS NOT NULL, r.requested_at DESC
             LIMIT 40
             """
         ).fetchall()
@@ -501,14 +544,21 @@ def scan_t3code_runs(now):
                 FROM orchestration_v2_projection_runtime_requests rr
                 LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = rr.thread_id
                 LEFT JOIN projection_projects p ON p.project_id = t.project_id
-                WHERE rr.status = 'pending' AND rr.resolved_at IS NULL
+                WHERE rr.status = 'pending' AND rr.resolved_at IS NULL AND rr.kind <> 'auth_refresh'
                 ORDER BY rr.created_at DESC
                 LIMIT 20
                 """
             ).fetchall()
+        native, tasks, blocked = t3_background(con)
+        # T3 compacts idle threads by itself and does not show those runs.
+        silent = {r[0] for r in t3_rows(con, """
+            SELECT r.run_id FROM orchestration_v2_projection_runs r
+            JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+            WHERE r.status <> 'failed' AND json_extract(m.payload_json, '$.idleCompaction') IS NOT NULL
+            """)}
         con.close()
     except sqlite3.Error:
-        return [], [], []
+        return [], [], [], set()
 
     waiting_threads = set()
     for rr_id, thread_id, kind, created_at, prov, t_title, p_title, ws_root, payload in rr_rows:
@@ -541,47 +591,48 @@ def scan_t3code_runs(now):
 
     seen_threads = set()
     for run_id, thread_id, prov, status, req_at, comp_at, t_title, p_title, ws_root in rows:
+        if run_id in silent:
+            continue
+        latest = thread_id not in seen_threads
+        seen_threads.add(thread_id)
         req_ts = ts(req_at) or 0.0
         comp_ts = ts(comp_at)
         fam = provider_family(prov)
-        who = provider_label(prov)
         proj = p_title or project(ws_root or "") or ""
         if proj == "No project":
             proj = ""
         label = (t_title or "").strip()
         if len(label) > 48:
             label = label[:45].rstrip() + "..."
-        if status in ("running", "starting", "queued") and comp_ts is None:
-            if req_ts > 0 and now - req_ts < T3_LIVE_MAX_AGE and thread_id not in seen_threads:
-                seen_threads.add(thread_id)
-                live.append({
-                    "src": "t3:" + fam,
-                    "family": fam,
-                    "who": who,
-                    "project": proj or label or "session",
-                    "title": label,
-                    "session": thread_id,
-                    "runId": run_id,
-                    "start": req_ts,
-                    "last": now,
-                    "needsInput": thread_id in waiting_threads,
+        item = {
+            "src": "t3:" + fam, "family": fam, "who": provider_label(prov),
+            "project": proj or label or "session", "title": label, "session": thread_id,
+        }
+        # A run that ended while its subagents or awaited commands go on: T3 shows "Waiting", not "Completed".
+        held = [t for t in tasks.get(thread_id, ()) if t.get("awaited") or t.get("kind") not in ("command", "monitor")]
+        background = latest and bool(held) and status in ("completed", "cancelled", "interrupted")
+        if background or (status in T3_ACTIVE and comp_ts is None):
+            if not latest or now - (comp_ts or req_ts) > T3_LIVE_MAX_AGE:
+                continue
+            action = next((t for t in held if t.get("needsUserAction")), None) if background else None
+            if action:
+                needs_input.append({
+                    **item, "kind": "user_action", "requestId": "background:%s" % action.get("taskId"),
+                    "questions": [], "answerable": False, "createdAt": ts(action.get("needsUserActionAt")) or comp_ts or now,
                 })
+            live.append({
+                **item, "runId": run_id, "start": req_ts, "last": now,
+                "needsInput": bool(action) or thread_id in waiting_threads,
+                "waiting": background or blocked.get(run_id, False),
+            })
         elif status in ("completed", "failed") and comp_ts is not None:
             if now - comp_ts < 2 * 86400:
-                dur = max(0.0, comp_ts - req_ts) if req_ts > 0 else 0.0
                 finished.append({
-                    "src": "t3:" + fam,
-                    "family": fam,
-                    "who": who,
-                    "project": proj or label or "task",
-                    "title": label,
-                    "session": run_id,
-                    "end": comp_ts,
-                    "duration": dur,
-                    "completed": status == "completed",
-                    "tokens": 0,
+                    **item, "session": run_id, "end": comp_ts,
+                    "duration": max(0.0, comp_ts - req_ts) if req_ts > 0 else 0.0,
+                    "completed": status == "completed", "tokens": 0,
                 })
-    return live, finished, needs_input
+    return live, finished, needs_input, native
 
 
 def scan_t3code_usage_card(now):
@@ -869,19 +920,9 @@ def collect_sources(a):
     return srcs, dbs
 
 
-def dedupe_live(t3_live, cli_live):
-    """Merge T3 Code live runs with CLI live runs, avoiding double counting for the same provider+project."""
-    merged = list(t3_live)
-    t3_keys = {(x.get("family"), (x.get("project") or "").lower()) for x in t3_live}
-    for item in cli_live:
-        fam = provider_family(item.get("src", ""))
-        proj = (item.get("project") or "").lower()
-        if (fam, proj) in t3_keys:
-            continue
-        item.setdefault("family", fam)
-        item.setdefault("who", provider_label(item.get("src", "")))
-        merged.append(item)
-    return merged
+def merge_live(t3_live, cli_live):
+    """Working agents before waiting ones, and the same order from every scan: another order looks like a change."""
+    return sorted(t3_live + sorted(cli_live, key=lambda x: x["session"]), key=lambda x: x.get("waiting", False))
 
 
 def fast_cli_live(srcs, dbs, now):
@@ -968,11 +1009,13 @@ def main():
     now = time.time()
     srcs, dbs = collect_sources(a)
 
-    t3_live, t3_finished, t3_input = ([], [], []) if a.no_t3code else scan_t3code_runs(now)
+    t3_live, t3_finished, t3_input, t3_native = ([], [], [], set()) if a.no_t3code else scan_t3code_runs(now)
 
     if a.fast:
         cli_live, cli_ends = fast_cli_live(srcs, dbs, now)
-        live = dedupe_live(t3_live, cli_live)
+        cli_live = [x for x in cli_live if x["session"] not in t3_native]
+        cli_ends = [x for x in cli_ends if x[2] not in t3_native]
+        live = merge_live(t3_live, cli_live)
         needs_input = list(t3_input)
         for item in cli_live:
             if item.get("needsInput"):
@@ -1098,7 +1141,9 @@ def main():
     except OSError:
         pass
 
-    live = dedupe_live(t3_live, cli_live)
+    cli_live = [x for x in cli_live if x["session"] not in t3_native]
+    ends = [x for x in ends if x[2] not in t3_native]
+    live = merge_live(t3_live, cli_live)
     needs_input = list(t3_input)
     for item in cli_live:
         if item.get("needsInput"):

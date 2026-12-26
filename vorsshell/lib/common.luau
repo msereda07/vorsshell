@@ -131,6 +131,10 @@ function M.formatMoney(v: number?): string
   return "$0.00"
 end
 
+function M.agentsText(count: number, waiting: boolean?): string
+  return tostring(count) .. (if count == 1 then " agent " else " agents ") .. (if waiting then "waiting" else "working")
+end
+
 function M.formatDuration(sec: number?): string
   local s = math.max(0, math.floor((tonumber(sec) or 0) + 0.5))
   if s < 60 then
@@ -281,7 +285,7 @@ function M.openHub(tab: string)
   end
 end
 
--- A full message opens in the smallest of these panels that fits it. Keep the sizes equal to
+-- A full message opens in the smallest of these panels that fits it; more than that scrolls. Keep the sizes equal to
 -- plugin.toml.
 M.MESSAGE_W = 380
 M.MESSAGE_PANELS = {
@@ -290,8 +294,12 @@ M.MESSAGE_PANELS = {
   { id = "message_l", h = 178, lines = 6 },
 }
 
+function M.messageLines(event: { [string]: any }): number
+  return math.ceil(M.len(tostring(event.body or "")) / 42)
+end
+
 function M.messagePanel(event: { [string]: any }): { [string]: any }
-  local lines = math.ceil(M.len(tostring(event.body or "")) / 42)
+  local lines = M.messageLines(event)
   for _, p in ipairs(M.MESSAGE_PANELS) do
     if lines <= p.lines then
       return p

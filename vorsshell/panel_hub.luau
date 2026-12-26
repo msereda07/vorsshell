@@ -53,6 +53,7 @@ local ALIASES = { utilities = "awake", tools = "ports", pill = "settings" }
 local activeTab = "agents"
 local isOpen = false
 local isEmbedded = false
+local ownHeader = true -- the title line and its close button are ours, not Control Center's
 local hoveredRailId: string? = nil
 
 local hubWaveSocket: string = noctalia.state.get("hub_wave_socket") or ""
@@ -305,7 +306,7 @@ render = function()
   end
   local popupEnabled = S.get("agent_popup_enabled")
   local panelGlow = S.get("panel_glow")
-  if not popupEnabled then
+  if not popupEnabled and cur.island == nil then
     table.insert(rightActions, ui.button({
       key = "hub-glow-toggle",
       glyph = "sparkles",
@@ -320,7 +321,7 @@ render = function()
       end,
     }))
   end
-  if not isEmbedded then
+  if ownHeader then
     table.insert(rightActions, ui.button({
       key = "hub-hdr-close",
       glyph = "x",
@@ -334,32 +335,6 @@ render = function()
     }))
   end
 
-  local sectionHeader = ui.row({
-    key = "hub-sec-hdr",
-    align = "center",
-    gap = 8,
-  }, {
-    ui.row({ align = "center", gap = 8, flexGrow = 1 }, {
-      ui.glyph({ name = meta.glyph, size = 16, color = "primary" }),
-      ui.column({ gap = 1, flexGrow = 1 }, {
-        ui.label({
-          text = meta.label,
-          fontSize = 14,
-          fontWeight = "semibold",
-          color = "on_surface",
-          maxLines = 1,
-        }),
-        ui.label({
-          text = meta.hint or cur.subtitle(),
-          fontSize = 11,
-          color = "on_surface_variant",
-          maxLines = 1,
-        }),
-      }),
-    }),
-    if #rightActions > 0 then ui.row({ align = "center", gap = 4 }, rightActions) else nil,
-  })
-
   local radiusScale = tonumber(noctalia.getSetting("shell.corner_radius_scale")) or 1.0
   local panelRadius = common.clamp(math.floor(12 * radiusScale + 0.5), 0, 32)
   local showMainGlow = (not popupEnabled) and panelGlow
@@ -367,16 +342,60 @@ render = function()
   -- What the rail, the paddings and (in Control Center) its sidebar leave.
   local contentW = if isEmbedded then (common.controlCenterSize()) - 136 else INNER_W - 50
 
-  local content = { sectionHeader }
-  local pinned = if cur.pinned then cur.pinned(contentW) else nil
-  if pinned ~= nil then
-    table.insert(content, pinned)
+  -- The Settings tab keeps an island, its copy of the pill, in the middle of the header line. The
+  -- title makes room when it gets wide, and the page steps back when it opens down over it.
+  local island, islandW, islandOpen = nil, 0, 0
+  if cur.island ~= nil then
+    island, islandW, islandOpen = cur.island(contentW, if ownHeader then 40 else 0)
   end
-  table.insert(content, ui.scroll({ key = "hub-scroll-" .. activeTab, flexGrow = 1, gap = 10 }, { cur.build(section) }))
+  local titles = {}
+  local at = 0 -- where the next part ends, from the character count
+  local function title(text: string, size: number, weight: string, color: string)
+    at += common.len(text) * size * 0.55 + 7
+    table.insert(titles, ui.label({
+      key = "hub-title-" .. tostring(#titles),
+      text = text,
+      fontSize = size,
+      fontWeight = weight,
+      color = color,
+      maxLines = 1,
+      opacity = if island == nil then 1 else (1 - islandOpen) * common.clamp(((contentW - islandW) / 2 - at) / 8, 0, 1),
+    }))
+  end
+  if ownHeader then
+    title("VorsShell", 16, "bold", "primary")
+  end
+  title((if ownHeader then "· " else "") .. meta.label, 14, "semibold", "on_surface")
+
+  local header = ui.row({ key = "hub-sec-hdr", align = "center", gap = 8, minHeight = 36 }, {
+    ui.column({ gap = 1, flexGrow = 1 }, {
+      ui.row({ align = "center", gap = 7 }, titles),
+      if island == nil then ui.label({
+        text = meta.hint or cur.subtitle(),
+        fontSize = 11,
+        color = "on_surface_variant",
+        maxLines = 1,
+      }) else nil,
+    }),
+    if #rightActions > 0 then ui.row({ align = "center", gap = 4 }, rightActions) else nil,
+  })
+
+  local behind = 1 - 0.7 * islandOpen
+  local content = { header }
+  if cur.pinned ~= nil then
+    table.insert(content, ui.column({ key = "hub-pinned", gap = 0, opacity = behind }, { cur.pinned() }))
+  end
+  -- A page of its own scrolls from its own top.
+  local scrollKey = "hub-scroll-" .. activeTab .. (if cur.page ~= nil then "-" .. cur.page() else "")
+  table.insert(content, ui.scroll({ key = scrollKey, flexGrow = 1, gap = 10, opacity = behind }, { cur.build(section) }))
 
   local hubBodyChildren = {
     buildVerticalRail(),
-    ui.column({ key = "hub-content", gap = 10, flexGrow = 1 }, content),
+    ui.row({ key = "hub-body", gap = 0, flexGrow = 1, align = "stretch" }, {
+      ui.column({ key = "hub-content", gap = 10, flexGrow = 1 }, content),
+      -- After the page, so it lies on top. It takes no width: a row lets its child stick out.
+      if island ~= nil then ui.row({ key = "hub-island", width = 1, gap = 0, align = "start", translateX = -contentW }, { island }) else nil,
+    }),
   }
 
   if (not isEmbedded) and showMainGlow and hubWaveSocket ~= "" then
@@ -459,7 +478,7 @@ end
 function onOpen(context)
   applyRequest(noctalia.state.get("hub_requested_tab"))
   isOpen = true
-  isEmbedded = false
+  isEmbedded, ownHeader = false, true
   hoveredRailId = nil
   hubWaveSocket = noctalia.state.get("hub_wave_socket") or hubWaveSocket
   visualsState = noctalia.state.get("agent_visuals") or visualsState
@@ -467,10 +486,9 @@ function onOpen(context)
   inputState = noctalia.state.get("agents_input") or inputState
   finishState = noctalia.state.get("agent_finish")
   if type(context) == "string" and context ~= "" then
-    if context == "embedded" then
-      isEmbedded = true
-    elseif string.sub(context, 1, 9) == "embedded:" then
-      isEmbedded = true
+    if context == "embedded" or string.sub(context, 1, 9) == "embedded:" then
+      -- "embedded:bare" is Control Center without its own title line, see the README.
+      isEmbedded, ownHeader = true, context == "embedded:bare"
       setActive(string.sub(context, 10))
     else
       setActive(context)
