@@ -17,6 +17,7 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - `vorsshell/shortcut_gaming.luau` — Gaming Mode Control Center tile.
 - `vorsshell/scripts/` — `agent-usage.py`, `pill_wave.c`, `pill-wave.py`, `sys-fanctl`, `sys-gaming`, `sys-gcc`, `tool-sys`, `sys-docker` (see "Docker"), `pill-tool` (notification/connection events, microphone/camera/recording use, stopping a recording or a screen share, answering T3 questions, focusing agent windows), `shelf-tool`, `shelf-drag` (notices files dragged to the shelf, see "Shelf"), `shelf-sync` (paired-device sync: mTLS + 6-digit code, off by default, TCP 47850 / UDP 47851; no external binaries, the shell's PATH has no `openssl`).
 - `vorsshell/resources/agent-prices.json` — model pricing table.
+- `assets/` — logo and pictures for `README.md`. They were recorded in a headless Umbriel with made-up data; never use shots of the real desktop, they show private projects.
 - `tests/` — `test_fanctl.py`, `test_gaming.py`, `test_gcc.py`, `test_shelf_sync.py`, `test_pill.py`, `test_docker.py`, `test_shelf_drag.py` (a real drag in a headless Umbriel), `test_ui.py` (renders every entry on a fake host).
 
 ## Settings
