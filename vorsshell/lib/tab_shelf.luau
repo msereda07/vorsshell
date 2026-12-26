@@ -1,11 +1,12 @@
 --!nonstrict
 -- Quick Shelf tab view: Park files, images, links, and text snippets; pin favorites,
--- open/reveal files natively, ZIP parked files via shelf-tool, share via KDE Connect,
+-- open/reveal files natively, convert and ZIP parked files via shelf-tool, share via KDE Connect,
 -- securely pair & sync across devices (TwinDesk-style mTLS + 6-digit SAS), and
--- configure hover-edge Shelf settings right inside the Shelf section.
+-- choose where the shelf opens and what it looks like, right inside the Shelf section.
 
 local common = require("./common.luau")
 local ui_h = require("./ui_helpers.luau")
+local shelfView = require("./shelf_view.luau")
 
 local M = {}
 
@@ -28,6 +29,12 @@ local MAX_FILE_OPTIONS = {
   { label = "100 MB", value = "100" },
 }
 
+local OPEN_OPTIONS = {
+  { label = "Pointing there", value = "hover" },
+  { label = "Dragging a file there", value = "drag" },
+  { label = "Never", value = "off" },
+}
+
 local function optionIndex(list: { { label: string, value: string } }, val: string): number
   for i, opt in ipairs(list) do
     if opt.value == val then
@@ -37,15 +44,133 @@ local function optionIndex(list: { { label: string, value: string } }, val: stri
   return 0
 end
 
-local function itemGlyph(kind: string?): string
-  if kind == "link" then
-    return "link"
-  elseif kind == "image" then
-    return "photo"
-  elseif kind == "file" then
-    return "folder"
+local function setPref(key: string, value: any)
+  common.sendServiceCmd("shelf_set_pref", { key = key, value = value })
+end
+
+-- One line that says how the shelf opens now.
+local function howItOpens(prefs: { [string]: any }): string
+  local inPill = common.shelfInPill(prefs)
+  if prefs.openOn == "off" then
+    return "Opens only from here, the launcher or a keybind"
   end
-  return "clipboard"
+  local where = if inPill then "the pill" else ("the " .. tostring(prefs.edge or "right") .. " edge")
+  if prefs.openOn == "drag" then
+    return "Drag a file to " .. where .. " to open it"
+  end
+  return (if inPill then "Point at the number in the pill" else ("Point at " .. where)) .. ", or drag a file there"
+end
+
+-- Where and how the shelf opens, and what it looks like, with pictures of both.
+local function placeSettings(prefs: { [string]: any }, w: number, toggle: (string, string, boolean, () -> (), string?) -> any): { any }
+  local inPill = common.shelfInPill(prefs)
+  local view = if prefs.view == "compact" or prefs.view == "tiles" then prefs.view else "list"
+
+  local function caption(text: string)
+    return ui.label({ text = text, fontSize = 11, color = "on_surface_variant" })
+  end
+  local function choice(key: string, text: string, options: { any }, value: any)
+    return ui.column({ gap = 4 }, {
+      caption(text),
+      ui.segmented({
+        key = "sh-" .. key .. "-seg",
+        options = options,
+        selectedIndex = optionIndex(options, tostring(value)),
+        onChange = function(_idx, val)
+          setPref(key, tostring(val))
+        end,
+      }),
+    })
+  end
+  local function slider(key: string, text: string, unit: string, min: number, max: number, step: number, default: number)
+    local value = common.clamp(tonumber(prefs[key]) or default, min, max)
+    return ui.row({ align = "center", gap = 8 }, {
+      ui.label({ text = string.format("%s (%d%s)", text, value, unit), fontSize = 11, color = "on_surface_variant", width = 128 }),
+      ui.slider({
+        key = "sh-" .. key .. "-sl",
+        min = min,
+        max = max,
+        step = step,
+        value = value,
+        flexGrow = 1,
+        controlSize = "sm",
+        onDragEnd = function(v)
+          setPref(key, math.floor((tonumber(v) or value) + 0.5))
+        end,
+      }),
+    })
+  end
+  local function prefToggle(key: string, text: string, on: boolean, tip: string)
+    return toggle("sh-p-" .. key, text, on, function()
+      setPref(key, not on)
+    end, tip)
+  end
+
+  local thumbs = {}
+  local tw = math.floor((w - 16) / 3)
+  for _, v in ipairs(shelfView.VIEWS) do
+    local on = v.id == view
+    table.insert(thumbs, ui.column({
+      key = "sh-view-" .. v.id,
+      width = tw,
+      padding = 8,
+      gap = 6,
+      align = "center",
+      radius = 10,
+      fill = if on then "primary/0.12" else "surface_container",
+      border = if on then "primary" else "outline_variant/0.65",
+      borderWidth = 1,
+      onClick = function()
+        setPref("view", v.id)
+      end,
+    }, {
+      shelfView.mini(v.id, math.min(tw - 16, 130), 58, "mini-" .. v.id),
+      ui.label({ text = v.label, fontSize = 12, fontWeight = if on then "semibold" else "medium", color = if on then "primary" else "on_surface" }),
+    }))
+  end
+
+  local failed = (noctalia.state.get("shelf_drag") or {}).failed == true
+  local about = {
+    ui.label({ text = howItOpens(prefs), fontSize = 12, fontWeight = "medium", color = "on_surface", maxLines = 3, maxWidth = w - 206 }),
+    ui.label({
+      text = if failed then "Dragged files are not noticed here: the compositor lacks a protocol." else "Drop the file on it to park it.",
+      fontSize = 11,
+      color = if failed then "error" else "on_surface_variant",
+      maxLines = 3,
+      maxWidth = w - 206,
+    }),
+  }
+  local out = {
+    ui.row({ key = "sh-place", gap = 12, align = "center" }, {
+      shelfView.screen(prefs, inPill, 190, 108),
+      ui.column({ gap = 4, flexGrow = 1 }, about),
+    }),
+    caption("View"),
+    ui.row({ gap = 8 }, thumbs),
+    choice("openOn", "Open when", OPEN_OPTIONS, prefs.openOn or "hover"),
+    choice("edge", "Edge", EDGE_OPTIONS, prefs.edge or "right"),
+  }
+  if prefs.edge == "top" then
+    table.insert(out, prefToggle("inPill", "Part of the Pill", prefs.inPill ~= false, "The pill shows how many items are parked, and the shelf grows out of it"))
+  end
+  if not inPill then
+    table.insert(out, choice("position", "Position along the edge", POS_OPTIONS, prefs.position or "center"))
+  end
+  table.insert(out, ui.row({ gap = 6 }, {
+    prefToggle("showBadge", "Show Number", prefs.showBadge ~= false, "Show how many items are parked"),
+    prefToggle("autoHide", "Auto-Close", prefs.autoHide ~= false, "Close the shelf when the pointer leaves it"),
+    prefToggle("clearOnClose", "Clear on Close", prefs.clearOnClose == true, "Clear unpinned items when you close the shelf with its button"),
+  }))
+  if prefs.openOn ~= "drag" and prefs.openOn ~= "off" then
+    table.insert(out, slider("dwellMs", "Delay", "ms", 0, 600, 30, 120))
+  end
+  if not inPill and prefs.openOn ~= "off" then
+    table.insert(out, slider("stripLength", "Length at the edge", "px", 60, 600, 20, 200))
+    if prefs.openOn ~= "drag" then
+      table.insert(out, slider("stripThickness", "Thickness", "px", 2, 12, 1, 4))
+    end
+  end
+  return out
 end
 
 function M.create(onRedraw: () -> ())
@@ -57,7 +182,8 @@ function M.create(onRedraw: () -> ())
   local state = {
     items = noctalia.state.get("shelf_items") or {},
     prefs = noctalia.state.get("shelf_prefs") or {
-      hoverEnabled = true,
+      openOn = "hover",
+      view = "list",
       edge = "right",
       position = "center",
       stripLength = 200,
@@ -91,6 +217,7 @@ function M.create(onRedraw: () -> ())
     deviceNameDraft = "",
     nameInputRev = 1,
     settingsOpen = false,
+    picking = nil :: string?, -- the item that shows its formats, in the small views
     kdeDevice = nil :: { id: string, name: string }?,
     busy = false,
   }
@@ -101,6 +228,8 @@ function M.create(onRedraw: () -> ())
       onRedraw()
     end
   end)
+
+  noctalia.state.watch("shelf_jobs", onRedraw)
 
   noctalia.state.watch("shelf_prefs", function(v)
     if type(v) == "table" then
@@ -219,17 +348,28 @@ function M.create(onRedraw: () -> ())
     probeKdeConnect()
   end
 
-  function api.onClose() end
+  function api.onClose()
+    state.settingsOpen = false
+  end
+
+  -- With the settings open the hub scrolls anew from the top, where they are.
+  function api.page(): string
+    return if state.settingsOpen then "settings" else "items"
+  end
+
+  function api.showPage(id: string)
+    state.settingsOpen = id == "settings"
+  end
 
   function api.headerActions()
     return {
       ui.button({
         key = "sh-hdr-overlay",
-        glyph = "layout-sidebar-right",
+        glyph = if common.shelfInPill(state.prefs) then "layout-navbar" else "layout-sidebar-right",
         glyphSize = 15,
         variant = "ghost",
         controlSize = "sm",
-        tooltip = "Toggle minimal hover Shelf card",
+        tooltip = "Show or hide the shelf",
         onClick = function()
           common.sendServiceCmd("shelf_overlay_toggle")
         end,
@@ -251,7 +391,7 @@ function M.create(onRedraw: () -> ())
         glyphSize = 15,
         variant = if state.settingsOpen then "secondary" else "ghost",
         controlSize = "sm",
-        tooltip = "Shelf hover & sync settings",
+        tooltip = "Place, view and sync settings",
         onClick = function()
           state.settingsOpen = not state.settingsOpen
           onRedraw()
@@ -270,8 +410,8 @@ function M.create(onRedraw: () -> ())
     end
     if paired > 0 then
       table.insert(parts, string.format("%d/%d paired online", online, paired))
-    elseif state.prefs.hoverEnabled ~= false then
-      table.insert(parts, "hover " .. tostring(state.prefs.edge or "right"))
+    elseif state.prefs.openOn ~= "off" then
+      table.insert(parts, if common.shelfInPill(state.prefs) then "in the pill" else (tostring(state.prefs.edge or "right") .. " edge"))
     end
     if #parts > 0 then
       return table.concat(parts, " · ")
@@ -279,8 +419,9 @@ function M.create(onRedraw: () -> ())
     return "Park files, links & notes · pair & sync across devices"
   end
 
-  function api.build()
+  function api.build(_section, contentW)
     local m = ui_h.metrics()
+    local listW = (tonumber(contentW) or 460) - 40 -- less the card's padding and the scroll bar
     local sections = {}
     local fileCount = 0
     for _, it in ipairs(state.items) do
@@ -346,6 +487,8 @@ function M.create(onRedraw: () -> ())
         }),
       }))
     end
+
+    local settingsAt = #sections + 1
 
     -- ── Add / Actions Card ──
     table.insert(sections, ui_h.card("Park to Shelf", {
@@ -420,150 +563,35 @@ function M.create(onRedraw: () -> ())
       table.insert(listChildren, ui_h.emptyState(
         "box",
         "Shelf is empty",
-        "Park clipboard files, images, links, or notes — or hover the screen edge strip for the minimal overlay."
+        "Park clipboard files, images, links, or notes. " .. howItOpens(prefs) .. "."
       ))
     else
-      local ordered = {}
-      for _, it in ipairs(state.items) do
-        if it.pinned then
-          table.insert(ordered, it)
-        end
-      end
-      for _, it in ipairs(state.items) do
-        if not it.pinned then
-          table.insert(ordered, it)
-        end
-      end
-
-      for i, item in ipairs(ordered) do
-        local icon = itemGlyph(item.kind)
-        local val = tostring(item.value or "")
-        local isRemote = type(item.originDevice) == "string"
-          and item.originDevice ~= ""
-          and localDevId ~= ""
-          and item.originDevice ~= localDevId
-        local subParts = {}
-        if isRemote and type(item.originName) == "string" and item.originName ~= "" then
-          table.insert(subParts, "from " .. item.originName)
-        end
-        if item.label ~= val and val ~= "" then
-          table.insert(subParts, common.truncate(val, 40))
-        end
-        local subLine = if #subParts > 0 then table.concat(subParts, " · ") else nil
-
-        local acts = {
-          ui.button({
-            key = "sh-cp-" .. tostring(item.id or i),
-            glyph = "copy",
-            glyphSize = 13,
-            variant = "ghost",
-            controlSize = "sm",
-            tooltip = if item.kind == "file" or item.kind == "image" then "Copy file to clipboard" else "Copy",
-            onClick = function()
-              common.sendServiceCmd("shelf_copy_item", { id = item.id })
-            end,
-          }),
-        }
-        if item.kind == "file" or item.kind == "image" then
-          table.insert(acts, ui.button({
-            key = "sh-open-" .. tostring(item.id or i),
-            glyph = "external-link",
-            glyphSize = 13,
-            variant = "ghost",
-            controlSize = "sm",
-            tooltip = "Open file",
-            onClick = function()
-              noctalia.openPath(val)
-            end,
-          }))
-          table.insert(acts, ui.button({
-            key = "sh-rev-" .. tostring(item.id or i),
-            glyph = "folder",
-            glyphSize = 13,
-            variant = "ghost",
-            controlSize = "sm",
-            tooltip = "Reveal in file manager",
-            onClick = function()
-              noctalia.revealPath(val)
-            end,
-          }))
-        elseif item.kind == "link" then
-          table.insert(acts, ui.button({
-            key = "sh-open-" .. tostring(item.id or i),
-            glyph = "external-link",
-            glyphSize = 13,
-            variant = "ghost",
-            controlSize = "sm",
-            tooltip = "Open URL",
-            onClick = function()
-              noctalia.runAsync({ "xdg-open", val })
-            end,
-          }))
-        end
-        if state.kdeDevice ~= nil then
-          table.insert(acts, ui.button({
-            key = "sh-kde-" .. tostring(item.id or i),
-            glyph = "share",
-            glyphSize = 13,
-            variant = "ghost",
-            controlSize = "sm",
-            tooltip = "Share to " .. state.kdeDevice.name,
-            onClick = function()
+      listChildren = shelfView.items(state.items, {
+        view = prefs.view,
+        width = listW,
+        prefix = "sh-",
+        device = sync.deviceId,
+        full = true,
+        picking = state.picking,
+        pick = function(id)
+          state.picking = id
+          onRedraw()
+        end,
+        extra = function(item)
+          local out = {}
+          if item.kind == "file" or item.kind == "image" then
+            table.insert(out, { what = "reveal", glyph = "folder", tooltip = "Reveal in file manager", onClick = function()
+              noctalia.revealPath(tostring(item.value or ""))
+            end })
+          end
+          if state.kdeDevice ~= nil then
+            table.insert(out, { what = "kde", glyph = "share", tooltip = "Share to " .. state.kdeDevice.name, onClick = function()
               shareItemKde(item)
-            end,
-          }))
-        end
-        table.insert(acts, ui.button({
-          key = "sh-pin-" .. tostring(item.id or i),
-          glyph = if item.pinned then "pinned" else "pin",
-          glyphSize = 13,
-          variant = if item.pinned then "primary" else "ghost",
-          controlSize = "sm",
-          tooltip = if item.pinned then "Unpin" else "Pin",
-          onClick = function()
-            common.sendServiceCmd("shelf_toggle_pin", { id = item.id })
-          end,
-        }))
-        table.insert(acts, ui.button({
-          key = "sh-rm-" .. tostring(item.id or i),
-          glyph = "x",
-          glyphSize = 13,
-          variant = "ghost",
-          controlSize = "sm",
-          tooltip = "Remove",
-          onClick = function()
-            common.sendServiceCmd("shelf_remove", { id = item.id })
-          end,
-        }))
-
-        table.insert(listChildren, ui.row({
-          key = "sh-row-" .. tostring(item.id or i),
-          align = "center",
-          gap = 8,
-          paddingH = 9,
-          paddingV = 7,
-          fill = if item.pinned then "primary_container/0.35" else "surface_container_high/0.55",
-          radius = m.itemRadius,
-        }, {
-          ui.glyph({ name = icon, size = 15, color = "primary" }),
-          ui.column({ gap = 1, flexGrow = 1 }, {
-            ui.label({
-              text = tostring(item.label or val),
-              fontSize = 12,
-              fontWeight = "medium",
-              color = "on_surface",
-              maxLines = 1,
-            }),
-            if subLine ~= nil then ui.label({
-              text = subLine,
-              fontSize = 11,
-              color = "on_surface_variant",
-              maxLines = 1,
-            }) else nil,
-          }),
-          ui.row({ align = "center", gap = 2 }, acts),
-        }))
-      end
+            end })
+          end
+          return out
+        end,
+      })
     end
 
     table.insert(sections, ui_h.card("Parked Items", {
@@ -806,17 +834,8 @@ function M.create(onRedraw: () -> ())
       }, syncChildren))
     end
 
-    -- ── Shelf Settings Card (collapsible, lives right under Shelf in panel) ──
+    -- ── Shelf Settings Card (the last one, or the first one while it is open) ──
     do
-      local hoverOn = prefs.hoverEnabled ~= false
-      local edgeSel = tostring(prefs.edge or "right")
-      local posSel = tostring(prefs.position or "center")
-      local stripLen = common.clamp(tonumber(prefs.stripLength) or 200, 60, 600)
-      local stripThick = common.clamp(tonumber(prefs.stripThickness) or 4, 2, 12)
-      local dwellMs = common.clamp(tonumber(prefs.dwellMs) or 120, 0, 600)
-      local showBadge = prefs.showBadge ~= false
-      local autoHide = prefs.autoHide ~= false
-      local clearOnClose = prefs.clearOnClose == true
       local autoSync = sync.autoSync ~= false
       local syncFiles = sync.syncFiles ~= false
       local maxFileMb = tostring(tonumber(sync.maxFileMb) or 25)
@@ -836,9 +855,7 @@ function M.create(onRedraw: () -> ())
       local settingsChildren = {
         ui.row({ align = "center", gap = 6 }, {
           ui.label({
-            text = if hoverOn
-              then string.format("Hover %s edge (%s) · %dms dwell%s", edgeSel, posSel, dwellMs, if autoHide then " · auto-hide" else "")
-              else "Edge hover strip disabled",
+            text = if state.settingsOpen then "" else howItOpens(prefs), -- open, it is next to the picture
             fontSize = 11,
             color = "on_surface_variant",
             flexGrow = 1,
@@ -860,96 +877,8 @@ function M.create(onRedraw: () -> ())
       }
 
       if state.settingsOpen then
-        table.insert(settingsChildren, ui.column({
-          key = "sh-cfg-body",
-          gap = 8,
-          padding = 10,
-          radius = m.itemRadius,
-          fill = "surface_container_high/0.60",
-        }, {
-          ui.row({ gap = 6 }, {
-            prefToggle("sh-p-hover", "Open on Hover", hoverOn, function()
-              common.sendServiceCmd("shelf_set_pref", { key = "hoverEnabled", value = not hoverOn })
-            end, "Show a thin screen-edge strip that opens the minimal Shelf on hover"),
-            prefToggle("sh-p-badge", "Edge Count Badge", showBadge, function()
-              common.sendServiceCmd("shelf_set_pref", { key = "showBadge", value = not showBadge })
-            end, "Show a compact count pill on the edge while items are parked"),
-          }),
-          ui.row({ gap = 6 }, {
-            prefToggle("sh-p-autohide", "Auto-Hide on Leave", autoHide, function()
-              common.sendServiceCmd("shelf_set_pref", { key = "autoHide", value = not autoHide })
-            end, "Collapse the hover Shelf card automatically when the cursor leaves"),
-            prefToggle("sh-p-clear", "Clear on Close", clearOnClose, function()
-              common.sendServiceCmd("shelf_set_pref", { key = "clearOnClose", value = not clearOnClose })
-            end, "Clear unpinned items when closing the Shelf manually"),
-          }),
-          ui.column({ gap = 4 }, {
-            ui.label({ text = "Hover strip edge", fontSize = 11, color = "on_surface_variant" }),
-            ui.segmented({
-              key = "sh-edge-seg",
-              options = EDGE_OPTIONS,
-              selectedIndex = optionIndex(EDGE_OPTIONS, edgeSel),
-              onChange = function(_idx, val)
-                common.sendServiceCmd("shelf_set_pref", { key = "edge", value = tostring(val) })
-              end,
-            }),
-          }),
-          ui.column({ gap = 4 }, {
-            ui.label({ text = "Position along edge", fontSize = 11, color = "on_surface_variant" }),
-            ui.segmented({
-              key = "sh-pos-seg",
-              options = POS_OPTIONS,
-              selectedIndex = optionIndex(POS_OPTIONS, posSel),
-              onChange = function(_idx, val)
-                common.sendServiceCmd("shelf_set_pref", { key = "position", value = tostring(val) })
-              end,
-            }),
-          }),
-          ui.row({ align = "center", gap = 8 }, {
-            ui.label({ text = "Hover delay (" .. tostring(math.floor(dwellMs)) .. "ms)", fontSize = 11, color = "on_surface_variant", width = 128 }),
-            ui.slider({
-              key = "sh-dwell-sl",
-              min = 0,
-              max = 600,
-              step = 30,
-              value = dwellMs,
-              flexGrow = 1,
-              controlSize = "sm",
-              onDragEnd = function(v)
-                common.sendServiceCmd("shelf_set_pref", { key = "dwellMs", value = math.floor((tonumber(v) or dwellMs) + 0.5) })
-              end,
-            }),
-          }),
-          ui.row({ align = "center", gap = 8 }, {
-            ui.label({ text = "Strip length (" .. tostring(math.floor(stripLen)) .. "px)", fontSize = 11, color = "on_surface_variant", width = 128 }),
-            ui.slider({
-              key = "sh-len-sl",
-              min = 60,
-              max = 600,
-              step = 20,
-              value = stripLen,
-              flexGrow = 1,
-              controlSize = "sm",
-              onDragEnd = function(v)
-                common.sendServiceCmd("shelf_set_pref", { key = "stripLength", value = math.floor((tonumber(v) or stripLen) + 0.5) })
-              end,
-            }),
-          }),
-          ui.row({ align = "center", gap = 8 }, {
-            ui.label({ text = "Strip thickness (" .. tostring(math.floor(stripThick)) .. "px)", fontSize = 11, color = "on_surface_variant", width = 128 }),
-            ui.slider({
-              key = "sh-thick-sl",
-              min = 2,
-              max = 12,
-              step = 1,
-              value = stripThick,
-              flexGrow = 1,
-              controlSize = "sm",
-              onDragEnd = function(v)
-                common.sendServiceCmd("shelf_set_pref", { key = "stripThickness", value = math.floor((tonumber(v) or stripThick) + 0.5) })
-              end,
-            }),
-          }),
+        local body = placeSettings(prefs, listW - 20, prefToggle)
+        for _, node in ipairs({
           ui.label({ text = "Sync Options", fontSize = 11, fontWeight = "semibold", color = "on_surface_variant" }),
           ui.row({ gap = 6 }, {
             prefToggle("sh-p-autosync", "Auto-Sync Changes", autoSync, function()
@@ -1002,10 +931,19 @@ function M.create(onRedraw: () -> ())
               end,
             }),
           }),
-        }))
+        }) do
+          table.insert(body, node)
+        end
+        table.insert(settingsChildren, ui.column({
+          key = "sh-cfg-body",
+          gap = 8,
+          padding = 10,
+          radius = m.itemRadius,
+          fill = "surface_container_high/0.60",
+        }, body))
       end
 
-      table.insert(sections, ui_h.card("Shelf Settings", {
+      table.insert(sections, if state.settingsOpen then settingsAt else #sections + 1, ui_h.card("Shelf Settings", {
         key = "sh-settings-card",
         glyph = "settings",
       }, settingsChildren))

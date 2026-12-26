@@ -7,9 +7,10 @@
 --   2. Full incremental usage, API cost & plan-limit aggregation
 --   3. Managing the pill-wave companion stream (multi-animation, per-agent colors,
 --      outline cut modes, needs-input & completion pulse)
---   4. Notification & connection effects on the pill, answering agent questions from it
---   5. Fan control (sys-fanctl), Keep Awake (systemd-inhibit), Auto URL Cleaner,
---      Clipboard Auto-Clear, Bluetooth-on-sleep, and Shelf persistence.
+--   4. Notification, connection & microphone/camera/recording effects on the pill, answering
+--      agent questions from it
+--   5. Fan control (sys-fanctl), Keep Awake (systemd-inhibit), Bluetooth-on-sleep,
+--      and Shelf persistence and file conversion.
 
 local common = require("./lib/common.luau")
 local S = require("./lib/settings.luau")
@@ -49,13 +50,13 @@ local previewColorMode: string? = nil
 local liveData: { [string]: any } = { count = 0, effectiveCount = 0, items = {}, updatedAt = 0, demo = false }
 local inputData: { [string]: any } = { count = 0, effectiveCount = 0, items = {}, demo = false }
 local usageData: { [string]: any }? = nil
-local activeFinish: { [string]: any }? = nil
-local pillEvent: { [string]: any }? = nil
+local message: { [string]: any }? = nil -- the one-off message in the pill, see "Messages"
 local lastPulse: { [string]: any }? = nil -- what the light shows until its fade-out is over
 local pillEventsRunning = false
-
-local lastClipboardSeen = ""
-local lastClipboardChangedMs = 0
+local captures: { any } = {} -- what `pill-tool events` sees in use: { kind, app, start }
+local shownCaptures: { [string]: boolean } = {} -- the ones the pill already shows
+local demoCaptures: { any }? = nil
+local stopping: { [string]: boolean } = {} -- recordings and shares that were asked to end
 
 local keepAwakeActive = false
 local keepAwakeUntilMs = 0
@@ -83,7 +84,9 @@ local gamingPython = "python3"
 local shelfItems: { any } = {}
 local shelfTombstones: { [string]: any } = {}
 local shelfPrefs: { [string]: any } = {
-  hoverEnabled = true,
+  openOn = "hover", -- "drag": only for a file that is dragged there; "off": only by hand
+  view = "list", -- see VIEWS in lib/shelf_view.luau
+  inPill = true, -- at the top edge, be a part of the pill
   edge = "right",
   position = "center",
   stripLength = 200,
@@ -97,6 +100,9 @@ local shelfOverlayOpen = false
 local shelfOverlayOutput = ""
 local shelfOverlayTrigger = "click"
 local shelfKeepOpen = false
+local shelfDragCfgPath: string? = nil -- config file of the running shelf-drag
+local shelfRaise = 0
+local pillShelfSeq = noctalia.nowMs() -- not 0: the shared state remembers the last one across restarts
 local shelfSyncRunning = false
 local shelfSyncRetryAtMs = 0
 local shelfSyncStatus: { [string]: any } = {
@@ -119,6 +125,7 @@ local shelfSyncStatus: { [string]: any } = {
   pendingPair = nil,
 }
 local shelfIdSeq = 0
+local shelfJobs: { [string]: string } = {} -- item id -> format it is being converted to
 local SHELF_MAX_ITEMS = 100 -- keep equal to MAX_ITEMS in scripts/shelf-sync
 local SHELF_TOMB_TTL_MS = 7 * 24 * 3600 * 1000
 
@@ -173,6 +180,8 @@ local function readCfg()
     connPill = S.get("conn_pill_enabled"),
     connNetwork = S.get("conn_pill_network"),
     connBluetooth = S.get("conn_pill_bluetooth"),
+    capturePill = S.get("capture_pill_enabled"),
+    captureIgnoreApps = splitCsv(S.get("capture_ignore_apps")),
     extraClaudeHomes = splitCsv(S.get("extra_claude_homes")),
     extraCodexHomes = splitCsv(S.get("extra_codex_homes")),
     fanEnabled = S.get("fan_control_enabled"),
@@ -180,8 +189,6 @@ local function readCfg()
     fanCritCpu = S.get("fan_crit_cpu"),
     fanCritGpu = S.get("fan_crit_gpu"),
     fanPkexec = S.get("fan_pkexec_fallback"),
-    autoCleanUrl = S.get("auto_clean_url"),
-    clipClearSec = S.get("clipboard_autoclear_seconds"),
     btSleepOff = S.get("bluetooth_sleep_off"),
   }
 end
@@ -244,17 +251,14 @@ local function writeWaveState()
   -- Waiting agents get a light that stands still, unless the user turned the light off.
   local waiting = liveData.waiting and S.get("anim_working") ~= "none"
 
-  -- One pulse, shared: an agent finishing wins over a notification or connection event. After it
-  -- ended, 0 seconds lets the light fade out in the color it had.
-  local pulse = { event = "finish", seconds = 0 }
-  if activeFinish ~= nil then
-    pulse = { event = "finish", seconds = activeFinish.seconds }
-    lastPulse = pulse
-  elseif pillEvent ~= nil then
-    pulse = { event = pillEvent.kind, seconds = pillEvent.seconds }
+  -- One pulse, for whatever message is shown. After it ended, 0 seconds lets the light fade out in
+  -- the color it had.
+  local pulse = { event = "finish", seconds = 0, colorKey = "color_finish" }
+  if message ~= nil then
+    pulse = { event = message.kind, seconds = message.seconds, colorKey = message.colorKey }
     lastPulse = pulse
   elseif lastPulse ~= nil then
-    pulse = { event = lastPulse.event, seconds = 0 }
+    pulse = { event = lastPulse.event, seconds = 0, colorKey = lastPulse.colorKey }
   end
   local effColorMode = previewColorMode or S.get("color_mode")
 
@@ -279,7 +283,7 @@ local function writeWaveState()
     layerToken(pulse.event),
     common.COLOR_MODE_INDEX[effColorMode],
     common.stripHash(cfg.colorNeedsInput),
-    common.stripHash(S.get("color_" .. pulse.event)),
+    common.stripHash(S.get(pulse.colorKey)),
     #hexParts,
     table.concat(hexParts, " "),
     tonumber(noctalia.state.get("pill_width")) or 0
@@ -318,6 +322,11 @@ local function ensureWaveCompanion()
   for _, p in ipairs(common.MESSAGE_PANELS) do
     table.insert(surfaces, { dataDir .. "/" .. p.id .. "-wave.sock", common.MESSAGE_W, p.h })
   end
+  for _, p in ipairs(common.SHELF_PANELS) do
+    if p.glow == p.id then
+      table.insert(surfaces, { dataDir .. "/" .. p.id .. "-wave.sock", common.MESSAGE_W, p.h })
+    end
+  end
   local cmd = string.format("python3 -I %q %q %q", pluginDir .. "/scripts/pill-wave.py", waveSockPath, waveStatePath)
   for _, sf in ipairs(surfaces) do
     cmd ..= string.format(" %q %d %d %d", sf[1], sf[2], sf[3], panelRadius)
@@ -333,12 +342,169 @@ local function ensureWaveCompanion()
   end)
 end
 
--- ── Agent Finish Pulse & Message ─────────────────────────────────────────────
+-- ── Messages ─────────────────────────────────────────────────────────────────
+-- A finished agent, a notification, a connection and something new in use take turns in the pill:
+-- each stays its own time, but only `min_seconds` while another one waits. One that stays until it
+-- is clicked steps aside for the others and comes back after them.
+
+local MAX_WAITING = 5
+local UPDATE_MS = 1000
+local waiting: { any } = {} -- not shown yet, the oldest first
+local kept: { any } = {} -- stepped aside, the newest last
+local quietUntilMs = 0 -- a click leaves the pill empty for a moment, and a panel the time to close
+
+local function push(list: { any }, msg: { [string]: any })
+  table.insert(list, msg)
+  if #list > MAX_WAITING then
+    table.remove(list, 1)
+  end
+end
+
+local pace = UPDATE_MS
+local function setPace()
+  local ms = if #waiting > 0 or (message ~= nil and not message.sticky) then 200 else UPDATE_MS
+  if ms ~= pace then
+    pace = ms
+    noctalia.setUpdateInterval(ms)
+  end
+end
+
+local function publishMessage()
+  local finish = if message ~= nil and message.kind == "finish" then message else nil
+  local event = if finish == nil then message else nil
+  -- The new one first, or the pill would start to show the clock in between.
+  if finish ~= nil then
+    noctalia.state.set("agent_finish", finish)
+    noctalia.state.set("pill_event", nil)
+  else
+    noctalia.state.set("pill_event", event)
+    noctalia.state.set("agent_finish", nil)
+  end
+  writeWaveState()
+  setPace()
+end
+
+local function showMessage(msg: { [string]: any }?)
+  message = msg
+  if msg ~= nil then
+    msg.startedAtMs = noctalia.nowMs()
+    msg.expiresAtMs = msg.startedAtMs + msg.seconds * 1000
+    msg.dueMs = nil
+    -- Only the first time: one that comes back has been read, so the next need not wait for it.
+    msg.turnUntilMs = msg.turnUntilMs or msg.startedAtMs + S.get("min_seconds") * 1000
+    pulseSeq += 1
+  end
+  publishMessage()
+end
+
+-- Gives the next message its turn, if it is time.
+local function nextMessage()
+  local now = noctalia.nowMs()
+  local cur = message
+  if cur == nil then
+    if now < quietUntilMs or #waiting + #kept == 0 then
+      return
+    end
+  elseif now < cur.expiresAtMs then
+    if #waiting == 0 or now < math.max(cur.turnUntilMs, cur.heldUntilMs or 0) then
+      return
+    elseif cur.sticky and (cur.id == nil or cur.id ~= waiting[1].id) then
+      push(kept, cur)
+    end
+  end
+  showMessage(table.remove(waiting, 1) or table.remove(kept))
+end
+
+-- Takes messages back before their time.
+local function dropMessages(which: ({ [string]: any }) -> boolean)
+  for _, list in ipairs({ waiting, kept }) do
+    for i = #list, 1, -1 do
+      if which(list[i]) then
+        table.remove(list, i)
+      end
+    end
+  end
+  if message ~= nil and which(message) then
+    message = nil
+    nextMessage()
+    if message == nil then
+      publishMessage()
+    end
+  end
+end
+
+-- msg: kind (as in S.EVENTS), what the pill shows, and optionally colorKey; id (a newer message with
+-- the same one replaces it); update (it does so at once, for progress); test (a preview, which
+-- `clear_previews` ends) and now (a preview that does not wait for its turn).
+local function addMessage(msg: { [string]: any })
+  eventSeq += 1
+  msg.seq = eventSeq
+  msg.seconds = messageSeconds(msg.kind)
+  msg.sticky = S.get("seconds_" .. msg.kind) == 0
+  msg.colorKey = msg.colorKey or ("color_" .. msg.kind)
+  msg.color = msg.color or S.get(msg.colorKey)
+  local cur = message
+  if msg.now then
+    if cur ~= nil and not cur.test then
+      if cur.sticky then
+        push(kept, cur)
+      else
+        table.insert(waiting, 1, cur)
+      end
+    end
+    message = nil
+    dropMessages(function(m)
+      return m.test == true
+    end)
+    showMessage(msg)
+    return
+  end
+  if msg.id ~= nil then
+    for _, list in ipairs({ waiting, kept }) do
+      for i = #list, 1, -1 do
+        if list[i].id == msg.id then
+          table.remove(list, i)
+        end
+      end
+    end
+    if msg.update and cur ~= nil and cur.id == msg.id then
+      showMessage(msg)
+      return
+    end
+  end
+  -- ponytail: when more wait, the oldest is not shown. Noctalia's own history still has it.
+  push(waiting, msg)
+  nextMessage()
+  setPace()
+end
+
+local function dismissMessage()
+  message = nil
+  quietUntilMs = noctalia.nowMs() + 400
+  publishMessage()
+end
+
+-- A message stays while the pointer is on the pill, and a moment longer, so there is time to read
+-- it. At most a minute: a pill that is gone never says that the pointer left.
+local function holdMessage(on: boolean)
+  local now = noctalia.nowMs()
+  local msg = message
+  if msg == nil or now >= msg.expiresAtMs then
+    return
+  end
+  msg.heldUntilMs = now + (if on then 60000 else 1500)
+  if not msg.sticky then
+    msg.dueMs = msg.dueMs or msg.expiresAtMs
+    msg.expiresAtMs = math.max(msg.dueMs, msg.heldUntilMs)
+    msg.seconds = (msg.expiresAtMs - msg.startedAtMs) / 1000 -- the light stays as long
+    publishMessage()
+  end
+end
+
+-- ── A finished agent ─────────────────────────────────────────────────────────
 
 local function triggerFinishPulse(info: { [string]: any })
   local cfg = readCfg()
-  local now = noctalia.nowMs()
-  pulseSeq += 1
   local who = tostring(info.who or "Agent")
   local proj = tostring(info.project or "")
   local title = tostring(info.title or "")
@@ -349,10 +515,9 @@ local function triggerFinishPulse(info: { [string]: any })
     shortMsg = string.format("%s stopped · %s", common.truncate(subject, 20), durStr)
   end
 
-  local seconds = messageSeconds("finish")
-  activeFinish = {
-    seq = pulseSeq,
-    key = tostring(info.key or ("pulse-" .. tostring(pulseSeq))),
+  addMessage({
+    kind = "finish",
+    key = tostring(info.key),
     who = who,
     project = proj,
     title = title,
@@ -362,13 +527,9 @@ local function triggerFinishPulse(info: { [string]: any })
     message = shortMsg,
     family = info.family,
     color = familyHex(cfg, info.family, who),
-    startedAtMs = now,
-    seconds = seconds,
-    sticky = S.get("seconds_finish") == 0,
-    expiresAtMs = now + seconds * 1000,
-  }
-  noctalia.state.set("agent_finish", activeFinish)
-  writeWaveState()
+    test = info.test,
+    now = info.now,
+  })
 
   if cfg.notifyOnFinish then
     local body = who .. " · " .. (if proj ~= "" then proj else (if title ~= "" then title else "task")) .. " (" .. durStr .. ")"
@@ -383,13 +544,6 @@ end
 function onAgentNotifyAction(actionId, _ctx)
   if actionId == "open" then
     common.openHub("agents")
-  end
-end
-
-local function dismissFinishPulse()
-  if activeFinish ~= nil then
-    activeFinish = nil
-    noctalia.state.set("agent_finish", nil)
   end
 end
 
@@ -433,52 +587,165 @@ local function connGlyph(kind: string, name: string): string?
   return CONN_GLYPHS[kind]
 end
 
-local function setPillEvent(ev: { [string]: any }?)
-  pillEvent = ev
-  if ev ~= nil then
-    eventSeq += 1
-    ev.seq = eventSeq
-    ev.seconds = messageSeconds(ev.kind)
-    ev.sticky = S.get("seconds_" .. ev.kind) == 0
-    ev.color = S.get("color_" .. ev.kind)
-    ev.startedAtMs = noctalia.nowMs()
-    ev.expiresAtMs = ev.startedAtMs + ev.seconds * 1000
-    if activeFinish == nil then
-      pulseSeq += 1
+local function isListed(apps: { string }, app: string): boolean
+  for _, name in ipairs(apps) do
+    if string.lower(name) == string.lower(app) then
+      return true
     end
   end
-  noctalia.state.set("pill_event", ev)
-  writeWaveState()
+  return false
 end
 
--- A message stays while the pointer is on the pill, and a moment longer, so there is time to read
--- it. At most a minute: a pill that is gone never says that the pointer left.
-local function holdMessage(on: boolean)
-  local now = noctalia.nowMs()
-  local msg = activeFinish or pillEvent
-  if msg == nil or msg.sticky or now >= msg.expiresAtMs then
+-- The list of what is in use, where the pill asks for it.
+local captureCardOpen = false
+local function placeCaptureCard()
+  local card, items = noctalia.state.get("capture_card"), noctalia.state.get("pill_capture")
+  local open = type(card) == "table" and type(items) == "table" and #items > 0
+  if type(noctalia.layer) ~= "table" or not (open or captureCardOpen) then
     return
   end
-  msg.dueMs = msg.dueMs or msg.expiresAtMs
-  msg.expiresAtMs = math.max(msg.dueMs, now + (if on then 60000 else 1500))
-  msg.seconds = (msg.expiresAtMs - msg.startedAtMs) / 1000 -- the light stays as long
-  noctalia.state.set(if msg == activeFinish then "agent_finish" else "pill_event", msg)
-  writeWaveState()
+  if not open then
+    captureCardOpen = false
+    noctalia.layer.hide("captures")
+    return
+  end
+  local apps, n = {}, 0
+  for _, item in ipairs(items) do
+    n += if apps[item.app] then 0 else 1
+    apps[item.app] = true
+  end
+  -- ponytail: takes the pill to be in the middle of the bar, the host does not say where it is
+  noctalia.layer.configure("captures", {
+    anchors = { if noctalia.getSetting("bar.default.position") == "bottom" then "bottom" else "top" },
+    margins = { top = 6, right = 0, bottom = 6, left = 0 },
+    width = common.CAPTURE_W,
+    height = 2 * common.CAPTURE_PAD + n * common.CAPTURE_TITLE_H + #items * common.CAPTURE_ROW_H,
+    exclusiveZone = 0,
+    output = if tostring(card.output or "") ~= "" then card.output else "focused",
+  })
+  if not captureCardOpen then
+    captureCardOpen = true
+    noctalia.layer.show("captures")
+  end
+end
+noctalia.state.set("capture_card", nil)
+noctalia.state.watch("capture_card", placeCaptureCard)
+noctalia.state.watch("pill_capture", placeCaptureCard)
+
+local function captureId(item: { [string]: any }): string
+  return tostring(item.kind) .. "|" .. tostring(item.app)
 end
 
--- `ev` is one line from `pill-tool events`.
-local function handlePillEvent(ev: { [string]: any })
-  local cfg = readCfg()
-  if ev.t == "notify" and cfg.notifPill then
-    local app, title, body = tostring(ev.app or ""), tostring(ev.title or ""), tostring(ev.body or "")
-    for _, skip in ipairs(cfg.notifIgnoreApps) do
-      if string.lower(skip) == string.lower(app) then
-        return
+-- One message per app. What it starts bit by bit, like its camera and then its microphone, goes into
+-- the message that is there already. `new`: captureId -> true, the others of `items` are not new.
+local function showCaptures(items: { any }, new: { [string]: boolean })
+  local told = table.clone(new)
+  for _, list in ipairs({ { message }, waiting, kept }) do
+    for _, msg in ipairs(list) do
+      for _, item in ipairs(if msg.kind == "capture" and not msg.test then msg.items else {}) do
+        told[captureId(item)] = true
       end
     end
+  end
+  local done = {}
+  for _, first in ipairs(items) do
+    if new[captureId(first)] and not done[first.app] then
+      done[first.app] = true
+      local used = {}
+      for _, item in ipairs(items) do
+        if item.app == first.app and told[captureId(item)] then
+          table.insert(used, item)
+        end
+      end
+      addMessage({ kind = "capture", id = "capture/" .. first.app, update = true, items = used, colorKey = "color_" .. used[1].kind })
+    end
+  end
+end
+
+-- The pill keeps an icon for everything in use (state `pill_capture`). Something new also gets the
+-- light and its text for a few seconds.
+local function publishCaptures()
+  local cfg = readCfg()
+  local items, new, shown = {}, {}, {}
+  for _, c in ipairs(S.CAPTURES) do
+    for _, item in ipairs(if cfg.capturePill and S.get("capture_" .. c.id) then captures else {}) do
+      if item.kind == c.id and not isListed(cfg.captureIgnoreApps, tostring(item.app)) then
+        shown[captureId(item)] = true
+        item.stopping = stopping[captureId(item)]
+        table.insert(items, item)
+        if not shownCaptures[captureId(item)] then
+          new[captureId(item)] = true
+        end
+      end
+    end
+  end
+  shownCaptures = shown
+  noctalia.state.set("pill_capture", demoCaptures or items)
+  showCaptures(items, new)
+  -- What is over before its text is, or before its turn.
+  dropMessages(function(msg)
+    if msg.kind ~= "capture" or msg.test then
+      return false
+    end
+    for _, item in ipairs(msg.items) do
+      if not shown[captureId(item)] then
+        return true
+      end
+    end
+    return false
+  end)
+end
+
+local function toolError(res: any): string
+  local msg = noctalia.string.trim(tostring(res.stdout or ""))
+  return if msg ~= "" then msg else "Something went wrong."
+end
+
+-- Ends a recording, or an app's screen share.
+local function stopCapture(item: { [string]: any })
+  local id = captureId(item)
+  if demoCaptures ~= nil or stopping[id] then
+    return
+  end
+  stopping[id] = true
+  publishCaptures()
+  noctalia.runAsync({ "python3", "-I", pillTool, "stop", tostring(item.app or "") }, function(res)
+    stopping[id] = nil
+    if res.exitCode == 0 then
+      -- `pill-tool events` notices it too, but looks for recorders only every 2 seconds.
+      for i = #captures, 1, -1 do
+        if captureId(captures[i]) == id then
+          table.remove(captures, i)
+        end
+      end
+    else
+      noctalia.notifyError("VorsShell", toolError(res))
+    end
+    publishCaptures()
+  end, 20000)
+end
+
+-- `ev` is one line from `pill-tool events`. `test` and `now`: see addMessage.
+local function handlePillEvent(ev: { [string]: any })
+  local cfg = readCfg()
+  if ev.t == "capture" then
+    captures = if type(ev.items) == "table" then ev.items else {}
+    publishCaptures()
+    return
+  end
+  if ev.t == "notify" and cfg.notifPill then
+    local app, title, body = tostring(ev.app or ""), tostring(ev.title or ""), tostring(ev.body or "")
+    if isListed(cfg.notifIgnoreApps, app) then
+      return
+    end
     local long = body ~= "" or common.len(title) > 34
-    setPillEvent({
+    local replaces = tonumber(ev.replaces) or 0
+    addMessage({
       kind = "notification",
+      id = if replaces > 0 then app .. "/" .. tostring(replaces) else nil,
+      update = true,
+      test = ev.test,
+      now = ev.now,
       glyph = "bell",
       app = if app ~= "" then app else "Notification",
       title = title,
@@ -494,8 +761,11 @@ local function handlePillEvent(ev: { [string]: any })
     if not allowed or glyph == nil then
       return
     end
-    setPillEvent({
+    addMessage({
       kind = "connection",
+      id = tostring(ev.kind) .. "/" .. name,
+      test = ev.test,
+      now = ev.now,
       glyph = glyph,
       up = ev.up == true,
       message = common.truncate(name, 24),
@@ -506,7 +776,7 @@ end
 -- A stream cannot be stopped from here, so turning the effects off only ignores its events.
 local function ensurePillEvents()
   local cfg = readCfg()
-  if pillEventsRunning or not (cfg.notifPill or cfg.connPill) then
+  if pillEventsRunning or not (cfg.notifPill or cfg.connPill or cfg.capturePill) then
     return
   end
   pillEventsRunning = true
@@ -716,11 +986,6 @@ local function pollAgentsFull()
   end, 20000)
 end
 
-local function toolError(res: any): string
-  local msg = noctalia.string.trim(tostring(res.stdout or ""))
-  return if msg ~= "" then msg else "Something went wrong."
-end
-
 local function answerAgent(session: string, requestId: string, text: string)
   if demoInputItem ~= nil and session == demoInputItem.session then
     demoInputItem = nil
@@ -866,11 +1131,6 @@ local function shelfAnchorsAndMargins(edge: string, position: string, isCard: bo
   return anchors, margins
 end
 
-local function computeShelfCardHeight(nItems: number): number
-  -- Header and paddings, then one row per item; scrolls past six.
-  return 81 + common.clamp(nItems, 1, 6) * 53
-end
-
 local function publishShelfOverlay()
   noctalia.state.set("shelf_overlay", {
     open = shelfOverlayOpen,
@@ -881,34 +1141,104 @@ local function publishShelfOverlay()
   })
 end
 
+local function stripLength(): number
+  return common.clamp(tonumber(shelfPrefs.stripLength) or 200, 60, 600)
+end
+
+local function stopShelfDrag()
+  if shelfDragCfgPath ~= nil then
+    noctalia.removeFile(shelfDragCfgPath)
+    shelfDragCfgPath = nil
+  end
+end
+
+-- Keeps scripts/shelf-drag running, which notices files dragged to the shelf's place, and tells it
+-- where that is: an invisible surface over the edge strip or the pill, and over the shelf once it is open.
+local function updateShelfDrag()
+  if shelfPrefs.openOn == "off" then
+    stopShelfDrag()
+    return
+  end
+  local cfg: { [string]: any }
+  if common.shelfInPill(shelfPrefs) then
+    local bar = (tonumber(noctalia.getSetting("bar.default.margin_edge")) or 0) + (tonumber(noctalia.getSetting("bar.default.thickness")) or 38)
+    local pill = (tonumber(noctalia.state.get("pill_width")) or 0) + 16
+    local w = math.max(common.MESSAGE_W, pill)
+    -- ponytail: takes the pill to be in the middle of the screen, the host does not say where it is.
+    -- A little further down than the bar, so that a fast drag from below is not missed.
+    cfg = { w = w, h = bar + common.SHELF_PANELS[#common.SHELF_PANELS].h, anchor = { "top" }, margin = { 0, 0, 0, 0 }, zone = -1, sensor = { (w - pill) // 2, 0, pill, bar + 6 } }
+  else
+    local edge, pos = tostring(shelfPrefs.edge or "right"), tostring(shelfPrefs.position or "center")
+    local anchor, m = shelfAnchorsAndMargins(edge, pos, true)
+    local level = edge == "top" or edge == "bottom"
+    local cardH = common.shelfCardHeight()
+    local shift = if pos == "center" then 0 else 16 -- the strip starts further in than the card
+    local len, thick = stripLength(), 12
+    local along = math.max(if level then common.SHELF_CARD_W else cardH, len + shift)
+    local across = if level then cardH else common.SHELF_CARD_W
+    local from = if pos == "center" then (along - len) // 2 elseif pos == "end" then along - len - shift else shift
+    local depth = if edge == "left" or edge == "top" then 0 else across - thick
+    cfg = {
+      w = if level then along else across,
+      h = if level then across else along,
+      anchor = anchor,
+      margin = { m.top, m.right, m.bottom, m.left },
+      zone = 0,
+      sensor = if level then { from, depth, len, thick } else { depth, from, thick, len },
+    }
+  end
+  cfg.hover = noctalia.state.get("shelf_pointer") == true
+  cfg.raise = shelfRaise
+  local json = noctalia.json.encode(cfg)
+  if json == nil then
+    return
+  end
+  if shelfDragCfgPath ~= nil then
+    noctalia.writeFile(shelfDragCfgPath, json)
+    return
+  end
+  local path = string.format("%s/shelfdrag-%d.json", dataDir, noctalia.nowMs())
+  shelfDragCfgPath = path
+  noctalia.writeFile(path, json)
+  noctalia.runAsync({
+    "/bin/sh",
+    "-c",
+    [[(python3 -I "$1" "$2" "$3" $PPID || noctalia msg plugin "$3:service" all shelf-drag failed) </dev/null >/dev/null 2>&1 &]],
+    "sh",
+    pluginDir .. "/scripts/shelf-drag",
+    path,
+    common.PLUGIN_ID,
+  }, function() end, 5000)
+end
+
 local function configureShelfStripLayer()
   if type(noctalia.layer) ~= "table" then
     return
   end
-  if shelfPrefs.hoverEnabled ~= true then
+  local badge = shelfPrefs.showBadge ~= false and #shelfItems > 0 and not shelfOverlayOpen
+  -- With nothing to show or to point at, the edge belongs to the windows.
+  if shelfPrefs.openOn == "off" or common.shelfInPill(shelfPrefs) or (shelfPrefs.openOn == "drag" and not badge) then
     noctalia.layer.hide("shelf_strip")
-    if shelfOverlayOpen then
-      shelfOverlayOpen = false
-      noctalia.layer.hide("shelf_card")
-      publishShelfOverlay()
+    if not common.shelfInPill(shelfPrefs) then
+      noctalia.state.set("shelf_pointer", false) -- a strip that is gone cannot say so
     end
+    updateShelfDrag()
     return
   end
   local edge = tostring(shelfPrefs.edge or "right")
   local pos = tostring(shelfPrefs.position or "center")
   local anchors, margins = shelfAnchorsAndMargins(edge, pos, false)
   local horiz = (edge == "top" or edge == "bottom")
-  local showBadge = (shelfPrefs.showBadge ~= false) and (#shelfItems > 0) and (not shelfOverlayOpen)
   local w: number
   local h: number
-  if showBadge then
+  if badge then
     if horiz then
       w, h = 68, 28
     else
       w, h = 28, 68
     end
   else
-    local len = common.clamp(tonumber(shelfPrefs.stripLength) or 200, 60, 600)
+    local len = stripLength()
     local thick = common.clamp(tonumber(shelfPrefs.stripThickness) or 4, 2, 12)
     if horiz then
       w, h = len, thick
@@ -926,6 +1256,7 @@ local function configureShelfStripLayer()
     output = "all",
   })
   noctalia.layer.show("shelf_strip")
+  updateShelfDrag()
 end
 
 local function configureShelfCardLayer()
@@ -935,19 +1266,26 @@ local function configureShelfCardLayer()
   local edge = tostring(shelfPrefs.edge or "right")
   local pos = tostring(shelfPrefs.position or "center")
   local anchors, margins = shelfAnchorsAndMargins(edge, pos, true)
-  local h = computeShelfCardHeight(#shelfItems)
+  local h = common.shelfCardHeight()
   noctalia.layer.configure("shelf_card", {
     anchors = anchors,
     margins = margins,
-    width = 332,
+    width = common.SHELF_CARD_W,
     height = h,
     exclusiveZone = 0,
-    keyboard = "on_demand",
+    -- Taking the keyboard ends a drag, and on hover it would take it from the window being typed in.
+    keyboard = if shelfOverlayTrigger == "click" then "on_demand" else "none",
     output = if shelfOverlayOutput ~= "" then shelfOverlayOutput else "focused",
   })
 end
 
 local function openShelfOverlay(outputName: string?, trigger: string?)
+  if common.shelfInPill(shelfPrefs) then
+    -- The bar widget has to open it, or it would not grow out of the pill.
+    pillShelfSeq += 1
+    noctalia.state.set("pill_shelf_request", { seq = pillShelfSeq, output = tostring(outputName or ""), trigger = tostring(trigger or "click") })
+    return
+  end
   if type(noctalia.layer) ~= "table" then
     return
   end
@@ -1062,8 +1400,12 @@ local function applyMergedShelf(items: { any }, tombs: { [string]: any })
 end
 
 local function closeShelfOverlay(manualClose: boolean?)
-  if not shelfOverlayOpen then
+  local pillOpen = noctalia.state.get("pill_shelf_open") == true
+  if not shelfOverlayOpen and not pillOpen then
     return
+  end
+  if pillOpen then
+    noctalia.state.set("pill_shelf_close", noctalia.nowMs())
   end
   shelfOverlayOpen = false
   shelfKeepOpen = false
@@ -1085,6 +1427,10 @@ local function loadShelfPrefs()
       for k, v in pairs(decoded) do
         shelfPrefs[k] = v
       end
+      if shelfPrefs.hoverEnabled == false then -- its name before `openOn`
+        shelfPrefs.openOn = "off"
+      end
+      shelfPrefs.hoverEnabled = nil
     end
   end
   noctalia.state.set("shelf_prefs", shelfPrefs)
@@ -1096,6 +1442,9 @@ local function saveShelfPrefs()
     noctalia.writeFile(shelfPrefsPath, encoded)
   end
   noctalia.state.set("shelf_prefs", shelfPrefs)
+  if shelfOverlayOpen and common.shelfInPill(shelfPrefs) then
+    closeShelfOverlay(false)
+  end
   configureShelfStripLayer()
   if shelfOverlayOpen then
     configureShelfCardLayer()
@@ -1185,6 +1534,62 @@ local function shelfAdd(text: string?, kind: string?)
   saveShelf(true)
 end
 
+-- Parks files; what lies in a temporary folder is copied first. `links`: web links to park too.
+local function shelfAddFiles(paths: { any }, links: { any }?)
+  local argv = { "python3", "-I", pluginDir .. "/scripts/shelf-tool", "import", shelfStoreDir }
+  for _, p in ipairs(paths) do
+    table.insert(argv, tostring(p))
+  end
+  noctalia.runAsync(argv, function(ir)
+    local imported = if ir.exitCode == 0 and ir.stdout then noctalia.json.decode(ir.stdout) else nil
+    local added, last = 0, ""
+    for _, entry in ipairs(if type(imported) == "table" then imported else {}) do
+      if type(entry) == "table" and entry.ok and type(entry.path) == "string" then
+        shelfAdd(entry.path, nil)
+        added += 1
+        last = string.match(entry.path, "([^/]+)/*$") or entry.path
+      end
+    end
+    for _, link in ipairs(links or {}) do
+      shelfAdd(link, "link")
+      added += 1
+      last = link
+    end
+    if added > 0 and (shelfOverlayOpen or noctalia.state.get("pill_shelf_open") == true) then
+      return -- it is there to see
+    elseif added > 0 then
+      noctalia.osd.show("pin", if added == 1 then ("Parked " .. common.truncate(last, 40)) else ("Parked " .. tostring(added) .. " items"))
+    else
+      noctalia.osd.show("pin", "Nothing to park", { inactive = true })
+    end
+  end, 30000)
+end
+
+-- What scripts/shelf-drag reports: "enter MONITOR", "leave", "drop <JSON list>" or "failed".
+local function shelfDrag(payload: string)
+  local what, rest = string.match(payload, "^(%a+)%s*(.*)$")
+  if what == "enter" then
+    noctalia.state.set("shelf_drag", { active = true })
+    openShelfOverlay(rest, "drag")
+  elseif what == "leave" then
+    noctalia.state.set("shelf_drag", { active = false })
+  elseif what == "drop" then
+    noctalia.state.set("shelf_drag", { active = false, dropped = true })
+    local files, links = {}, {}
+    local list = noctalia.json.decode(rest)
+    for _, v in ipairs(if type(list) == "table" then list else {}) do
+      table.insert(if string.match(tostring(v), "^https?://") then links else files, v)
+    end
+    shelfAddFiles(files, links)
+  elseif what == "failed" then
+    stopShelfDrag()
+    noctalia.state.set("shelf_drag", { active = false, failed = true })
+  end
+  if shelfOverlayOpen then
+    configureShelfCardLayer() -- room for one more while the file is there
+  end
+end
+
 local function shelfAddClipboard()
   local shelfTool = pluginDir .. "/scripts/shelf-tool"
   noctalia.runAsync({ "python3", "-I", shelfTool, "clip", shelfStoreDir }, function(res)
@@ -1192,25 +1597,7 @@ local function shelfAddClipboard()
       local d = noctalia.json.decode(res.stdout)
       if type(d) == "table" and not d.error then
         if d.kind == "files" and type(d.paths) == "table" and #d.paths > 0 then
-          local argv = { "python3", "-I", shelfTool, "import", shelfStoreDir }
-          for _, p in ipairs(d.paths) do
-            table.insert(argv, tostring(p))
-          end
-          noctalia.runAsync(argv, function(ir)
-            local imported = if ir.exitCode == 0 and ir.stdout then noctalia.json.decode(ir.stdout) else nil
-            local added = 0
-            if type(imported) == "table" then
-              for _, entry in ipairs(imported) do
-                if type(entry) == "table" and entry.ok and type(entry.path) == "string" then
-                  shelfAdd(entry.path, nil)
-                  added += 1
-                end
-              end
-            end
-            if added > 0 then
-              noctalia.osd.show("pin", string.format("Parked %d file%s to Shelf", added, if added == 1 then "" else "s"))
-            end
-          end, 10000)
+          shelfAddFiles(d.paths)
           return
         elseif d.kind == "image" and type(d.path) == "string" and d.path ~= "" then
           shelfAdd(d.path, "image")
@@ -1261,6 +1648,54 @@ local function shelfCopyItem(item: { [string]: any })
     noctalia.copyToClipboard(val, "text/plain")
     noctalia.osd.show("copy", "Copied from Shelf")
   end
+end
+
+local function setShelfJob(id: string, to: string?)
+  shelfJobs[id] = to
+  noctalia.state.set("shelf_jobs", shelfJobs)
+end
+
+-- In the background, because the host ends a command after 60 s. The answer comes through onIpc.
+local function shelfConvert(item: { [string]: any }, to: string)
+  local id = tostring(item.id)
+  if shelfJobs[id] ~= nil or table.find(common.convertFormats(item), to) == nil then
+    return
+  end
+  setShelfJob(id, to)
+  noctalia.runAsync({
+    "/bin/sh",
+    "-c",
+    [[(out=$(python3 -I "$1" convert "$2" "$3" "$4"); noctalia msg plugin "$5" all shelf-converted "$6 $out") </dev/null >/dev/null 2>&1 &]],
+    "sh",
+    pluginDir .. "/scripts/shelf-tool",
+    shelfStoreDir,
+    tostring(item.value),
+    to,
+    common.PLUGIN_ID .. ":service",
+    id,
+  }, function() end, 5000)
+end
+
+-- `payload`: the item's id and what `shelf-tool convert` printed (nothing when it was killed).
+local function shelfConverted(payload: string)
+  local id, json = string.match(payload, "^(%S+)%s*(.*)$")
+  if id == nil then
+    return
+  end
+  setShelfJob(id, nil)
+  local res = if json ~= "" then noctalia.json.decode(json) else nil
+  if type(res) == "table" and type(res.path) == "string" then
+    shelfAdd(res.path, nil)
+    noctalia.osd.show("transform", "Converted to " .. (string.match(res.path, "([^/]+)$") or res.path))
+    return
+  end
+  local name = "File"
+  for _, item in ipairs(shelfItems) do
+    if tostring(item.id) == id then
+      name = tostring(item.label)
+    end
+  end
+  noctalia.notifyError("Shelf", name .. ": " .. (if type(res) == "table" and res.error then tostring(res.error) else "The converter stopped"))
 end
 
 function onShelfNotifyAction(actionId, _ctx)
@@ -1962,9 +2397,10 @@ end
 local TRY_ACTIONS = {
   working = { "demo_working", { count = 3 } },
   input = { "demo_input", { active = true } },
-  finish = { "test_done", {} },
-  notification = { "test_notification", {} },
-  connection = { "test_connection", {} },
+  finish = { "test_done", { now = true } },
+  notification = { "test_notification", { now = true } },
+  connection = { "test_connection", { now = true } },
+  capture = { "test_capture", { now = true } },
 }
 
 local handleCommand
@@ -1984,6 +2420,8 @@ handleCommand = function(action: string, args: { [string]: any })
       duration = tonumber(args.duration) or 134,
       tokens = 428000,
       completed = true,
+      test = true,
+      now = args.now,
     })
   elseif action == "demo_working" then
     local fams = args.families
@@ -2035,25 +2473,56 @@ handleCommand = function(action: string, args: { [string]: any })
   elseif action == "agent_focus" then
     focusAgent(tostring(args.src or ""), tostring(args.project or ""))
   elseif action == "dismiss_event" then
-    setPillEvent(nil)
+    if message ~= nil and message.kind ~= "finish" then
+      dismissMessage()
+    end
+  elseif action == "open_message" then
+    -- Noctalia can only open its newest notification. That may be one that still waits here.
+    local newer = false
+    for _, msg in ipairs(waiting) do
+      newer = newer or msg.kind == "notification"
+    end
+    if not newer then
+      noctalia.runAsync({ "noctalia", "msg", "notification-invoke-latest" })
+    end
+    dismissMessage()
+  elseif action == "stop_capture" then
+    stopCapture(args)
   elseif action == "hold_message" then
     holdMessage(args.on == true)
   elseif action == "test_notification" then
     handlePillEvent({
       t = "notify",
+      test = true,
+      now = args.now,
       app = "Messages",
       title = "Alex",
       body = "Are we still on for lunch tomorrow? I booked a table for half past twelve, and the others will come a bit later.",
     })
   elseif action == "test_connection" then
-    handlePillEvent({ t = "conn", kind = "bluetooth", name = "Headphones", up = args.up ~= false })
+    handlePillEvent({ t = "conn", kind = "bluetooth", name = "Headphones", up = args.up ~= false, test = true, now = args.now })
+  elseif action == "test_capture" then
+    -- Stays until "clear_previews", as the real one does until the app stops.
+    demoCaptures = {}
+    for _, kind in ipairs(if S.CAPTURE[args.kind] ~= nil then { args.kind } else { "camera", "mic" }) do
+      table.insert(demoCaptures :: any, { kind = kind, app = if kind == "screen" then "" else "Firefox", start = noctalia.nowMs() / 1000 })
+    end
+    publishCaptures()
+    if args.quiet then
+      dropMessages(function(msg) -- only the marks
+        return msg.test == true
+      end)
+    else
+      local items = demoCaptures :: any
+      addMessage({ kind = "capture", items = items, colorKey = "color_" .. items[1].kind, test = true, now = args.now })
+    end
   elseif action == "try_event" then
     -- From the Settings tab: wait until its panel is closed, so the real pill shows the event.
     noctalia.runAsync({ "sleep", "0.8" }, function()
       local demo = TRY_ACTIONS[args.event]
       if demo ~= nil then
         handleCommand(demo[1], demo[2])
-        if args.event == "working" or args.event == "input" then
+        if args.event == "working" or args.event == "input" or args.event == "capture" then
           noctalia.runAsync({ "sleep", "8" }, function()
             handleCommand("clear_previews", {})
           end, 10000)
@@ -2089,20 +2558,18 @@ handleCommand = function(action: string, args: { [string]: any })
     demoInputItem = nil
     previewAnimWork = nil
     previewColorMode = nil
-    dismissFinishPulse()
+    if demoCaptures ~= nil then
+      demoCaptures = nil
+      publishCaptures()
+    end
+    dropMessages(function(msg)
+      return msg.test == true
+    end)
     publishLiveAndInput(cfg)
     writeWaveState()
   elseif action == "dismiss_finish" then
-    dismissFinishPulse()
-    writeWaveState()
-  elseif action == "clean_url" then
-    local clip = noctalia.clipboardText()
-    local cleaned, changed = common.cleanUrl(clip)
-    if changed then
-      noctalia.copyToClipboard(cleaned, "text/plain")
-      noctalia.osd.show("link", "Cleaned URL")
-    else
-      noctalia.osd.show("link", "URL already clean")
+    if message ~= nil and message.kind == "finish" then
+      dismissMessage()
     end
   elseif action == "keep_awake_start" then
     startKeepAwake(tonumber(args.minutes) or 0)
@@ -2152,6 +2619,13 @@ handleCommand = function(action: string, args: { [string]: any })
         break
       end
     end
+  elseif action == "shelf_convert" then
+    for _, item in ipairs(shelfItems) do
+      if item.id == args.id then
+        shelfConvert(item, tostring(args.to))
+        break
+      end
+    end
   elseif action == "shelf_toggle_pin" then
     for _, item in ipairs(shelfItems) do
       if item.id == args.id then
@@ -2178,7 +2652,7 @@ handleCommand = function(action: string, args: { [string]: any })
   elseif action == "shelf_overlay_close" then
     closeShelfOverlay(args.manual == true)
   elseif action == "shelf_overlay_toggle" then
-    if shelfOverlayOpen then
+    if shelfOverlayOpen or noctalia.state.get("pill_shelf_open") == true then
       closeShelfOverlay(true)
     else
       openShelfOverlay(args.output, "click")
@@ -2236,48 +2710,13 @@ noctalia.state.watch("service_cmd", function(cmd)
   end
 end)
 
--- ── Clipboard automation ─────────────────────────────────────────────────────
-
-local function tickClipboard(now: number)
-  local cfg = readCfg()
-  if not cfg.autoCleanUrl and cfg.clipClearSec <= 0 then
-    return
-  end
-  local clip = noctalia.clipboardText() or ""
-  if clip ~= lastClipboardSeen then
-    lastClipboardSeen = clip
-    lastClipboardChangedMs = now
-    if cfg.autoCleanUrl and clip ~= "" then
-      local cleaned, changed = common.cleanUrl(clip)
-      if changed then
-        lastClipboardSeen = cleaned
-        noctalia.copyToClipboard(cleaned, "text/plain")
-        noctalia.osd.show("link", "Cleaned URL")
-      end
-    end
-  elseif cfg.clipClearSec > 0 and clip ~= "" and lastClipboardChangedMs > 0 then
-    if now - lastClipboardChangedMs >= cfg.clipClearSec * 1000 then
-      lastClipboardSeen = ""
-      lastClipboardChangedMs = 0
-      noctalia.copyToClipboard("", "text/plain")
-      noctalia.osd.show("clipboard", "Clipboard cleared", { inactive = true })
-    end
-  end
-end
-
 -- ── Lifecycle callbacks ──────────────────────────────────────────────────────
 
 function update()
   local now = noctalia.nowMs()
   local cfg = readCfg()
 
-  if activeFinish ~= nil and now >= (activeFinish.expiresAtMs or 0) then
-    dismissFinishPulse()
-  end
-
-  if pillEvent ~= nil and now >= pillEvent.expiresAtMs then
-    setPillEvent(nil)
-  end
+  nextMessage()
 
   if keepAwakeActive and keepAwakeUntilMs > 0 and now >= keepAwakeUntilMs then
     stopKeepAwake()
@@ -2295,8 +2734,6 @@ function update()
   if not shelfSyncRunning and now >= shelfSyncRetryAtMs then
     ensureShelfSyncDaemon()
   end
-
-  tickClipboard(now)
 end
 
 local function applySettings()
@@ -2310,6 +2747,7 @@ local function applySettings()
   agentsWereEnabled = cfg.agentsEnabled
   publishGamingStatus()
   publishLiveAndInput(cfg)
+  publishCaptures()
   writeWaveState()
   ensurePillEvents()
   if cfg.fanProfileDefault ~= fanProfile and fanProfile == "auto" and cfg.fanProfileDefault ~= "auto" then
@@ -2319,7 +2757,22 @@ local function applySettings()
   end
 end
 S.onChange(applySettings)
-noctalia.state.watch("pill_width", writeWaveState)
+local shelfWasInPill = common.shelfInPill(shelfPrefs)
+noctalia.state.watch("pill_width", function()
+  writeWaveState()
+  if common.shelfInPill(shelfPrefs) ~= shelfWasInPill then -- the pill came after the service
+    shelfWasInPill = not shelfWasInPill
+    configureShelfStripLayer()
+  elseif shelfWasInPill then
+    updateShelfDrag()
+  end
+end)
+noctalia.state.watch("shelf_pointer", updateShelfDrag)
+-- The strip and the card come above shelf-drag's surface, which must get the drop.
+noctalia.state.watch("shelf_layer_up", function()
+  shelfRaise += 1
+  updateShelfDrag()
+end)
 
 function onConfigChanged()
   applySettings()
@@ -2378,6 +2831,8 @@ function onIpc(event, payload)
     handleCommand("test_notification", {})
   elseif event == "test-connection" then
     handleCommand("test_connection", { up = noctalia.string.trim(tostring(payload or "")) ~= "off" })
+  elseif event == "test-capture" then
+    handleCommand("test_capture", { kind = noctalia.string.trim(tostring(payload or "")) })
   elseif event == "preview-anim" then
     handleCommand("preview_anim", { anim = noctalia.string.trim(tostring(payload or "")) })
   elseif event == "preview-color-mode" then
@@ -2386,8 +2841,6 @@ function onIpc(event, payload)
     handleCommand("clear_previews", {})
   elseif event == "dismiss" then
     handleCommand("dismiss_finish", {})
-  elseif event == "clean-url" then
-    handleCommand("clean_url", {})
   elseif event == "keep-awake" then
     if payload == "stop" or payload == "off" then
       handleCommand("keep_awake_stop", {})
@@ -2434,6 +2887,10 @@ function onIpc(event, payload)
     else
       handleCommand("set_panel_glow", {})
     end
+  elseif event == "shelf-drag" then
+    shelfDrag(tostring(payload or ""))
+  elseif event == "shelf-converted" then
+    shelfConverted(tostring(payload or ""))
   elseif event == "shelf-toggle" then
     handleCommand("shelf_overlay_toggle", {})
   elseif event == "shelf-open" then
@@ -2459,6 +2916,7 @@ function onExit(_signal, _reason)
   gamingAwake.stop()
   stopFanHelper()
   stopGpuFans()
+  stopShelfDrag()
   if type(noctalia.layer) == "table" then
     noctalia.layer.hide("shelf_card")
     noctalia.layer.hide("shelf_strip")
@@ -2468,9 +2926,11 @@ end
 -- ── Boot ─────────────────────────────────────────────────────────────────────
 
 S.load(true)
-noctalia.setUpdateInterval(1000)
+noctalia.setUpdateInterval(UPDATE_MS)
 loadShelfPrefs()
 loadShelf()
+noctalia.state.set("shelf_jobs", shelfJobs)
+noctalia.state.set("shelf_drag", { active = false })
 publishShelfOverlay()
 configureShelfStripLayer()
 ensureShelfSyncDaemon()
@@ -2480,11 +2940,13 @@ local bootCfg = readCfg()
 agentsWereEnabled = bootCfg.agentsEnabled
 publishLiveAndInput(bootCfg)
 noctalia.state.set("pill_event", nil)
+noctalia.state.set("agent_finish", nil)
+noctalia.state.set("pill_capture", {})
 ensureWaveCompanion()
 ensurePillEvents()
 -- Configs of helpers that a crash left behind; without them those end.
 for _, name in ipairs(noctalia.listDir(dataDir) or {}) do
-  if string.match(name, "^fanctl[-.]") or string.match(name, "^gpufans%-") then
+  if string.match(name, "^fanctl[-.]") or string.match(name, "^gpufans%-") or (string.match(name, "^shelfdrag%-") and dataDir .. "/" .. name ~= shelfDragCfgPath) then
     noctalia.removeFile(dataDir .. "/" .. name)
   end
 end

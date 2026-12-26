@@ -1,16 +1,16 @@
 --!nonstrict
 -- VorsShell Shelf edge hot-strip layer (Noctalia v5 `[[layer]]`).
 --
--- Thin always-present edge trigger along the configured screen edge. Hovering
--- over the strip for `dwellMs` opens the minimal floating Shelf overlay card;
--- clicking toggles it immediately. When items are parked and `showBadge` is on,
--- renders a compact edge count pill instead of an invisible strip.
+-- Thin edge trigger along the configured screen edge. Hovering over the strip for `dwellMs` opens
+-- the floating Shelf card, unless it should only open for a dragged file (scripts/shelf-drag notices
+-- those); clicking toggles it immediately. When items are parked and `showBadge` is on, renders a
+-- compact edge count pill instead of an invisible strip.
 
 local common = require("./lib/common.luau")
 
 local items: { any } = noctalia.state.get("shelf_items") or {}
 local prefs: { [string]: any } = noctalia.state.get("shelf_prefs") or {
-  hoverEnabled = true,
+  openOn = "hover",
   edge = "right",
   stripLength = 200,
   stripThickness = 4,
@@ -53,8 +53,11 @@ local function render()
         isHovered = true
         hoverStartedMs = noctalia.nowMs()
         triggeredThisHover = false
+        noctalia.state.set("shelf_pointer", true)
         local dwell = math.max(0, tonumber(prefs.dwellMs) or 120)
-        if dwell == 0 then
+        if prefs.openOn == "drag" then
+          triggeredThisHover = true
+        elseif dwell == 0 then
           triggeredThisHover = true
           triggerOpen("hover")
         else
@@ -65,6 +68,7 @@ local function render()
     else
       if isHovered then
         isHovered = false
+        noctalia.state.set("shelf_pointer", false)
         triggeredThisHover = false
         noctalia.setUpdateInterval(1000)
         render()
@@ -119,7 +123,7 @@ local function render()
       fill = if isHovered then "primary_container/0.92" else "surface_container/0.86",
       border = if isHovered then "primary" else "outline_variant/0.65",
       borderWidth = 1,
-      tooltip = "Hover or click to open Shelf (" .. tostring(n) .. ")",
+      tooltip = "Click to open the shelf (" .. tostring(n) .. ")",
       onHover = onHoverCb,
       onClick = onClickCb,
     }, { badgeInner }))
@@ -179,3 +183,4 @@ end
 
 noctalia.setUpdateInterval(1000)
 render()
+noctalia.state.set("shelf_layer_up", noctalia.nowMs())

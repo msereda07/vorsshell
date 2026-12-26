@@ -15,7 +15,6 @@ local PAGES = {
   { id = "agents", label = "Agents" },
   { id = "hardware", label = "Hardware" },
   { id = "gaming", label = "Gaming" },
-  { id = "tools", label = "Tools" },
 }
 
 -- What starts each event's preview.
@@ -23,9 +22,10 @@ local PLAY = {
   idle = { "clear_previews" },
   working = { "demo_working", { count = 3 } },
   input = { "demo_input", { active = true } },
-  finish = { "test_done" },
-  notification = { "test_notification" },
-  connection = { "test_connection" },
+  finish = { "test_done", { now = true } },
+  notification = { "test_notification", { now = true } },
+  connection = { "test_connection", { now = true } },
+  capture = { "test_capture" },
 }
 
 M.ISLAND_H = 36
@@ -86,15 +86,15 @@ end
 
 function M.create(onRedraw: () -> ())
   local page = "pill"
-  local card, eventId = "text", "idle" -- what the island shows until `showUntil`
+  local card, eventId = "text", "idle" -- what the island shows until `showUntil`; "mark" is what is in use, with the clock
   local showUntil = 0
   local openRow: string? = nil -- the row whose details are open, as "<card>_<event>"
   local previewing = false
   local addTo: string? = nil -- lane whose "Add" list is open
   local drafts: { [string]: any } = {} -- slider values while dragging
-  local newSnippet = { name = "", text = "" }
   local peek: { [string]: any }? = nil -- what the island shows for a moment
   local onlyAgent: string? = nil -- family whose color was just changed
+  local onlyCapture: string? = nil -- the same for what is in use
   local swap = pillView.swapper()
   local full, fullMs = 0, 0 -- how far a message is open
   local moving, peeking, animating = false, false, false
@@ -135,15 +135,17 @@ function M.create(onRedraw: () -> ())
     previewing = id ~= "idle"
     if id == "working" and onlyAgent ~= nil then
       common.sendServiceCmd("demo_working", { families = { onlyAgent } })
+    elseif id == "capture" then
+      common.sendServiceCmd("test_capture", { kind = onlyCapture, now = true, quiet = card == "mark" })
     else
       common.sendServiceCmd(PLAY[id][1], PLAY[id][2])
     end
   end
 
   -- Plays an event in the island, and on the pill in the bar where that is in view.
-  local function show(inCard: string, id: string)
+  local function show(inCard: string, id: string, capture: string?)
     local now = noctalia.nowMs()
-    card, eventId, onlyAgent, peek = inCard, id, nil, nil
+    card, eventId, onlyAgent, onlyCapture, peek = inCard, id, nil, capture, nil
     local sec = if id == "idle" then 0 else S.get("seconds_" .. id)
     showUntil = now + (if sec == 0 then SHOW_MS else common.clamp(sec * 1000, 3000, 15000))
     play(id)
@@ -170,6 +172,10 @@ function M.create(onRedraw: () -> ())
       play("working")
     elseif S.EVENT[id] ~= nil and CARDS[kind] ~= nil then
       show(CARDS[kind], id)
+    elseif kind == "color" and S.CAPTURE[id] ~= nil and card ~= "mark" then
+      show("anim", "capture", id)
+    elseif S.CAPTURE[id] ~= nil then
+      show("mark", "capture", id)
     elseif key == "color_source" or key == "color_mode" or key == "panel_glow" then
       show("anim", "working")
     elseif key == "style" then
@@ -291,72 +297,10 @@ function M.create(onRedraw: () -> ())
     })
   end
 
-  -- Snippets: name and text, one row each, plus a row to add one.
-  local function mapRows(d: any): { any }
-    local map = table.clone(S.get(d.key))
-    local names = {}
-    for name in pairs(map) do
-      table.insert(names, name)
-    end
-    table.sort(names)
-    local out = { ui.label({ text = d.hint, fontSize = 11, color = "on_surface_variant", maxLines = 2 }) }
-    for _, name in ipairs(names) do
-      table.insert(out, ui.row({ key = "map-" .. name, align = "center", gap = 8 }, {
-        ui.row({ width = 90 }, { ui.label({ text = name, fontSize = 13, color = "on_surface", maxLines = 1 }) }),
-        ui.input({
-          key = "map-text-" .. name,
-          flexGrow = 1,
-          value = tostring(map[name]),
-          placeholder = "Press Enter to save",
-          controlSize = "sm",
-          onSubmit = function(v)
-            map[name] = tostring(v)
-            save(d.key, map)
-          end,
-        }),
-        ui.button({
-          key = "map-del-" .. name,
-          glyph = "trash",
-          glyphSize = 14,
-          variant = "ghost",
-          controlSize = "sm",
-          tooltip = "Delete",
-          onClick = function()
-            map[name] = nil
-            save(d.key, map)
-          end,
-        }),
-      }))
-    end
-    local function add()
-      local name = noctalia.string.trim(newSnippet.name)
-      if name ~= "" and newSnippet.text ~= "" then
-        map[name] = newSnippet.text
-        newSnippet = { name = "", text = "" }
-        save(d.key, map)
-      end
-    end
-    local count = tostring(#names) -- a new key gives empty inputs after adding
-    table.insert(out, ui.row({ key = "map-new", align = "center", gap = 8 }, {
-      ui.input({ key = "map-new-name-" .. count, width = 90, placeholder = "Name", controlSize = "sm", onChange = function(v)
-        newSnippet.name = tostring(v)
-      end }),
-      ui.input({ key = "map-new-text-" .. count, flexGrow = 1, placeholder = "Text", controlSize = "sm", onChange = function(v)
-        newSnippet.text = tostring(v)
-      end, onSubmit = add }),
-      ui.button({ key = "map-add", glyph = "plus", glyphSize = 14, variant = "secondary", controlSize = "sm", tooltip = "Add", onClick = add }),
-    }))
-    return out
-  end
-
   local function rows(defs: { any }): { any }
     local out = {}
     for _, d in ipairs(defs) do
-      if d.t == "map" then
-        for _, node in ipairs(mapRows(d)) do
-          table.insert(out, node)
-        end
-      elseif d.when == nil or S.get(d.when) then
+      if d.when == nil or S.get(d.when) then
         table.insert(out, rowOf(d.key, d.label, d.hint, control(d)))
       end
     end
@@ -517,7 +461,20 @@ function M.create(onRedraw: () -> ())
     return S.get(if d ~= nil then d.key else "color_default_agent")
   end
 
+  local function sampleCaptures(now: number): { any }
+    local used = {}
+    for _, kind in ipairs(if onlyCapture ~= nil then { onlyCapture } else { "camera", "mic" }) do
+      table.insert(used, { kind = kind, app = if kind == "screen" then "" else "Firefox", start = now / 1000 - 134 })
+    end
+    return used
+  end
+
   local function sample(eventId: string, now: number): { [string]: any }
+    if eventId == "capture" then
+      local ctx = pillView.captureContext(sampleCaptures(now))
+      ctx.seq, ctx.now = 0, now
+      return ctx
+    end
     local items = {}
     for i, agent in ipairs(common.DEMO_AGENTS) do
       local wanted = if eventId == "working" and onlyAgent ~= nil then agent.family == onlyAgent else i <= (if eventId == "working" then 3 else 1)
@@ -579,13 +536,15 @@ function M.create(onRedraw: () -> ())
   function api.island(room: number, side: number): (any, number, number)
     local now = noctalia.nowMs()
     local inCard, id = shown(now)
-    local ctx = sample(id, now)
+    local ctx = sample(if inCard == "mark" then "idle" else id, now)
     if pillView.peeking(peek, now) then
       ctx = pillView.applyPeek(ctx, peek :: any)
       ctx.now = now
     end
     local held = inCard == "hover"
     local hovered = pillView.peekHover((pointed or held) and S.get("hover"), peek, now)
+    ctx.captures = if id == "capture" and peek == nil then sampleCaptures(now) else nil
+    ctx.actions = pointed or held
     local opens = ctx.event == "notification"
       and ((hovered and S.get("hover_size") == "full") or (not held and now < showUntil and S.get("full_message")))
     -- On its way to full it keeps its usual text.
@@ -622,7 +581,7 @@ function M.create(onRedraw: () -> ())
         layer(ui.pixelStream({ key = "island-glow", path = noctalia.pluginDataDir() .. "/" .. size.id .. "-wave.sock", width = w, height = h, radius = radius, fit = "stretch", opacity = open, translateY = -above }))
       end
     end
-    layer(ui.column({ key = "island-text", width = w, height = h, gap = 0, translateY = -above, opacity = common.clamp(1 - 2 * open, 0, 1) }, swap.lanes(w, M.ISLAND_H, 0)))
+    layer(ui.column({ key = "island-text", width = w, height = h, gap = 0, translateY = -above, opacity = common.clamp(1 - 2 * open, 0, 1) }, { swap.content(w, M.ISLAND_H, 0) }))
     if open > 0 then
       layer(ui.column({ key = "island-message", width = w, height = h, gap = 0, align = "center", translateY = -above, opacity = common.clamp(2 * open - 1, 0, 1) }, { message(msg, size.h) }))
     end
@@ -769,6 +728,42 @@ function M.create(onRedraw: () -> ())
     return out
   end
 
+  local function swatch(key: string): any
+    local value = S.get(key)
+    return ui.row({ key = "set-" .. key, height = 28, align = "center", tooltip = "Color", onClick = function()
+      pickColor(key, value)
+    end }, { ui.box({ width = 34, height = 20, radius = 10, fill = value, border = "outline_variant", borderWidth = 1 }) })
+  end
+
+  -- What the pill shows for as long as something is in use.
+  local function marksCard(): any
+    local nodes = {}
+    for _, c in ipairs(S.CAPTURES) do
+      local on = card == "mark" and onlyCapture == c.id and noctalia.nowMs() < showUntil
+      local side = S.DEFS["side_" .. c.id]
+      local sides = {}
+      for _, o in ipairs(side.options) do
+        table.insert(sides, { label = o.label, value = o.id })
+      end
+      table.insert(nodes, ui.row({ key = "row-mark_" .. c.id, align = "center", gap = 6, paddingH = 8, radius = ui_h.metrics().itemRadius, fill = if on then "primary/0.10" else "#00000000" }, {
+        ui.row({ key = "show-mark_" .. c.id, flexGrow = 1, height = 34, align = "center", gap = 8, onClick = function()
+          show("mark", "capture", c.id)
+          onRedraw()
+        end }, {
+          ui.glyph({ name = c.glyph, size = 15, color = if on then "primary" else "on_surface_variant" }),
+          ui.label({ text = c.label, fontSize = 13, fontWeight = if on then "semibold" else "normal", color = "on_surface", maxLines = 1 }),
+        }),
+        swatch("color_" .. c.id),
+        control(S.DEFS["mark_" .. c.id]),
+        ui.segmented({ key = "set-side_" .. c.id, options = sides, selectedIndex = indexOf(side.options, S.get(side.key)), onChange = function(idx)
+          save(side.key, side.options[(tonumber(idx) or 0) + 1].id)
+        end }),
+      }))
+    end
+    table.insert(nodes, ui.label({ key = "marks-hint", text = "Shown for as long as it is in use. Point at the pill and click the mark of a recording or a shared screen to stop it. The camera and microphone of the same app are in that mark.", fontSize = 11, color = "on_surface_variant", maxLines = 3 }))
+    return ui_h.card("In use", { key = "card-marks", glyph = "microphone", gap = 4 }, nodes)
+  end
+
   local function animRow(e: any): any
     local color = S.DEFS["color_" .. e.id]
     local controls = { control(S.DEFS["anim_" .. e.id]), iconButton("play-" .. e.id, "player-play", "Play", function()
@@ -776,16 +771,17 @@ function M.create(onRedraw: () -> ())
       onRedraw()
     end) }
     if color ~= nil then
-      local value = S.get(color.key)
-      table.insert(controls, 1, ui.row({ key = "set-" .. color.key, height = 28, align = "center", tooltip = "Color", onClick = function()
-        pickColor(color.key, value)
-      end }, { ui.box({ width = 34, height = 20, radius = 10, fill = value, border = "outline_variant", borderWidth = 1 }) }))
+      table.insert(controls, 1, swatch(color.key))
     end
     return eventRow("anim", e, controls, function()
       local list = { S.DEFS["speed_" .. e.id], S.DEFS["strength_" .. e.id] }
       if e.id == "working" then
         table.insert(list, 1, S.DEFS.color_source)
         table.insert(list, 2, S.DEFS.color_mode)
+      elseif e.id == "capture" then
+        for i, c in ipairs(S.CAPTURES) do
+          table.insert(list, i, S.DEFS["color_" .. c.id])
+        end
       end
       return rows(list)
     end)
@@ -1007,6 +1003,7 @@ function M.create(onRedraw: () -> ())
           return textRow("text", e)
         end)),
         hoverCard(),
+        marksCard(),
         behaviorCard(),
       }
     else

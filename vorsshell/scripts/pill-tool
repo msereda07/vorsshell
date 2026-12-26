@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Helper for the center pill.
 
-  pill-tool events                          stream notification / connection events as JSON lines
+  pill-tool events                          stream notification / connection events, and what uses
+                                            the microphone, camera and screen, as JSON lines
+  pill-tool stop <app>                      end the screen recording (no app: ""), or this app's screen share
   pill-tool answer <thread> <request> <txt> answer a pending T3 Code question
   pill-tool focus <src> <project>           focus the window an agent runs in (Umbriel)
 """
+import ctypes
+import glob
 import html
 import json
 import os
@@ -45,7 +49,7 @@ def parse_notify(line):
         msg = json.loads(line)
         if msg.get("member") != "Notify":
             return None
-        app, _replaces, _icon, summary, body, _actions, hints, _timeout = msg["payload"]["data"]
+        app, replaces, _icon, summary, body, _actions, hints, _timeout = msg["payload"]["data"]
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
     if any("private-synchronous" in h for h in hints):  # volume / brightness OSDs
@@ -53,7 +57,7 @@ def parse_notify(line):
     title = clean(summary, 80)
     if not title:
         return None
-    return {"t": "notify", "app": clean(app, 40), "title": title, "body": clean(body, 2000)}
+    return {"t": "notify", "app": clean(app, 40), "title": title, "body": clean(body, 2000), "replaces": replaces}
 
 
 def parse_nmcli(out):
@@ -86,6 +90,240 @@ def snapshot(kind):
     return parse_bluetooth(r.stdout) if r.returncode == 0 else None
 
 
+# ---------- microphone, camera, screen ----------
+RECORDERS = {"gpu-screen-reco": "GPU Screen Recorder", "wf-recorder": "wf-recorder", "wl-screenrec": "wl-screenrec"}  # by /proc/<pid>/comm: 15 characters
+CAMERA_SERVERS = ("pipewire", "wireplumber")  # open cameras for others; the graph says for whom
+IN_CLOSE_WRITE, IN_CLOSE_NOWRITE, IN_OPEN, IN_CREATE, IN_DELETE = 0x8, 0x10, 0x20, 0x100, 0x200
+
+
+def program(path):
+    """/nix/store/x/bin/.zoom-wrapped -> zoom"""
+    return os.path.basename(path).removeprefix(".").removesuffix("-wrapped")
+
+
+def app_name(props):
+    """Who a stream belongs to. Some only name the library they use; then the program says more."""
+    name, binary = (str(props.get("application." + k) or "") for k in ("name", "process.binary"))
+    name = name.removesuffix(" input")
+    if not name or (binary and (name == binary or re.match(r"WEBRTC|Chromium$|ALSA plug-in|PipeWire|Lavf|gsr-", name))):
+        name = program(binary)[:1].upper() + program(binary)[1:] or name
+    return clean(name, 40) or "An app"
+
+
+def is_recorder(app):
+    return app.lower().startswith(tuple(RECORDERS))
+
+
+class Graph:
+    """PipeWire's clients, nodes and links, from the lines of `pw-dump --monitor`."""
+
+    def __init__(self):
+        self.lines, self.clients, self.nodes, self.links = [], {}, {}, {}
+
+    def feed(self, line):
+        """Returns whether a list of changes is complete and used."""
+        self.lines.append(line)
+        if line != b"]":
+            return False
+        text, self.lines = b"\n".join(self.lines), []
+        try:
+            self.update(json.loads(text))
+        except ValueError:
+            return False
+        return True
+
+    def update(self, objects):
+        for o in objects:
+            info = o.get("info")
+            if info is None:
+                for known in (self.clients, self.nodes, self.links):
+                    known.pop(o["id"], None)
+            elif o["type"].endswith(":Client"):
+                self.clients[o["id"]] = info.get("props") or {}
+            elif o["type"].endswith(":Node"):
+                self.nodes[o["id"]] = info.get("props") or {}
+            elif o["type"].endswith(":Link"):
+                self.links[o["id"]] = (info.get("output-node-id"), info.get("input-node-id"), info.get("state"))
+
+    def titles(self):
+        """{program: name} where an app says a better one: "chrome" is "Google Chrome". It says so on its
+        sound, but not on a screen it shares, and both are the same app."""
+        found = {}
+        for props in map(self.owner, self.nodes.values()):
+            key = program(str(props.get("application.process.binary") or "")).lower()
+            if key and app_name(props).lower() != key:
+                found[key] = app_name(props)
+        return found
+
+    def owner(self, node):
+        """A stream that comes through the portal does not say whose it is, only its client does."""
+        return {**self.clients.get(node.get("client.id"), {}), **node}
+
+    def streams(self):
+        """{(kind, app, node id)}. The source of a stream decides: recording what the speakers play is
+        a capture stream too, but not the microphone."""
+        found, titles = set(), self.titles()
+        for out, into, state in self.links.values():
+            src, dst = self.nodes.get(out), self.nodes.get(into)
+            # A level meter does not listen, and a filter is not the app at the end of the chain.
+            if state != "active" or not src or not dst or dst.get("stream.monitor") in (True, "true") or "node.link-group" in dst:
+                continue
+            cls, use, app = str(src.get("media.class")), dst.get("media.class"), app_name(self.owner(dst))
+            app = titles.get(app.lower(), app)
+            if use == "Stream/Input/Audio" and cls.startswith("Audio/Source"):
+                found.add(("mic", app, into))
+            elif use == "Stream/Input/Video":
+                camera = src.get("media.role") == "Camera" or src.get("device.api") in ("v4l2", "libcamera")
+                found.add(("camera" if camera else "screen", app, into))
+        return found
+
+    def users(self):
+        return {(kind, app) for kind, app, _ in self.streams()}
+
+
+def read_proc(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return ""
+    try:
+        return os.read(fd, 65536).decode("utf-8", "replace")
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+
+
+def camera_users(proc="/proc"):
+    """{("camera", app)} for the programs that have a camera open without PipeWire."""
+    # ponytail: any /dev/video* counts. A virtual camera is also open while something fills it, and on
+    # some ARM boards video decoders are there too; ask the device (VIDIOC_QUERYCAP) if that shows up.
+    found = set()
+    for pid in filter(str.isdigit, os.listdir(proc)):
+        base = os.path.join(proc, pid)
+        try:
+            fds = os.listdir(base + "/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                camera = os.readlink("%s/fd/%s" % (base, fd)).startswith("/dev/video")
+            except OSError:
+                continue
+            if camera:
+                name = program(read_proc(base + "/cmdline").split("\0")[0]) or read_proc(base + "/comm").strip()
+                if name not in CAMERA_SERVERS:
+                    found.add(("camera", clean(name[:1].upper() + name[1:], 40)))
+                break
+    return found
+
+
+def watch_cameras(fd):
+    """Lets the inotify `fd` wake us when a camera is opened, closed, plugged in or taken out."""
+    libc = ctypes.CDLL(None)
+    libc.inotify_add_watch(fd, b"/dev", IN_CREATE | IN_DELETE)
+    for path in glob.glob("/dev/video*"):
+        libc.inotify_add_watch(fd, path.encode(), IN_OPEN | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE)
+
+
+def is_recording(argv):
+    name = program(argv[0]) if argv else ""
+    if name == "gpu-screen-recorder":  # with -r it only keeps the last seconds, and usually always runs
+        return "-w" in argv and "-r" not in argv
+    return name in RECORDERS
+
+
+def recorder_pids():
+    """{pid: command line} of the screen recorders that run."""
+    found = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        if read_proc("/proc/%s/comm" % pid).lstrip(".").startswith(tuple(RECORDERS)):
+            argv = read_proc("/proc/%s/cmdline" % pid).rstrip("\0").split("\0")
+            if is_recording(argv):
+                found[int(pid)] = argv
+    return found
+
+
+def recorders(users=()):
+    """(name, when it started) of the recording that goes on, else None. `users`: the streams there are."""
+    first = None
+    for pid, argv in recorder_pids().items():
+        start = 0  # through the portal: with its stream, and until then the user still chooses a screen
+        if "portal" not in argv:
+            ticks = float((read_proc("/proc/%d/stat" % pid).rsplit(")", 1)[-1].split() + ["0"] * 20)[19])
+            up = float((read_proc("/proc/uptime").split() or ["0"])[0])
+            start = time.time() - up + ticks / os.sysconf("SC_CLK_TCK")
+        elif not any(kind == "screen" and is_recorder(app) for kind, app in users):
+            continue
+        name = next(title for key, title in RECORDERS.items() if program(argv[0]).startswith(key))
+        first = min(first or (name, start), (name, start), key=lambda r: r[1])
+    return first
+
+
+class Capture:
+    """Puts together what each source sees, and since when."""
+
+    def __init__(self, now=time.time):
+        self.now, self.seen, self.since = now, {}, {}
+        self.titles, self.recorder = {}, None  # see Graph.titles and recorders
+
+    def found(self, source, users):
+        """Returns the event to send, or None when nothing changed."""
+        self.seen[source] = users
+        cur = {(kind, self.titles.get(app.lower(), app)) for kind, app in set().union(*self.seen.values())}
+        # A recorder is no other app: through the portal it also looks like one that shares the screen,
+        # and its microphone is part of the recording. A replay buffer has streams, but does not count.
+        own = {u for u in cur if is_recorder(u[1])}
+        cur -= own
+        name, start = self.recorder or ("", 0)
+        cur |= {(kind, "") for kind, _ in own} | {("screen", "")} if name else {u for u in own if u[0] != "screen"}
+        # A new start time is another recorder: it can begin before anyone saw that the last one ended.
+        if cur == set(self.since) and not (start and abs(self.since["screen", ""] - start) >= 1):
+            return None
+        self.since = {u: self.since.get(u) or self.now() for u in cur}
+        if start:
+            self.since["screen", ""] = start
+        return {"t": "capture", "items": [dict({"kind": k, "app": a, "start": self.since[k, a]}, **({} if a else {"name": name}))
+                                          for k, a in sorted(cur)]}
+
+
+def stop_recording(wait=15):
+    pids = recorder_pids()
+    if not pids:
+        return "No recording is running."
+    try:
+        for pid in pids:
+            os.kill(pid, signal.SIGINT)  # every recorder saves its file on this
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        return "The recorder belongs to another user."
+    end = time.monotonic() + wait
+    while set(pids) & set(recorder_pids()):
+        if time.monotonic() > end:
+            return "The recorder does not stop."
+        time.sleep(0.1)
+    return None
+
+
+def stop_sharing(app):
+    # Only the app itself may close its session at the portal. Without its stream it gets no picture.
+    # Not the other end of the link: PipeWire could then give the app another source, like the camera.
+    def nodes():
+        graph = Graph()
+        try:
+            graph.update(json.loads(run(["pw-dump"]).stdout))
+        except ValueError:
+            pass
+        return {node for kind, name, node in graph.streams() if (kind, name) == ("screen", app)}
+    found = nodes()
+    if not found:
+        return app + " does not share the screen."
+    for node in found:
+        run(["pw-cli", "destroy", str(node)])
+    return app + " still shares the screen." if found & nodes() else None
+
+
 def dnd_on():
     return run(["noctalia", "msg", "notification-dnd-status"], timeout=2).stdout.strip() == "on"
 
@@ -100,28 +338,44 @@ def events():
         "notify": ["busctl", "--user", "--json=short", "monitor", "--match=" + match],
         "net": ["nmcli", "monitor"],
         "bt": ["bluetoothctl"],  # stays interactive, and keeps printing changes, while stdin is open
+        "pw": ["pw-dump", "--monitor", "--no-colors"],
     }
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    sel, procs, state = selectors.DefaultSelector(), [], {}
-    for name, argv in sources.items():
+    sel, procs, state = selectors.DefaultSelector(), {}, {}
+
+    def start(name):
         try:
-            p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            p = subprocess.Popen(sources[name], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="C"))
         except OSError:
-            continue
-        procs.append(p)
+            return
+        procs[name] = p
         sel.register(p.stdout, selectors.EVENT_READ, [name, b""])
-        if name != "notify":
+
+    for name in sources:
+        start(name)
+        if name in ("net", "bt") and name in procs:
             state[name] = snapshot(name)
-    due = {}
+    graph, capture = Graph(), Capture()
+    cameras = ctypes.CDLL(None).inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    if cameras >= 0:
+        sel.register(cameras, selectors.EVENT_READ, ["cam", b""])
+    due = {"cam": 0, "rec": 0}
     try:
         while sel.get_map():
             wait = max(0.0, min(due.values()) - time.monotonic()) if due else None
             for key, _ in sel.select(wait):
                 name, buf = key.data
                 chunk = os.read(key.fd, 65536)
+                now = time.monotonic()
+                if name == "cam":
+                    due.setdefault(name, now + 0.4)  # programs that only list the cameras are gone by then
+                    continue
                 if not chunk:
                     sel.unregister(key.fileobj)
+                    if name == "pw":  # PipeWire restarts
+                        graph = Graph()
+                        due["pw"] = now + 3
                     continue
                 *lines, key.data[1] = (buf + chunk).split(b"\n")
                 for line in lines:
@@ -129,10 +383,30 @@ def events():
                         ev = parse_notify(line)
                         if ev and not dnd_on():
                             emit(ev)
+                    elif name == "pw":
+                        if graph.feed(line):
+                            due.setdefault(name, now + 0.4)
                     elif name == "net" or b"Connected:" in line:
-                        due[name] = time.monotonic() + 0.6  # let a burst of changes settle
+                        due[name] = now + 0.6  # let a burst of changes settle
             for name in [n for n, t in due.items() if t <= time.monotonic()]:
                 del due[name]
+                if name in ("pw", "cam", "rec"):
+                    if name == "cam":
+                        watch_cameras(cameras)
+                        ev = capture.found("cam", camera_users())
+                    else:
+                        # ponytail: looks every 2 s (about 4 ms), nothing tells us when a program starts
+                        due["rec"] = time.monotonic() + 2
+                        if name == "pw" and procs[name].poll() is not None:
+                            start(name)
+                        elif "pw" in due:
+                            continue  # a recorder and its streams come and go together, so look at both then
+                        users = graph.users()
+                        capture.titles, capture.recorder = graph.titles(), recorders(users)
+                        ev = capture.found("pw", users)
+                    if ev:
+                        emit(ev)
+                    continue
                 cur = snapshot(name)
                 if cur is None:
                     continue
@@ -141,7 +415,7 @@ def events():
                         emit(ev)
                 state[name] = cur
     finally:
-        for p in procs:
+        for p in procs.values():
             p.terminate()
 
 
@@ -238,7 +512,9 @@ def focus(src, project):
 def main(argv):
     if argv[:1] == ["events"]:
         return events()
-    if argv[:1] == ["answer"] and len(argv) == 4:
+    if argv[:1] == ["stop"] and len(argv) == 2:
+        err = stop_sharing(argv[1]) if argv[1] else stop_recording()
+    elif argv[:1] == ["answer"] and len(argv) == 4:
         err = answer(*argv[1:])
     elif argv[:1] == ["focus"] and len(argv) == 3:
         err = focus(*argv[1:])

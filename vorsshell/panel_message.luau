@@ -27,10 +27,13 @@ local function reports(part: string): (any) -> ()
   end
 end
 
-local function dismiss()
-  common.sendServiceCmd("dismiss_event")
-  panel.close()
+local function finish(action: string): () -> ()
+  return function()
+    common.sendServiceCmd(action)
+    panel.close()
+  end
 end
+local dismiss, open = finish("dismiss_event"), finish("open_message")
 
 local function render()
   local ev = event :: any
@@ -39,10 +42,6 @@ local function render()
     ui.label({ key = "msg-app", text = tostring(ev.app or ""), fontSize = 11, color = "on_surface_variant", maxLines = 1 }),
     ui.label({ key = "msg-title", text = tostring(ev.title or ""), fontSize = 13, fontWeight = "semibold", color = "on_surface", maxLines = 1 }),
   }
-  local function open()
-    noctalia.runAsync({ "noctalia", "msg", "notification-invoke-latest" })
-    dismiss()
-  end
   local long = common.messageLines(ev) > size.lines
   if ev.body ~= nil and ev.body ~= "" then
     local body = ui.label({ key = "msg-body", text = tostring(ev.body), fontSize = 13, color = "on_surface", maxLines = if long then 99 else size.lines, maxWidth = innerW - 80 })

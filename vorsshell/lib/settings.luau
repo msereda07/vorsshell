@@ -22,7 +22,20 @@ S.EVENTS = {
   { id = "finish", label = "Agent is done", glyph = "circle-check" },
   { id = "notification", label = "Message", glyph = "bell" },
   { id = "connection", label = "Device connects", glyph = "plug-connected" },
+  { id = "capture", label = "Mic, camera, screen", glyph = "microphone" },
 }
+
+-- What can be in use, the most important first. Each has a switch (`capture_<id>`), a color, and a
+-- mark in the pill for as long as it is in use: how it looks (`mark_<id>`) and where (`side_<id>`).
+S.CAPTURES = {
+  { id = "screen", label = "Recording", glyph = "player-record-filled", color = "#FF453A", mark = "time", setting = "Screen recording and sharing" },
+  { id = "camera", label = "Camera", glyph = "video", color = "#30D158", mark = "icon", setting = "Camera" },
+  { id = "mic", label = "Microphone", glyph = "microphone", color = "#FF9F0A", mark = "icon", setting = "Microphone" },
+}
+S.CAPTURE = {}
+for _, c in ipairs(S.CAPTURES) do
+  S.CAPTURE[c.id] = c
+end
 
 S.ITEMS = {
   clock = { label = "Clock", glyph = "clock" },
@@ -69,6 +82,7 @@ S.EVENT_ITEMS = {
   finish = { "icon", "message", "icons", "names", "threads", "project", "elapsed", "clock", "date" },
   notification = { "icon", "message", "app", "sender", "clock", "date" },
   connection = { "icon", "message", "state", "status", "clock", "date" },
+  capture = { "icon", "message", "app", "elapsed", "clock", "date" },
 }
 table.insert(S.EVENT_ITEMS.notification, 3, "fulltext")
 for _, items in pairs(S.EVENT_ITEMS) do
@@ -134,6 +148,12 @@ S.LAYOUTS = {
     { label = "Icons", value = lanes({ "icon" }, {}, { "state" }) },
     { label = "Icons and clock", value = lanes({ "icon" }, { "clock" }, { "state" }) },
   },
+  capture = {
+    { label = "What and which app", value = lanes({ "icon", "message" }, {}, { "app" }) },
+    { label = "Only what", value = lanes({}, { "icon", "message" }, {}) },
+    { label = "What and clock", value = lanes({ "icon" }, { "message" }, { "clock" }) },
+    { label = "Icons and clock", value = lanes({ "icon" }, { "clock" }, {}) },
+  },
 }
 
 -- What the pill shows while the pointer is on it. The first one is the default.
@@ -177,6 +197,11 @@ S.HOVER_LAYOUTS = {
     { label = "Name and state", value = lanes({ "icon" }, { "message", "status" }, {}) },
     { label = "Nothing", value = lanes({}, {}, {}) },
   },
+  capture = {
+    { label = "What, app, time", value = lanes({ "icon" }, { "message", "app" }, { "elapsed" }) },
+    { label = "App and time", value = lanes({ "icon" }, { "app" }, { "elapsed" }) },
+    { label = "Nothing", value = lanes({}, {}, {}) },
+  },
 }
 
 -- ── Styles ───────────────────────────────────────────────────────────────────
@@ -197,10 +222,14 @@ S.STYLES = {
       anim_finish = "ocean_wave",
       anim_notification = "player_wave",
       anim_connection = "wiggly_outline",
+      anim_capture = "wiggly_outline",
       color_input = "#FBBC05",
       color_finish = "#34A853",
       color_notification = "#4285F4",
       color_connection = "#4285F4",
+      color_screen = "#EA4335",
+      color_camera = "#34A853",
+      color_mic = "#FBBC05",
     },
   },
   {
@@ -217,10 +246,14 @@ S.STYLES = {
       anim_finish = "wavy_line_stretch",
       anim_notification = "wavy_line_pulse",
       anim_connection = "voice_bars",
+      anim_capture = "voice_bars",
       color_input = "#FBBC05",
       color_finish = "#34A853",
       color_notification = "#4285F4",
       color_connection = "#4285F4",
+      color_screen = "#EA4335",
+      color_camera = "#34A853",
+      color_mic = "#FBBC05",
       text_working = lanes({ "icons" }, { "names" }, {}),
       seconds_working = 6,
     },
@@ -239,6 +272,7 @@ S.STYLES = {
       anim_finish = "pulse",
       anim_notification = "stretch",
       anim_connection = "stretch",
+      anim_capture = "pulse",
       color_connection = "#64D2FF",
       text_working = lanes({ "icons" }, {}, { "clock" }),
     },
@@ -257,13 +291,16 @@ S.STYLES = {
       anim_finish = "static_outline",
       anim_notification = "none",
       anim_connection = "none",
+      anim_capture = "static_outline",
       strength_working = 70,
       strength_input = 70,
       strength_finish = 70,
+      strength_capture = 70,
       text_working = lanes({ "dots" }, { "clock" }, {}),
       text_input = lanes({ "icon" }, { "clock" }, {}),
       text_finish = lanes({ "icon" }, { "project" }, {}),
       text_connection = lanes({ "icon" }, { "clock" }, { "state" }),
+      text_capture = lanes({ "icon" }, { "clock" }, {}),
       full_message = true,
     },
   },
@@ -332,6 +369,7 @@ local EVENT_DEFAULTS = {
   finish = { text = lanes({}, { "icon", "message" }, {}), anim = "pulse", seconds = 9, color = "#30D158" },
   notification = { text = lanes({}, { "icon", "message" }, {}), anim = "stretch", seconds = 6, color = "#0A84FF" },
   connection = { text = lanes({ "icon", "message" }, {}, { "state" }), anim = "pulse", seconds = 4, color = "#06B6D4" },
+  capture = { text = lanes({ "icon", "message" }, {}, { "app" }), anim = "pulse", seconds = 5 }, -- its colors are below
 }
 for id, d in pairs(EVENT_DEFAULTS) do
   def({ key = "text_" .. id, t = "lanes", look = true, default = d.text, event = id })
@@ -348,6 +386,12 @@ for id, d in pairs(EVENT_DEFAULTS) do
   if d.color ~= nil then
     def({ key = "color_" .. id, t = "color", look = true, default = d.color, label = "Color", hint = "Light and icon color" })
   end
+end
+for _, c in ipairs(S.CAPTURES) do
+  def({ key = "color_" .. c.id, t = "color", look = true, default = c.color, label = c.setting, hint = "Light and icon color" })
+  def({ key = "capture_" .. c.id, t = "bool", default = true, label = c.setting })
+  def({ key = "mark_" .. c.id, t = "select", look = true, default = c.mark, options = opts({ { "dot", "Dot" }, { "icon", "Icon" }, { "time", "Icon and time" }, { "name", "Icon and name" }, { "app", "Icon and app" }, { "none", "No mark" } }) })
+  def({ key = "side_" .. c.id, t = "select", look = true, default = "right", options = opts({ { "left", "Left" }, { "right", "Right" } }) })
 end
 
 def({ key = "open_as", t = "select", default = "tab", label = "Open as", options = {
@@ -372,12 +416,14 @@ def({ key = "hover_dots", t = "select", default = "time", options = opts({ { "ti
 def({ key = "transition", t = "select", default = "updown", label = "Transition", hint = "How one text makes room for the next", options = opts({ { "updown", "Up and down" }, { "slide", "Slide sideways" }, { "sides", "Apart to the sides" }, { "vanish", "Vanish" } }) })
 def({ key = "transition_ms", t = "int", default = 320, min = 120, max = 900, step = 20, unit = "ms", label = "Transition time" })
 
+def({ key = "min_seconds", t = "int", default = 3, min = 1, max = 15, step = 1, unit = "s", label = "When several arrive", hint = "Each one stays at least this long before the next one takes its place" })
+
 -- Chosen in the Docker tab itself.
 def({ key = "docker_view", t = "select", default = "grouped", options = opts({ { "grouped", "Grouped" }, { "list", "List" } }) })
 def({ key = "docker_sort", t = "select", default = "status", options = opts({ { "status", "Running first" }, { "name", "Name" }, { "newest", "Newest" }, { "port", "Port" }, { "image", "Image" } }) })
 
 -- Switches that turn an event off altogether: "Off" in its list of texts.
-S.EVENT_SWITCH = { notification = "notif_pill_enabled", connection = "conn_pill_enabled" }
+S.EVENT_SWITCH = { notification = "notif_pill_enabled", connection = "conn_pill_enabled", capture = "capture_pill_enabled" }
 for _, key in pairs(S.EVENT_SWITCH) do
   def({ key = key, t = "bool", default = true })
 end
@@ -385,7 +431,7 @@ end
 -- The Behavior card of the Pill page: groups of rows.
 S.BEHAVIOR = {
   { title = "Movement", rows = { DEFS.transition, DEFS.transition_ms } },
-  { title = "How long the text stays", rows = { DEFS.seconds_working, DEFS.seconds_input, DEFS.seconds_finish, DEFS.seconds_notification, DEFS.seconds_connection } },
+  { title = "How long the text stays", rows = { DEFS.seconds_working, DEFS.seconds_input, DEFS.seconds_finish, DEFS.seconds_notification, DEFS.seconds_connection, DEFS.seconds_capture, DEFS.min_seconds } },
   { title = "Size and clock", rows = { DEFS.idle_width, DEFS.max_width, DEFS.clock_format, DEFS.date_format, DEFS.panel_glow } },
   { title = "What it reacts to", rows = {
     def({ key = "finish_min_seconds", t = "int", default = 15, min = 0, max = 600, step = 5, unit = "s", label = "Shortest run to report", hint = "Agents that finish sooner do so silently" }),
@@ -393,6 +439,10 @@ S.BEHAVIOR = {
     def({ key = "notif_ignore_apps", t = "string", default = "", label = "Ignore messages from", hint = "App names, separated by commas" }),
     def({ key = "conn_pill_network", t = "bool", default = true, label = "Wi-Fi, Ethernet and VPN" }),
     def({ key = "conn_pill_bluetooth", t = "bool", default = true, label = "Bluetooth devices" }),
+    DEFS.capture_mic,
+    DEFS.capture_camera,
+    DEFS.capture_screen,
+    def({ key = "capture_ignore_apps", t = "string", default = "", label = "Ignore use by", hint = "Apps whose microphone, camera or screen use is not shown, separated by commas" }),
   } },
 }
 
@@ -435,6 +485,9 @@ S.PAGES = {
       def({ key = "gpu_control_enabled", t = "bool", default = true, label = "GPU tuning and lighting", hint = "NVIDIA tuning and OpenRGB" }),
       def({ key = "ddc_control_enabled", t = "bool", default = true, label = "Monitor controls", hint = "Brightness, contrast and input of external monitors (DDC/CI)" }),
     } },
+    { title = "Bluetooth", glyph = "bluetooth", rows = {
+      def({ key = "bluetooth_sleep_off", t = "bool", default = false, label = "Bluetooth off during sleep", hint = "Turned on again on wake-up" }),
+    } },
   },
   gaming = {
     { title = "While Gaming Mode is on", glyph = "device-gamepad-2", rows = {
@@ -454,17 +507,6 @@ S.PAGES = {
       def({ key = "gaming_close_apps", t = "string", default = "", label = "Close apps", hint = "App ids, separated by commas. Not restarted afterwards." }),
       def({ key = "gaming_on_enable_cmd", t = "string", default = "", label = "Command at start" }),
       def({ key = "gaming_on_disable_cmd", t = "string", default = "", label = "Command at end" }),
-    } },
-  },
-  tools = {
-    { title = "Clipboard and downloads", glyph = "clipboard", rows = {
-      def({ key = "auto_clean_url", t = "bool", default = false, label = "Clean copied links", hint = "Remove tracking parameters from links as you copy them" }),
-      def({ key = "clipboard_autoclear_seconds", t = "int", default = 0, min = 0, max = 600, step = 10, unit = "s", zero = "Never", label = "Clear the clipboard after" }),
-      def({ key = "downloads_retention_days", t = "int", default = 30, min = 1, max = 365, step = 1, unit = "days", label = "Old downloads after", hint = "The Cleaner lists chat downloads older than this" }),
-      def({ key = "bluetooth_sleep_off", t = "bool", default = false, label = "Bluetooth off during sleep", hint = "Turned on again on wake-up" }),
-    } },
-    { title = "Snippets", glyph = "scissors", rows = {
-      def({ key = "snippets_list", t = "map", default = { date = "{date}", now = "{datetime}", shrug = "¯\\_(ツ)_/¯" }, label = "Snippets", hint = "{date}, {time}, {datetime} and {clipboard} are filled in" }),
     } },
   },
 }

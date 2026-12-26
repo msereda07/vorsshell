@@ -83,6 +83,53 @@ local function since(item: { [string]: any }, event: string): number
   return tonumber(if event == "input" then (item.createdAt or item.last or item.start) else item.start) or 0
 end
 
+-- What is in use, in words. An app that records may also just share the screen.
+local function captureText(item: { [string]: any }): string
+  return if item.kind == "screen" and item.app ~= "" then "Screen shared" else S.CAPTURE[item.kind].label
+end
+
+-- What the pill says about `items` = { { kind, app, start } } in use, ordered as S.CAPTURES.
+function V.captureContext(items: { any }): { [string]: any }
+  local first = S.CAPTURE[items[1].kind]
+  return {
+    event = "capture", items = items, count = #items, glyph = first.glyph, color = S.get("color_" .. first.id),
+    message = list(items, captureText, #S.CAPTURES),
+    app = list(items, function(item)
+      return item.app
+    end, 1),
+  }
+end
+
+local function markKey(item: { [string]: any }): string
+  return "mark-" .. item.kind .. (if item.kind == "screen" then "-" .. item.app else "")
+end
+
+-- What is in use, app by app: { { name, items, mark (key of the mark that stops it), stopping } }.
+function V.captureGroups(captures: { any }): { any }
+  local groups, byApp = {}, {}
+  for _, item in ipairs(captures) do
+    local group = byApp[item.app]
+    if group == nil then
+      group = { name = item.name or (if item.app ~= "" then item.app else S.CAPTURE[item.kind].label), items = {} }
+      byApp[item.app] = group
+      table.insert(groups, group)
+    end
+    table.insert(group.items, 1, item) -- the microphone first
+    if item.kind == "screen" then
+      group.mark, group.stopping = markKey(item), item.stopping
+    end
+  end
+  return groups
+end
+
+local function stopwatch(sec: number): string
+  local s = math.max(0, math.floor(sec))
+  local text = string.format("%d:%02d", math.floor(s / 60) % 60, s % 60)
+  return if s >= 3600 then string.format("%d:%s", math.floor(s / 3600), if #text < 5 then "0" .. text else text) else text
+end
+
+V.stopwatch = stopwatch
+
 local function elapsed(ctx: { [string]: any }): string
   if ctx.duration ~= nil then
     return common.formatDuration(ctx.duration)
@@ -239,6 +286,18 @@ local function pieces(id: string, ctx: { [string]: any }): { any }
   elseif id == "gaming" then
     return if ctx.gaming then { glyph("pill-gaming", "device-gamepad-2", "primary") } else {}
   elseif id == "icon" then
+    if ctx.event == "capture" then
+      -- What has a mark has its icon there. On the light all are white, as `ctx.iconColor` is.
+      local lit = ctx.seq ~= nil and S.get("anim_capture") ~= "none"
+      local out, seen = {}, {}
+      for _, item in ipairs(ctx.items) do
+        if S.get("mark_" .. item.kind) == "none" and not seen[item.kind] then
+          seen[item.kind] = true
+          table.insert(out, glyph("pill-capture-" .. item.kind, S.CAPTURE[item.kind].glyph, if lit then ctx.textColor else S.get("color_" .. item.kind)))
+        end
+      end
+      return out
+    end
     return { glyph("pill-icon", ctx.glyph, ctx.iconColor) }
   elseif id == "state" then
     return { glyph("pill-state", if ctx.up == false then "plug-connected-x" else "plug-connected", if ctx.up == false then "error" else ctx.iconColor) }
@@ -321,7 +380,22 @@ local function pieces(id: string, ctx: { [string]: any }): { any }
   elseif id == "status" then
     return { text(statusText(ctx)) }
   elseif id == "elapsed" then
+    for _, item in ipairs(ctx.items) do
+      if ctx.event == "capture" and S.get("mark_" .. item.kind) == "time" then
+        return {} -- its mark shows it
+      end
+    end
     return { text(elapsed(ctx), 8, "medium") }
+  elseif id == "shelf" then
+    -- Not a part to choose: the shelf puts it there itself when it lives in the pill.
+    local shelf = ctx.shelf
+    local value = tostring(shelf.count)
+    return { { w = 8 + 17 * size + #value * 7.8 * size + 2, node = function(_, dx: number)
+      return ui.row({ key = "pill-shelf", height = 22, paddingH = 4, radius = 11, align = "center", gap = 3, translateX = dx, fill = if shelf.over then "on_surface/0.14" else nil, onClick = shelf.onClick, onHover = shelf.onHover }, {
+        ui.glyph({ name = "box", size = 14 * size, color = ctx.textColor }),
+        ui.label({ key = "value", text = value, fontSize = 13 * size, fontWeight = "medium", color = ctx.textColor, shadow = ctx.shadow, maxLines = 1 }),
+      })
+    end } }
   end
   return {}
 end
@@ -355,6 +429,90 @@ local function side(i: number, n: number): number
   return math.sign(i - (n + 1) / 2)
 end
 
+-- ── Marks ────────────────────────────────────────────────────────────────────
+
+local MARK_EDGE = 4 -- free above, below and next to a mark
+local MARK_PAD = 7
+
+-- The marks at one side of the pill, for what is in use. They stay while the texts change. What a
+-- click can end is a button: it gets a small pill of its own while the pointer is on the pill. The
+-- camera and microphone of an app that records or shares are in its mark.
+-- ctx: captures, actions (the pointer is there), pointed (key of the mark it is on), onMark(key,
+-- entered) and onStop(item), both only where a click does something.
+local function marksAt(where: string, ctx: { [string]: any }): { [string]: any }
+  local nodes, seen, width = {}, {}, 0
+  local captures = ctx.captures or {}
+  local owners = {}
+  for _, item in ipairs(captures) do
+    if item.kind == "screen" and S.get("mark_screen") ~= "none" then
+      owners[item.app] = true
+    end
+  end
+  for _, item in ipairs(captures) do
+    local how = S.get("mark_" .. item.kind)
+    local button = item.kind == "screen" -- each recording and each share is one, a microphone is a microphone
+    local key = markKey(item)
+    if how ~= "none" and S.get("side_" .. item.kind) == where and not seen[key] and (button or not owners[item.app]) then
+      seen[key] = true
+      local color = S.get("color_" .. item.kind)
+      local shared = button and item.app ~= ""
+      local armed = button and ctx.actions == true and not item.stopping
+      local words = if how == "time" then stopwatch(ctx.now / 1000 - item.start)
+        elseif how == "name" then captureText(item)
+        elseif how == "app" then common.truncate(if item.app ~= "" then item.app else S.CAPTURE[item.kind].label, 16)
+        else ""
+      local size = if how == "dot" then 9 else 15
+      local parts = { ui.glyph({
+        key = "icon",
+        name = if armed then "player-stop-filled" elseif how == "dot" then "circle-filled" elseif shared then "screen-share" else S.CAPTURE[item.kind].glyph,
+        size = size,
+        color = color,
+      }) }
+      local w = size + 1 + 2 * MARK_PAD
+      if words ~= "" then
+        table.insert(parts, ui.label({ key = "text", text = words, fontSize = 13, fontWeight = "medium", color = ctx.textColor, shadow = ctx.shadow, maxLines = 1 }))
+        w += 5 + common.len(words) * (if how == "time" then 8 else 7.6) + 2
+      end
+      for _, other in ipairs(if button then captures else {}) do
+        local look = S.get("mark_" .. other.kind)
+        if other.kind ~= "screen" and other.app == item.app and look ~= "none" then
+          local otherSize = if look == "dot" then 9 else 15
+          table.insert(parts, ui.glyph({
+            key = other.kind,
+            name = if look == "dot" then "circle-filled" else S.CAPTURE[other.kind].glyph,
+            size = otherSize,
+            color = S.get("color_" .. other.kind),
+          }))
+          w += 5 + otherSize + 1
+        end
+      end
+      width += w
+      table.insert(nodes, function(h: number): any
+        return ui.row({
+          key = key,
+          height = h - 2 * MARK_EDGE,
+          radius = h / 2 - MARK_EDGE,
+          paddingH = MARK_PAD,
+          gap = 5,
+          align = "center",
+          fill = color .. (if not armed then "00" elseif ctx.pointed == key then "80" else "2E"),
+          border = color .. (if armed then "B3" else "00"),
+          borderWidth = 1,
+          opacity = if item.stopping then 0.4 else 1,
+          onHover = if button and ctx.onMark ~= nil then function(entered)
+            ctx.onMark(key, tostring(entered) == "true")
+          end else nil,
+          onClick = if button and ctx.onStop ~= nil then function()
+            ctx.onStop(item)
+          end else nil,
+        }, parts)
+      end)
+    end
+  end
+  -- The texts keep a distance to their edge, so a mark may come closer.
+  return { nodes = nodes, width = if #nodes > 0 then width + MARK_EDGE + 2 * (#nodes - 1) - (PAD - MARK_PAD) else 0, drawn = width + MARK_EDGE + 2 * math.max(0, #nodes - 1) }
+end
+
 -- ── Views ────────────────────────────────────────────────────────────────────
 
 -- A view is one text the pill can show: { key (another key: another text), level (1: the hover
@@ -365,10 +523,16 @@ end
 -- (the other text's `dotsAt`), at (0 = still the other text, 1 = fully here), slot }.
 
 -- ctx: event, seq, count, items (agents), glyph, color, message, title, body, app, up, duration,
--- lyric, gaming, now, and from a peek: layout, idleWidth, maxWidth, stretch (as wide as allowed).
+-- lyric, gaming, now, room (what the marks take from the pill's width), shelf ({ count, over, onClick,
+-- onHover } when it is a part of the pill), and from a peek: layout, idleWidth, maxWidth, stretch (as
+-- wide as allowed).
 local function laneView(ctx: { [string]: any }, layout: { [string]: { string } }): { [string]: any }
   local fmt = S.get("clock_format")
   ctx.clock = noctalia.formatTime(if fmt == "" then (noctalia.timeFormat() or "{:%H:%M}") else fmt)
+  if ctx.shelf ~= nil then
+    layout = { left = layout.left, center = layout.center, right = table.clone(layout.right) }
+    table.insert(layout.right, "shelf")
+  end
   local key = ctx.event .. tostring(ctx.seq or "") .. tostring(ctx.lyric or "") .. "/" .. S.laneText(layout)
   local pad = PAD
   if ctx.small then
@@ -417,8 +581,8 @@ local function laneView(ctx: { [string]: any }, layout: { [string]: { string } }
     return inner + 2 * pad
   end
 
-  local narrowest = ctx.idleWidth or S.get("idle_width")
-  local widest = math.max(ctx.maxWidth or S.get("max_width"), narrowest)
+  local narrowest = math.max(0, (ctx.idleWidth or S.get("idle_width")) - ctx.room)
+  local widest = math.max((ctx.maxWidth or S.get("max_width")) - ctx.room, narrowest)
   if ctx.small then
     -- Nothing may grow here, so what does not fit is left out, from the end.
     local row = built.center
@@ -507,7 +671,7 @@ local function spreadView(ctx: { [string]: any }, what: string, base: number, fi
   local both = what == "project_time"
   local lead = DOT + 4 -- from the dot to its project
   local narrow = if both then (if fit then 44 else 60) elseif fit then 26 else 44
-  local widest = if fit then base else math.max(S.get("max_width"), base)
+  local widest = if fit then base else math.max(S.get("max_width") - ctx.room, base)
   local room = math.floor(common.clamp((widest - 2 * edge) / narrow, 2, 8))
   -- The last column says how many more there are.
   local shown = if #ctx.items > room then room - 1 else #ctx.items
@@ -599,15 +763,7 @@ local function spreadView(ctx: { [string]: any }, what: string, base: number, fi
   }
 end
 
--- The text for `ctx`, or its hover text.
-function V.view(ctx: { [string]: any }, hovered: boolean): { [string]: any }
-  local light = ctx.event ~= "idle"
-  local dark = noctalia.isDarkMode()
-  ctx.shadow = light and dark
-  ctx.textColor = if light and dark then "#F8FAFC" else "on_surface"
-  -- On the light an icon in the light's own color would be hard to see.
-  ctx.iconColor = if light and S.get("anim_" .. ctx.event) ~= "none" then ctx.textColor else ctx.color
-
+local function textView(ctx: { [string]: any }, hovered: boolean): { [string]: any }
   local lanes = ctx.layout or (if ctx.lyric ~= nil then { left = {}, center = { "lyric" }, right = {} } else S.get("text_" .. ctx.event))
   local normal = laneView(ctx, lanes)
   if not hovered or not S.get("hover") then
@@ -624,9 +780,9 @@ function V.view(ctx: { [string]: any }, hovered: boolean): { [string]: any }
   end
   local over = table.clone(ctx)
   -- Never narrower than before, or the pill would slip away from under the pointer.
-  over.idleWidth, over.stretch = normal.width, nil
+  over.idleWidth, over.stretch = normal.width + ctx.room, nil
   if fit then
-    over.maxWidth, over.small = normal.width, true
+    over.maxWidth, over.small = over.idleWidth, true
   end
   local view = laneView(over, more)
   view.key = "hover/" .. view.key
@@ -634,17 +790,48 @@ function V.view(ctx: { [string]: any }, hovered: boolean): { [string]: any }
   return if view.empty then normal else view
 end
 
+-- The text for `ctx`, or its hover text, together with the marks of what is in use.
+function V.view(ctx: { [string]: any }, hovered: boolean): { [string]: any }
+  local light = ctx.event ~= "idle"
+  local dark = noctalia.isDarkMode()
+  ctx.shadow = light and dark
+  ctx.textColor = if light and dark then "#F8FAFC" else "on_surface"
+  -- On the light an icon in the light's own color would be hard to see.
+  ctx.iconColor = if light and S.get("anim_" .. ctx.event) ~= "none" then ctx.textColor else ctx.color
+  local marks = { left = marksAt("left", ctx), right = marksAt("right", ctx) }
+  ctx.room = marks.left.width + marks.right.width
+  local view = textView(ctx, hovered)
+  view.marks = marks
+  return view
+end
+
 -- ── Swapping texts ───────────────────────────────────────────────────────────
 
+-- A critically damped spring: starts and stops softly, also when the target changes. Returns
+-- whether it still moves.
+local function spring(s: { [string]: number }, target: number, ms: number): boolean
+  local w = 6.6 / S.get("transition_ms")
+  local off = s.at - target
+  local push = (s.speed + w * off) * ms
+  local fade = math.exp(-w * ms)
+  s.at, s.speed = target + (off + push) * fade, (s.speed - w * push) * fade
+  if math.abs(s.at - target) < 0.5 and math.abs(s.speed) < 0.02 then
+    s.at, s.speed = target, 0
+  end
+  return s.at ~= target
+end
+
 -- Shows one view at a time and moves from one to the next the way the user chose, together with
--- the pill's width.
+-- the pill's width. The marks stay where they are meanwhile.
 function V.swapper()
   local cur: { [string]: any }? = nil
   local old: { [string]: any }? = nil -- on its way out
   local t = 1 -- of the way to `cur`
   local dir = 1 -- the hover text comes from below and goes back down
-  local width, speed = 0, 0
-  local lastMs, moving = 0, false
+  local size = { at = 0, speed = 0 } -- the width of the text
+  local sides = { left = { at = 0, speed = 0 }, right = { at = 0, speed = 0 } } -- and of the marks
+  local marks: { [string]: any } = {}
+  local target, lastMs, moving = 0, 0, false
   local api = {}
 
   -- Returns whether there is more to come, so that the caller draws again soon.
@@ -652,10 +839,19 @@ function V.swapper()
     local ms = if moving then common.clamp(now - lastMs, 0, 50) else 0
     lastMs = now
     local still = noctalia.getSetting("shell.animation.enabled") == false
+    local wants = view.marks
+    for where in pairs(sides) do
+      if marks[where] == nil or wants[where].width > 0 then
+        marks[where] = wants[where] -- else the old ones, until they are gone
+      end
+    end
     if cur == nil or still then
       view.slot = ""
       cur, old, t = view, nil, 1
-      width, speed, moving = view.width, 0, false
+      size, moving = { at = view.width, speed = 0 }, false
+      for where, s in pairs(sides) do
+        s.at, s.speed = wants[where].width, 0
+      end
       return false
     end
 
@@ -678,29 +874,24 @@ function V.swapper()
       old = nil
     end
 
-    -- A critically damped spring: starts and stops softly, also when the target changes.
-    local target = (cur :: any).width
-    local w = 6.6 / time
-    local off = width - target
-    local push = (speed + w * off) * ms
-    local fade = math.exp(-w * ms)
-    width, speed = target + (off + push) * fade, (speed - w * push) * fade
-    if math.abs(width - target) < 0.5 and math.abs(speed) < 0.02 then
-      width, speed = target, 0
+    local grows = spring(size, (cur :: any).width, ms)
+    for where, s in pairs(sides) do
+      grows = spring(s, wants[where].width, ms) or grows
     end
-    moving = old ~= nil or width ~= target or view.key ~= (cur :: any).key
+    target = (cur :: any).width + wants.left.width + wants.right.width
+    moving = old ~= nil or grows or view.key ~= (cur :: any).key
     return moving
   end
 
   function api.width(): number
-    return math.floor(width + 0.5)
+    return math.floor(size.at + sides.left.at + sides.right.at + 0.5)
   end
 
   function api.target(): number
-    return (cur :: any).width
+    return target
   end
 
-  function api.lanes(w: number, h: number, above: number): { any }
+  local function textLanes(w: number, h: number): { any }
     local s = t * t * (3 - 2 * t)
     local kind = S.get("transition")
     local function lanes(view: any, other: any, rest: number, sign: number, over: number): { any }
@@ -719,11 +910,40 @@ function V.swapper()
       end
       return view.build(w, h, over, m)
     end
-    local out = if old ~= nil then lanes(old, cur, s, -dir, above) else {}
-    for _, lane in ipairs(lanes(cur, old, 1 - s, dir, above + #out * h)) do
+    local out = if old ~= nil then lanes(old, cur, s, -dir, 0) else {}
+    for _, lane in ipairs(lanes(cur, old, 1 - s, dir, #out * h)) do
       table.insert(out, lane)
     end
     return out
+  end
+
+  -- Everything over the light, for a pill of this size, as one node that starts `above` pixels too
+  -- low. It is as big as the pill, because the light under it would keep the pointer to itself.
+  function api.content(w: number, h: number, above: number): any
+    local left, right = sides.left.at, sides.right.at
+    local inner = math.max(0, w - left - right)
+    local nodes = { ui.column({ key = "pill-text", width = inner, height = h, gap = 0, translateX = left }, textLanes(inner, h)) }
+    for _, where in ipairs({ "left", "right" }) do
+      local m, at = marks[where], sides[where].at
+      if m ~= nil and #m.nodes > 0 and at > 0.5 then
+        local row = {}
+        for _, build in ipairs(m.nodes) do
+          table.insert(row, build(h))
+        end
+        table.insert(nodes, ui.row({
+          key = "marks-" .. where,
+          width = m.drawn,
+          height = h,
+          gap = 2,
+          align = "center",
+          justify = if where == "left" then "end" else "start",
+          translateX = if where == "left" then 0 else w - m.drawn,
+          translateY = -#nodes * h,
+          opacity = common.clamp(at / math.max(1, m.width), 0, 1),
+        }, row))
+      end
+    end
+    return ui.column({ key = "pill-content", width = w, height = h, gap = 0, align = "start", translateY = -above }, nodes)
   end
 
   return api
