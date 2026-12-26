@@ -122,10 +122,12 @@ After every change to the plugin, load it into the user's running Noctalia so th
 `~/.local/share/noctalia/plugins/vorsshell` is a symlink to the `vorsshell/` folder Noctalia loads (it overrides git sources). It normally points at the main checkout, so edits in a worktree do not show until you switch it:
 
 ```sh
-ln -sfn "$(git rev-parse --show-toplevel)/vorsshell" ~/.local/share/noctalia/plugins/vorsshell
+git fetch -q origin; git merge-base --is-ancestor origin/main HEAD || { echo "STOP: behind origin/main, merge it first"; false; } &&
+ln -sfn "$(git rev-parse --show-toplevel)/vorsshell" ~/.local/share/noctalia/plugins/vorsshell &&
 noctalia msg plugins disable msereda07/vorsshell && sleep 1 && noctalia msg plugins enable msereda07/vorsshell
 ```
 
+- Never skip the first line. A folder that is behind `origin/main` puts fixed bugs back on the user's screen: phantom agents named after T3 worktrees (`t3-2827ef40-...`) came back this way. It also holds for the main checkout, which is often behind: `git pull --ff-only` there first.
 - The disable/enable is needed after a switch (file watchers stay on the old folder) and after edits in `scripts/`. It stops fan control, Gaming Mode's lock and Keep Awake, so check that none is in use first.
 - Once the link points at your folder, `.luau` edits hot-reload. For `plugin.toml` run `noctalia msg config-reload`.
 - Lint and run the tests first. Then check `~/.cache/noctalia/noctalia.log` for new errors, and tell the user what to look at and how to trigger it (see the IPC tests above).
