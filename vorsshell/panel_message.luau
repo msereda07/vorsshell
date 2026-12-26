@@ -82,8 +82,9 @@ local function render()
       }),
     }))
   end
-  -- The panel's edge. Above the light, which would keep the pointer to itself.
-  table.insert(layers, ui.box({ key = "msg-edge", width = W, height = size.h, translateX = -PAD, translateY = -PAD - #layers * size.h, onHover = reports("edge") }))
+  -- The panel's edge. Above the light, which would keep the pointer to itself. It takes clicks too:
+  -- while the panel still grows, the pointer is only on this.
+  table.insert(layers, ui.box({ key = "msg-edge", width = W, height = size.h, translateX = -PAD, translateY = -PAD - #layers * size.h, onHover = reports("edge"), onClick = open }))
   table.insert(layers, ui.column({ key = "msg-lift", width = innerW, height = innerH, translateY = -#layers * size.h, gap = 0 }, { content }))
   if long then
     -- Over the scroll bar, which keeps the pointer to itself too.

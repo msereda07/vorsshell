@@ -332,6 +332,8 @@ noctalia.state.set("pill_event", ev("second")); assert(text("second") and closed
 -- the pointer: on any part of it, until it is on none
 assert(S.pill_message_open); key("msg-edge").props.onHover("true"); assert(S.pill_message_pointer and key("msg-edge").props.width == 380); key("msg-content").props.onHover("true"); key("msg-edge").props.onHover("false"); assert(S.pill_message_pointer, "only moved on"); key("msg-content").props.onHover("false"); assert(S.pill_message_pointer == false)
 assert(not key("msg-scroll")); noctalia.state.set("pill_event", ev(string.rep("hello ", 90))); assert(key("msg-scroll") and key("msg-body").props.maxLines > 20, "all of it can be read"); assert(key("msg-text").props.onHover and key("msg-bar").props.onHover and key("msg-root").props.align == "start", "a scroll area reports no pointer by itself"); put("panel_glow", false); noctalia.state.set("pill_event", ev("no glow")); assert(key("msg-edge") and not key("msg-glow-stream"))
+-- until the panel is fully out, the pointer is on the edge layer only
+key("msg-edge").props.onClick(); assert(ran("notification-invoke-latest") and closed == 1, "a quick click"); RUNS = {}; closed = 0
 key("msg-content").props.onClick(); assert(ran("notification-invoke-latest") and S.service_cmd.action == "dismiss_event" and closed == 1)
 NOW += 6000; update(); assert(closed == 2, "closes itself")
 noctalia.state.set("pill_message_close", 1); assert(closed == 3); onClose(); assert(S.pill_message_open == false and S.pill_message_pointer == false); noctalia.state.set("pill_message_close", 2); assert(closed == 3)
