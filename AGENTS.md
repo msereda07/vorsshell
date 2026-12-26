@@ -8,7 +8,7 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - `vorsshell/service.luau` — background service: live/needs-input/full agent polling, `pill-wave.py` stream companion, `sys-fanctl`, keep-awake, clipboard/URL automation, bluetooth-on-sleep, shelf persistence & merge, `shelf-sync` daemon, pill events (`pill-tool events` → state `pill_event`), agent answers.
 - `vorsshell/island.luau` — main center pill bar widget: `ui.pixelStream` light + the text lanes from `lib/pill_view.luau`.
 - `vorsshell/panel_hub.luau` — unified Control Center embedded tab (`context = "embedded"`) & standalone hub with a second thin vertical pill rail (Agents, Hardware, Shelf, every tool as its own item in a list that scrolls, then the Settings gear). Entries `hub` (out of the pill) and `float` (middle of the screen).
-- `vorsshell/panel_message.luau` — full text of a notification, grown out of the pill ("Expanded": `full_message` when it arrives, `full_hover` on hover). Entries `message_s/m/l`, one per height, because the host needs a fixed panel size.
+- `vorsshell/panel_message.luau` — full text of a notification, grown out of the pill ("Expanded": `full_message` when it arrives, `hover_size = "full"` on hover). Entries `message_s/m/l`, one per height, because the host needs a fixed panel size.
 - `vorsshell/panel_menu.luau` — optional quick popup on pill click while an agent is working/waiting/done (`agent_popup_enabled`, off by default; `menu_glow`); when it is off the glow goes around the hub or the whole Control Center (`panel_glow`).
 - `vorsshell/layer_shelf_{strip,card}.luau` — `[[layer]]` edge strip that opens the minimal shelf card on hover. Their settings live in the hub's Shelf tab.
 - `vorsshell/panel_{agents,system,utilities,tools}.luau` — optional standalone individual tab panels.
@@ -24,8 +24,11 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - "Look" settings (animations, colors, text, seconds) are saved per style under `styles.<id>`; the rest is top level. Only values that differ from the style's defaults are saved.
 - Styles are in `S.STYLES` (Google, Google old, Apple, Minimal, Custom). `anims` is what the style's pickers offer, `set` its defaults. Every default text layout must also be in `S.LAYOUTS`; the UI test checks that.
 - Per event (`S.EVENTS`: idle, working, input, finish, notification, connection) the keys are `anim_`, `text_`, `color_`, `seconds_`, `speed_` and `strength_<event>`. `seconds_` 0 means "until it is over".
-- A new setting: add a `def` to the right list in `lib/settings.luau`; the Settings tab draws it. The first start imports values from the old Noctalia config (`MOVED` and `S.load`).
+- A new setting: add a `def` to the right list in `lib/settings.luau` (`S.BEHAVIOR` for the pill, `S.PAGES` for the rest); the Settings tab draws it. A setting per event goes in a column of `eventRow` in `lib/tab_settings.luau`.
+- The Settings tab has one level: pages (Pill, Agents, ...), then cards. No sub-pages, tabs or "more" sections. The Pill page is: open as, style, animations, then the cards Default, Hover and Behavior, with one row per event. The parts of a text and the tuning of a light open under their row, one row at a time.
+- The first start imports values from the old Noctalia config (`MOVED` and `S.load`).
 - Hover text: `hover_<event>` holds its lanes (same editor and parts as `text_<event>`), `S.HOVER_LAYOUTS` its ready-made ones, the first being the default. `hover_dots` other than `off` replaces it for working agents. An empty layout means the pill does not change on hover.
+- `hover_size` is how the pill grows: `fit` (not at all), `expand` (sideways) or `full` (sideways, and a message opens completely). Only messages open in full.
 - A new animation: add it to `pill_wave.c`, to `ANIM_OPTIONS` in `lib/common.luau` (same number) and to the styles that should offer it.
 
 ## Background helpers and fans
@@ -50,8 +53,10 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 
 ## Opening panels from the pill
 - "Open VorsShell as" (`open_as`): `tab` opens Control Center on the VorsShell tab, so Noctalia's sidebar comes first and the VorsShell rail second (without a mounted tab it opens the standalone hub); `pill` opens the standalone hub; `float` opens the same panel in the middle of the screen, where the pill stays visible. A right click on the pill opens the Settings tab.
-- The pill hides while a panel grows out of it, so the Settings tab pins its own preview pill, with the real light, above the scroll (`pinned` and `onFrame` in `lib/tab_settings.luau`).
-- Every setting must show its effect right away (`showEffect`): animation, color and text settings play their event; sizes and clock formats (`PEEKS`) set state `pill_peek`, which the preview and the bar's pill show for a moment.
+- The pill hides while a panel grows out of it, so the Settings tab has an island in the header line: its own copy with the real light (`api.island` in `lib/tab_settings.luau`). It is the last child of the hub's body, so it lies over the page. The title fades as it gets wide (`islandW`) and the page dims while a message is open in it (`islandOpen`).
+- What the island shows: the last row touched (`show`, for as long as the event lasts), else the row that is open, else the clock.
+- Control Center draws its own title line and clips everything above the tab. With `header = false` on the extra tab and `control-center-tab-own-header.patch`, it leaves that line out and opens the tab with the context `embedded:bare`; the hub then draws "VorsShell · <tab>" and the close button itself (`ownHeader`).
+- Every setting must show its effect right away (`showEffect`): animation, color and text settings play their event; sizes, clock formats and transitions (`PEEKS`) set state `pill_peek`, which the island and the bar's pill show for a moment.
 - The pill morph and the border that grows with it live in the host, in `dynamic-island-pill-morph.patch` (the user's NixOS config, `modules/desktop/umbriel/patches/`). Only panels toggled from the bar widget (`noctalia.togglePanel*`, not `noctalia msg`) morph.
 - The patched host treats a `ui.pixelStream` sized exactly like the whole panel as its border and paints it above the content. So each panel size needs its own companion surface (menu 360x360, hub 680x580, messages `common.MESSAGE_PANELS`, Control Center `common.controlCenterSize()`).
 - `noctalia.togglePanelWithContext(id, context)` exists only on the patched host; check for nil. Without it, toggle Control Center from the widget (still morphs) and switch its tab with `noctalia msg panel-open control-center <tab>`, which changes the tab of an open panel in place.
@@ -64,7 +69,8 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - A lane node keeps props the host was not told again, so always pass `opacity` and `translateX` explicitly.
 - The hover text is never narrower than the usual one, or the pill slips away from under the pointer. While it is on, the bar tooltip is off.
 - `hold_message` keeps a message, and its light, while the pointer is on it (at most a minute).
-- "Expanded" is an entry with `full` in a message's `S.LAYOUTS` and `S.HOVER_LAYOUTS`, not a switch of its own. The parts stay for when another panel is open.
+- "Expanded" is an entry with `full` in a message's `S.LAYOUTS`; on hover `hover_size` decides. The parts stay for when another panel is open.
+- Sensors start when they are first asked for, so `V.wakeSensors()` runs before the pointer comes. It turns the GPU sensor on only while a text shows it, because that keeps a sleeping card awake.
 - The message panel covers the pill, which then hears that the pointer left. So the panel reports the pointer (`pill_message_pointer`), and the island alone decides: it holds the message and closes a panel that hover opened (`pill_message_close`).
 - Only the topmost input area under the pointer gets `onHover`. `ui.pixelStream`, `ui.scroll` and its scroll bar are input areas without one, so in the message panel something with `onHover` lies over each of them. A spot that reports nothing closes the message.
 

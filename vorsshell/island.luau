@@ -283,7 +283,7 @@ local function renderPill()
       openedByHover = false
       noctalia.state.set("pill_message_close", now)
     end
-  elseif ctx.event == "notification" and ctx.long and S.get("hover") and S.get("full_hover") then
+  elseif ctx.event == "notification" and ctx.long and S.get("hover") and S.get("hover_size") == "full" then
     -- The hover text is only for a message that cannot open.
     showMore = blockedSeq == ctx.seq
     if askedSeq ~= ctx.seq then
@@ -522,6 +522,7 @@ S.onChange(function()
   -- Show the text again, so a changed layout or time is visible right away.
   shownSince.working = noctalia.nowMs()
   shownSince.input = shownSince.working
+  pillView.wakeSensors()
   renderPill()
 end)
 
@@ -572,5 +573,5 @@ S.load()
 trackSessions("working", displayLiveItems())
 trackSessions("input", displayInputItems())
 noctalia.setUpdateInterval(1000)
-noctalia.systemStats() -- the first call only turns the CPU sensor on; it has to know the heat before a hover
+pillView.wakeSensors()
 renderPill()

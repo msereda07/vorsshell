@@ -99,8 +99,11 @@ end
 
 -- Today's cost and tokens over all agents, and the plan limit that is closest to its end.
 local today = { cost = "", tokens = "", limit = "" }
+local lastRun: { [string]: any }? = nil
 
 local function readUsage(usage: any)
+  local runs = if type(usage) == "table" then usage.finished else nil
+  lastRun = if type(runs) == "table" then runs[#runs] else nil
   local cards = if type(usage) == "table" then usage.cards else nil
   if type(cards) ~= "table" then
     return
@@ -138,12 +141,53 @@ local function sensor(id: string): string
     local used = tonumber((stats.ram or {}).usagePercent)
     return if used ~= nil then string.format("%.0f%%", used) else ""
   end
-  local cpu = stats.cpu or {}
-  local v = tonumber(if id == "cpu" then cpu.tempC else cpu.usagePercent)
-  return if v ~= nil then string.format(if id == "cpu" then "%.0f°" else "%.0f%%", v) else ""
+  if id == "down" or id == "up" then
+    local rate = tonumber((stats.net or {})[if id == "down" then "rxBytesPerSec" else "txBytesPerSec"])
+    return if rate == nil then "" elseif rate >= 1e6 then string.format("%.1f MB/s", rate / 1e6) else string.format("%.0f KB/s", rate / 1e3)
+  end
+  local part = (if id == "gpu" then stats.gpu else stats.cpu) or {}
+  local v = tonumber(if id == "load" then part.usagePercent else part.tempC)
+  return if v ~= nil then string.format(if id == "load" then "%.0f%%" else "%.0f°", v) else ""
 end
 
-local STAT_GLYPHS = { cpu = "temperature", load = "cpu", ram = "stack-2", tokens = "coins", limit = "gauge" }
+local function freeDisk(): string
+  local disk = noctalia.diskStats("/")
+  return if type(disk) == "table" then string.format("%.0f GB", (tonumber(disk.availableBytes) or 0) / 1e9) else ""
+end
+
+local function uptime(): string
+  local sec = tonumber(string.match(tostring(noctalia.readFile("/proc/uptime") or ""), "^%d+"))
+  return if sec ~= nil then common.formatDuration(sec) else ""
+end
+
+-- The next appointment of this week, or the one that is going on.
+local function agenda(now: number): string
+  local soon: { [string]: any }? = nil
+  for _, e in ipairs(noctalia.calendarEvents() or {}) do
+    if not e.allDay and e.endMs > now and e.startMs < now + 7 * 864e5 and (soon == nil or e.startMs < (soon :: any).startMs) then
+      soon = e
+    end
+  end
+  if soon == nil then
+    return "Nothing planned"
+  end
+  local start = soon.startMs / 1000
+  local isToday = noctalia.formatTime("{:%F}", start) == noctalia.formatTime("{:%F}")
+  return noctalia.formatTime(if isToday then "{:%H:%M}" else "{:%a %H:%M}", start) .. " " .. tostring(soon.title)
+end
+
+-- Some sensors only start once they are asked for, so do that before the pointer comes. The GPU's
+-- would keep a sleeping card awake: on only while a text shows it.
+function V.wakeSensors()
+  local gpu = false
+  for _, e in ipairs(S.EVENTS) do
+    gpu = gpu or string.find(S.laneText(S.get("text_" .. e.id)) .. "," .. S.laneText(S.get("hover_" .. e.id)), "gpu", 1, true) ~= nil
+  end
+  noctalia.systemStats()
+  noctalia.setGpuMonitoring(gpu)
+end
+
+local STAT_GLYPHS = { cpu = "temperature", gpu = "flame", load = "cpu", ram = "stack-2", down = "arrow-down", up = "arrow-up", disk = "database", uptime = "clock-up", tokens = "coins", limit = "gauge" }
 
 -- One lane item as pieces of { w = estimated width, node = (maxWidth, dx, hideDots) -> node,
 -- flex = may be cut, wrap = always needs its maxWidth }.
@@ -198,8 +242,29 @@ local function pieces(id: string, ctx: { [string]: any }): { any }
     return { glyph("pill-icon", ctx.glyph, ctx.iconColor) }
   elseif id == "state" then
     return { glyph("pill-state", if ctx.up == false then "plug-connected-x" else "plug-connected", if ctx.up == false then "error" else ctx.iconColor) }
-  elseif id == "cpu" or id == "load" or id == "ram" then
+  elseif id == "cpu" or id == "gpu" or id == "load" or id == "ram" or id == "down" or id == "up" then
     return { stat(sensor(id)) }
+  elseif id == "disk" then
+    return { stat(freeDisk()) }
+  elseif id == "uptime" then
+    return { stat(uptime()) }
+  elseif id == "longdate" then
+    return { text(noctalia.formatTime("{:%A, %d %B}"), 7.4, "medium") }
+  elseif id == "week" then
+    return { text("Week " .. tostring(tonumber(noctalia.formatTime("{:%V}")) or ""), 7.4, "medium") }
+  elseif id == "agenda" then
+    return { glyph("pill-agenda-icon", "calendar-event", "primary"), text(agenda(ctx.now), nil, "medium") }
+  elseif id == "music" then
+    local player = noctalia.mediaPlayer()
+    if type(player) ~= "table" or tostring(player.title or "") == "" then
+      return { glyph("pill-music-icon", "music", ctx.textColor), text("Nothing playing", nil, "medium") }
+    end
+    local artist = table.concat(player.artists or {}, ", ")
+    return { glyph("pill-music-icon", if player.status == "Playing" then "music" else "player-pause", "primary"), text((if artist ~= "" then artist .. " – " else "") .. player.title) }
+  elseif id == "lastrun" then
+    return if lastRun ~= nil
+      then { glyph("pill-lastrun-icon", V.agentGlyph(lastRun), ctx.textColor), text(project(lastRun) .. " · " .. common.formatAgo(lastRun["end"]), nil, "medium") }
+      else {}
   elseif id == "tokens" or id == "limit" then
     return { stat(today[id]) }
   elseif id == "cost" then

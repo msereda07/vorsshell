@@ -16,6 +16,7 @@ local NOW = 1e12
 local trees = {}
 local function check(node, path)
   assert(type(node) == "table" and node.kind, "bad node at " .. path)
+  assert(node.kind ~= "label" or node.props.text ~= nil, "a label without text at " .. path)
   local n = 0
   for k in pairs(node.children or {}) do n = math.max(n, k) end
   for i = 1, n do
@@ -250,8 +251,8 @@ RUNS = {}; open = true; NOW += 1000; full(5, "short"); assert(not ran("toggle"),
 local function msg(seq, more) local e = { kind = "notification", seq = seq, long = true, glyph = "bell", app = "Chat", title = "Alex", message = "Alex: Hi", body = "Hi", color = "#06B6D4", expiresAtMs = NOW + 1e6 }; for k, v in pairs(more or {}) do e[k] = v end; NOW += 1000; RUNS = {}; noctalia.state.set("pill_event", e) end
 local function count(s) local n = 0; for _, r in ipairs(RUNS) do if string.find(r, s, 1, true) then n += 1 end end return n end
 local function panelIs(on) open = on; noctalia.state.set("pill_message_open", on); if not on then noctalia.state.set("pill_message_pointer", false) end end
-open = false; look("custom"); msg(6); onHover(true); width(); assert(count("toggle") == 0 and key("pill-fulltext"), "off: the hover text"); onHover(false); width()
-look("custom", { full_hover = true }); msg(7); onHover(true); NOW += 40; update(); assert(count("toggle") == 0, "not when only crossing"); width(); assert(count("toggle msereda07/vorsshell:message_s") == 1 and not key("pill-fulltext"))
+open = false; look("custom"); put("hover_size", "expand"); msg(6); onHover(true); width(); assert(count("toggle") == 0 and key("pill-fulltext"), "off: the hover text"); onHover(false); width()
+put("hover_size", "full"); msg(7); onHover(true); NOW += 40; update(); assert(count("toggle") == 0, "not when only crossing"); width(); assert(count("toggle msereda07/vorsshell:message_s") == 1 and not key("pill-fulltext"))
 panelIs(true); onHover(false); noctalia.state.set("pill_message_pointer", true); width(); assert(S.pill_message_close == nil and S.service_cmd.action == "hold_message" and S.service_cmd.args.on, "it covers the pill: not left yet")
 noctalia.state.set("pill_message_pointer", false); NOW += 100; update(); assert(S.pill_message_close == nil); width(); assert(S.pill_message_close and not S.service_cmd.args.on and count("toggle") == 1, "left")
 panelIs(false); NOW += 1000; onHover(true); width(); assert(count("toggle") == 2, "again"); panelIs(true); panelIs(false); onHover(false); width()
@@ -357,62 +358,108 @@ key("rail-btn-gaming").props.onClick(); assert(text("Gaming Mode") and not text(
 for _, old in ipairs({ "sound", "windows", "nope" }) do goTab(old) end
 goTab("tools"); assert(key("hub-scroll-capture"))
 -- Settings: a change is saved without Noctalia's config, which would reload the plugin and close the panel
-key("rail-btn-settings").props.onClick(); assert(key("hub-scroll-settings") and key("set-open_as"))
+key("rail-btn-settings").props.onClick(); assert(key("hub-scroll-settings-pill") and key("set-open_as") and key("hub-title-0").props.text == "VorsShell" and key("hub-title-1").props.text == "· Settings" and key("hub-hdr-close") and not key("hub-glow-toggle"))
 key("set-open_as").props.onChange(2); assert(FILE.open_as == "float" and not ran("config-set"))
-key("style-minimal").props.onClick(); assert(FILE.style == "minimal" and not key("style-reset"))
-key("event-tabs").props.onChange(4); assert(S.service_cmd.action == "test_notification")
--- a message: just the app, app and sender, compact or expanded; expanded keeps the parts, and hover has its own choice
-local pick = function() return key("layout-notification").props end; local mine = function() return FILE.styles[FILE.style] end
-assert(pick().options[pick().selectedIndex + 1] == "Expanded", "the Minimal style's default"); pick().onChange(1); assert(pick().selectedIndex == 1 and mine().full_message == false and #mine().text_notification.center == 3 and key("item-sender"))
-pick().onChange(3); assert(pick().selectedIndex == 3 and mine().full_message ~= false and key("item-sender") and text("The whole message opens")); pick().onChange(2); assert(pick().selectedIndex == 2 and not key("item-sender") and not text("The whole message opens"))
-key("text-when").props.onChange("1"); pick().onChange(2); assert(pick().options[3] == "Expanded" and pick().selectedIndex == 2 and mine().full_hover == true and mine().full_message == false); pick().onChange(0); assert(not mine().full_hover and pick().selectedIndex == 0); key("text-when").props.onChange("0"); pick().onChange(3)
-key("style-apple").props.onClick(); assert(#key("set-anim_notification").props.options == 8)
-key("set-anim_notification").props.onChange(0); assert(FILE.styles.apple.anim_notification == "pulse" and key("style-reset"), "pulse is first in the shared list")
-key("set-notif_pill_enabled").props.onChange("false"); assert(FILE.notif_pill_enabled == false and not key("set-anim_notification"))
-key("event-tabs").props.onChange(1); assert(key("preview-pill") and key("item-icons") and not key("set-seconds_working"))
-key("lane-drop-center").props.onDrop("clock", "center|"); assert(FILE.styles.apple.text_working.center[1] == "clock" and #FILE.styles.apple.text_working.right == 0)
-key("add-left").props.onClick(); key("pick-threads").props.onClick(); assert(table.concat(FILE.styles.apple.text_working.left, ",") == "icons,threads")
-key("gap-left-icons").props.onDrop("threads", "left|icons"); assert(table.concat(FILE.styles.apple.text_working.left, ",") == "threads,icons")
-key("remove-threads").props.onClick(); key("more-working").props.onClick()
-key("set-seconds_working").props.onChange(6); assert(FILE.styles.apple.seconds_working == nil); key("set-seconds_working").props.onDragEnd(); assert(FILE.styles.apple.seconds_working == 6)
-key("event-clock").props.onChange("false"); assert(#FILE.styles.apple.text_working.center == 0)
-key("layout-working").props.onChange(4); assert(FILE.styles.apple.text_working.center[1] == "threads")
-key("style-google").props.onClick(); assert(key("item-count")); key("style-apple").props.onClick(); assert(key("item-threads"), "changes are kept per style")
--- the pinned preview follows a slider while it is held, and goes back after a moment
-local function frames(ms) for _ = 1, ms / 16 do if FRAMES then NOW += 16; onFrameTick("16") end end return key("preview-pill").props.width end
-local rest = frames(9000); assert(not FRAMES, "still ticking")
-key("set-max_width").props.onChange(520); assert(FILE.max_width == nil and S.pill_peek.maxWidth == 520, "peek"); assert(frames(800) == 520, "held")
-key("set-max_width").props.onDragEnd(); local held = frames(800); assert(FILE.max_width == 520 and held == 520, held); held = frames(1600); assert(held == rest and not FRAMES, held .. " " .. rest)
-key("set-idle_width").props.onChange(260); local iw = frames(800); assert(iw == 260, iw); assert(key("pill-clock"), "clock"); assert(not key("pill-threads"), "icons"); key("set-idle_width").props.onDragEnd(); frames(3000); assert(key("pill-threads"), "back")
+local function mine() return FILE.styles[FILE.style] end
+local function frames(ms) for _ = 1, ms / 16 do if FRAMES then NOW += 16; onFrameTick("16") end end return key("island").props.width end
+local function wait(ms) for _ = 1, ms / 1000 do NOW += 1000; update(); frames(900) end end
+local function options(k) return key(k).props.options end
+local function pick(k, label) local i = table.find(options(k), label); assert(i, k .. " has no " .. label); key(k).props.onChange(i - 1) end
+local function picked(k) local p = key(k).props; return p.options[p.selectedIndex + 1] end
+wait(9000); local rest = frames(100); assert(key("pill-clock") and rest == 112 and not FRAMES, "starts as the clock")
+key("style-minimal").props.onClick(); assert(FILE.style == "minimal" and not key("style-reset") and S.service_cmd.action == "demo_working", "a style shows its light")
+-- one row per event in every card, and a click on its name shows it for a while
+for _, c in ipairs({ "anim", "text", "hover" }) do for _, e in ipairs({ "idle", "working", "input", "finish", "notification", "connection" }) do assert(key("show-" .. c .. "_" .. e) or (c == "anim" and e == "idle"), c .. e) end end
+key("show-anim_connection").props.onClick(); assert(S.service_cmd.action == "test_connection"); frames(900); assert(key("pill-icon") and key("row-anim_connection").props.fill == "primary/0.10"); wait(9000); assert(key("pill-clock") and S.service_cmd.action == "clear_previews" and not FRAMES, "and then the clock again")
+-- the preview is over a moment before the next tick ends it: Noctalia disables a panel that fails five times
+key("show-anim_connection").props.onClick(); frames(900); NOW += 9000; noctalia.state.set("agents_live", LIVE); assert(key("pill-clock") and S.service_cmd.action == "test_connection"); frames(100); wait(2000); assert(S.service_cmd.action == "clear_previews")
+-- a message: just the app, app and sender, compact, expanded or none; expanded keeps the parts
+local L = "layout-text_notification"
+assert(picked(L) == "Expanded" and not key("open-text_notification"), "the Minimal style's default"); pick(L, "App and sender"); assert(picked(L) == "App and sender" and mine().full_message == false and #mine().text_notification.center == 3)
+pick(L, "Expanded"); assert(mine().full_message == true and picked(L) == "Expanded"); frames(900); assert(key("island").props.height == 124 and key("island").props.width == 380 and text("half past twelve") and key("hub-title-0").props.opacity == 0 and key("hub-pinned").props.opacity < 0.4, "opens in the island, over the page"); NOW += 9000; update(); frames(60); assert(key("island").props.height > 36 and text("half past twelve"), "keeps its text while it closes"); wait(9000); assert(key("island").props.height == 36 and key("hub-title-0").props.opacity == 1 and key("hub-pinned").props.opacity == 1)
+pick(L, "Off"); assert(FILE.notif_pill_enabled == false and picked(L) == "Off" and not key("show-anim_notification") and not key("show-hover_notification")); pick(L, "Compact"); assert(FILE.notif_pill_enabled and picked(L) == "Compact" and key("show-anim_notification"))
+key("style-apple").props.onClick(); assert(#options("set-anim_notification") == 8)
+key("set-anim_notification").props.onChange(0); assert(FILE.styles.apple.anim_notification == "pulse" and key("style-reset"), "pulse is first in the shared list"); wait(9000)
+-- the parts open under the row, one row at a time, and stay in the island while they are open
+assert(not key("item-icons")); key("open-text_working").props.onClick(); wait(9000); assert(key("details-text_working") and key("item-icons") and key("pill-agent-asterisk"), "still shown")
+key("lane-drop-center").props.onDrop("clock", "center|"); assert(mine().text_working.center[1] == "clock" and #mine().text_working.right == 0)
+key("add-left").props.onClick(); key("pick-threads").props.onClick(); assert(table.concat(mine().text_working.left, ",") == "icons,threads" and picked("layout-text_working") == "Your own")
+key("gap-left-icons").props.onDrop("threads", "left|icons"); assert(table.concat(mine().text_working.left, ",") == "threads,icons")
+key("remove-threads").props.onClick(); assert(table.concat(mine().text_working.left, ",") == "icons")
+pick("layout-text_working", "Thread names"); assert(mine().text_working.center[1] == "threads" and key("item-threads")); pick("layout-text_working", "Your own"); assert(mine().text_working.center[1] == "threads", "starts from what is there")
+key("style-google").props.onClick(); assert(not key("item-threads") and picked("layout-text_working") == "Clock in the center"); key("style-apple").props.onClick(); assert(picked("layout-text_working") == "Thread names", "changes are kept per style")
+key("open-text_working").props.onClick(); key("open-anim_working").props.onClick(); assert(not key("details-text_working") and key("set-color_mode") and key("set-speed_working") and not key("set-speed_input")); wait(9000); assert(S.service_cmd.action == "demo_working", "the light stays on while it is tuned"); key("set-anim_working").props.onChange(1); assert(S.service_cmd.action == "demo_working"); key("open-anim_working").props.onClick(); wait(9000); assert(S.service_cmd.action == "clear_previews")
+key("set-seconds_working").props.onChange(6); assert(mine().seconds_working == nil); key("set-seconds_working").props.onDragEnd(); assert(mine().seconds_working == 6); wait(12000)
+-- the island follows a slider while it is held, and goes back after a moment
+key("set-max_width").props.onChange(520); assert(FILE.max_width == nil and S.pill_peek.maxWidth == 520, "peek"); assert(frames(800) == 520, "held"); assert(key("hub-title-0").props.opacity == 0 and key("hub-title-1").props.opacity == 0, "the title makes room")
+key("set-max_width").props.onDragEnd(); local held = frames(800); assert(FILE.max_width == 520 and held == 520, held); held = frames(1600); assert(held == rest and not FRAMES and key("hub-title-1").props.opacity == 1, held .. " " .. rest)
+key("set-idle_width").props.onChange(260); local iw = frames(800); assert(iw == 260, iw); key("set-idle_width").props.onDragEnd(); frames(3000)
 put("idle_width", 112); put("max_width", 360)
--- hover and transitions
-key("text-when").props.onChange("1"); assert(text("dots spread") and not key("lanes")); frames(1000); assert(key("fly-1") and not key("pill-threads"))
-key("set-hover_dots").props.onChange(4); frames(2000); assert(FILE.hover_dots == "off" and key("lanes") and key("item-cost") and key("pill-names")); key("layout-working").props.onChange(3); assert(#FILE.styles.apple.hover_working.center == 0)
-key("event-tabs").props.onChange(0); frames(2000); assert(key("item-cpu") and key("pill-cost")); key("text-when").props.onChange("0"); frames(2000); assert(key("pill-clock") and not key("pill-cost"))
-key("set-transition").props.onChange(2); assert(S.pill_peek.hover == "flip"); frames(700); assert(key("pill-cost"), "shows the change"); frames(3000); assert(not key("pill-cost") and not FRAMES)
-key("preview-pill").props.onHover("true"); frames(1000); assert(key("pill-cost") and not FRAMES); key("preview-pill").props.onHover("false"); frames(1000)
-key("text-when").props.onChange("1"); key("set-hover").props.onChange("false"); assert(not key("text-when") and key("item-clock") and not key("set-hover_dots"), "no way to edit what is off"); key("set-hover").props.onChange("true"); key("text-when").props.onChange("0"); frames(3000)
-key("set-hover_dots").props.onChange(0); assert(S.service_cmd.action == "demo_working" and key("item-threads")); frames(3000)
-goTab("settings:agents"); key("set-color_opencode").props.onClick(); assert(S.service_cmd.action == "demo_working" and S.service_cmd.args.families[1] == "opencode" and text("Update packages"))
-key("settings-pages").props.onChange(0); assert(S.service_cmd.action == "clear_previews" and not text("Update packages"))
-key("set-anim_working").props.onChange(1); assert(S.service_cmd.action == "demo_working", "a new animation plays by itself")
+-- hover: two ways to grow, and the clock has more to say
+STATS = { cpu = { tempC = 51.6, usagePercent = 12 }, ram = { usagePercent = 40 }, gpu = { tempC = 44 }, net = { rxBytesPerSec = 1.25e6, txBytesPerSec = 3e4 } }; noctalia.systemStats = function() return STATS end
+local GPU; noctalia.setGpuMonitoring = function(v) GPU = v end
+noctalia.state.set("agents_usage", { cards = USAGE.cards, finished = { { who = "Codex", project = "api", ["end"] = NOW / 1000 - 600 } } })
+key("show-hover_idle").props.onClick(); frames(900); assert(key("pill-cpu") and key("pill-date") and S.pill_peek.hover == true); wait(8000); assert(key("pill-clock") and not key("pill-cpu"))
+key("island-pointer").props.onHover("true"); frames(900); assert(key("pill-cpu"), "points at the island itself"); key("island-pointer").props.onHover("false"); frames(900)
+pick("layout-hover_idle", "Network"); frames(900); assert(key("pill-down").children[2].props.text == "1.2 MB/s" and key("pill-up").children[2].props.text == "30 KB/s" and not GPU)
+pick("layout-hover_idle", "Last agent"); frames(900); assert(text("api · 10m ago")); pick("layout-hover_idle", "Music"); frames(900); assert(text("Nothing playing"))
+noctalia.mediaPlayer = function() return { title = "Song", artists = { "Band" }, status = "Playing" } end; update(); assert(text("Band – Song"))
+noctalia.calendarEvents = function() return { { title = "Late", startMs = NOW + 9e6, endMs = NOW + 9.9e6 }, { title = "Trip", allDay = true, startMs = NOW, endMs = NOW + 9e7 }, { title = "Standup", startMs = NOW + 3e6, endMs = NOW + 4e6 }, { title = "Gone", startMs = NOW - 9e6, endMs = NOW - 8e6 } } end
+pick("layout-hover_idle", "Next event"); frames(900); assert(text("Standup") and not text("Gone"), "the next one")
+for _, l in ipairs(options("layout-hover_idle")) do if l ~= "Your own" then pick("layout-hover_idle", l); frames(700) end end; wait(8000)
+key("open-hover_idle").props.onClick(); key("add-left").props.onClick(); key("pick-gpu").props.onClick(); assert(key("pill-gpu").children[2].props.text == "44°"); key("open-hover_idle").props.onClick(); onOpen(""); assert(GPU == true, "asks for the GPU only when it is shown")
+assert(text("The whole message") and not key("layout-hover_notification")); key("show-hover_notification").props.onClick(); frames(900); assert(key("island").props.height == 124, "full is the default"); wait(8000)
+key("set-hover_size").props.onChange(1); assert(FILE.hover_size == "expand" and key("layout-hover_notification")); key("show-hover_notification").props.onClick(); frames(900); assert(key("island").props.height == 36 and key("island").props.width > 200 and key("pill-fulltext"), "sideways"); wait(8000)
+key("set-hover_size").props.onChange(0); assert(FILE.hover_size == "fit"); frames(900); assert(key("island").props.width == rest and not key("pill-clock"), "inside"); key("set-hover_size").props.onChange(2); assert(S.service_cmd.action == "test_notification"); wait(8000)
+-- the dots of working agents are choices like the others
+assert(picked("layout-hover_working") == "Dots with times" and not key("open-hover_working")); pick("layout-hover_working", "Dots, project and time"); frames(900); assert(FILE.hover_dots == "project_time" and key("from-1")); pick("layout-hover_working", "Agent usage"); frames(900); assert(FILE.hover_dots == "off" and key("pill-limit") and key("open-hover_working")); pick("layout-hover_working", "Dots with times"); assert(FILE.hover_dots == "time"); wait(9000)
+key("set-transition").props.onChange(2); assert(S.pill_peek.hover == "flip"); frames(700); assert(not key("pill-clock"), "shows the change"); frames(3000); assert(not FRAMES)
+key("set-hover").props.onChange("false"); assert(not key("set-hover_size") and not key("show-hover_idle"), "nothing to edit while it is off"); key("set-hover").props.onChange("true"); wait(9000)
+goTab("settings:agents"); assert(key("hub-scroll-settings-agents")); key("set-color_opencode").props.onClick(); assert(S.service_cmd.action == "demo_working" and S.service_cmd.args.families[1] == "opencode" and text("Update packages"))
+key("settings-pages").props.onChange(0); assert(S.service_cmd.action == "clear_previews"); wait(2000); assert(not text("Update packages"))
 for _, st in ipairs({ "google_old", "minimal", "custom", "google" }) do
   key("style-" .. st).props.onClick()
-  for i = 0, 11 do key("event-tabs").props.onChange(i % 6); if key("text-when") then key("text-when").props.onChange(tostring(i // 6)) end; local l = find(function(n) return n.kind == "select" and string.find(n.props.key, "layout-", 1, true) ~= nil end); assert(not l or not table.find(l.props.options, "Your own"), st .. " " .. i) end
+  for _, c in ipairs({ "text", "hover" }) do for _, e in ipairs({ "idle", "working", "input", "finish", "notification", "connection" }) do local l = key("layout-" .. c .. "_" .. e); assert(not l or picked("layout-" .. c .. "_" .. e) ~= "Your own", st .. " " .. e) end end
 end
-key("event-tabs").props.onChange(1); key("text-when").props.onChange("0"); key("style-apple").props.onClick()
-key("style-reset").props.onClick(); assert(not key("item-threads") and not key("style-reset"))
-for i = 0, 5 do key("event-tabs").props.onChange(i); assert(key("lanes") or i == 4, "event " .. i) end
+key("style-apple").props.onClick(); key("style-reset").props.onClick(); assert(picked("layout-text_working") == "Clock on the right" and not key("style-reset"))
+for _, e in ipairs({ "text_idle", "text_working", "text_input", "text_finish", "text_notification", "text_connection", "hover_idle", "hover_input", "hover_finish", "hover_connection" }) do key("open-" .. e).props.onClick(); assert(key("lanes"), e) end
 for i = 1, 4 do key("settings-pages").props.onChange(i); assert(find(function(n) return n.kind == "toggle" end), "page " .. i) end
 key("map-new-name-3").props.onChange("hi"); key("map-new-text-3").props.onChange("Hello"); key("map-add").props.onClick(); assert(FILE.snippets_list.hi == "Hello")
 key("map-del-hi").props.onClick(); assert(FILE.snippets_list.hi == nil and FILE.snippets_list.date)
 goTab("settings:gaming"); assert(key("set-gaming_dnd"))
-goTab("pill"); assert(key("hub-scroll-settings"))
-onConfigChanged(); onClose(); onOpen("embedded:gaming"); assert(key("hub-scroll-gaming"))
+goTab("pill"); assert(key("settings-pages"))
+onConfigChanged(); onClose(); onOpen("embedded:gaming"); assert(key("hub-scroll-gaming") and not key("hub-hdr-close") and key("hub-title-0").props.text == "Gaming Mode", "Control Center has its own title")
+onClose(); onOpen("embedded:bare"); assert(key("hub-scroll-gaming") and key("hub-hdr-close") and key("hub-title-0").props.text == "VorsShell", "or leaves it to us")
 noctalia.state.set("agent_visuals", { colors = { "#4285F4" } }); put("panel_glow", true)
 noctalia.state.set("cc_wave_socket", "/d/cc.sock"); update()
 local glow = key("hub-cc-glow-stream"); assert(glow and glow.props.width == 680 and glow.props.height == 520 and glow.props.opacity == 0)
 assert(key("hub-scroll-gaming") and not key("hub-root").props.border)
+"""),
+    "hub clicks": ("panel_hub.luau", r"""
+-- Anything clickable, in any order and at any moment: nothing may fail.
+noctalia.umbriel = { action = function() end }; noctalia.nightlight.toggle = function() end; noctalia.nightlight.toggleForce = function() end
+noctalia.state.set("wave_socket", "/d/w.sock"); noctalia.state.set("agents_usage", USAGE); noctalia.state.set("agents_input", { count = 1, displayItems = { Q } })
+noctalia.state.watch("service_cmd", function(c) noctalia.state.set("pill_event", if c.action == "test_notification" then { kind = "notification" } else nil) end)
+local R, last = math.random, {}
+local function press()
+  local all, items = {}, {}
+  find(function(n)
+    for _, h in ipairs({ "onClick", "onChange", "onHover", "onDragEnd", "onSubmit", "onDrop" }) do if n.props[h] and n.props.enabled ~= false then table.insert(all, { n, h }) end end
+    if n.kind == "dragSource" then table.insert(items, n.props.payload) end
+    return false
+  end)
+  local pick = all[R(#all)]; local n, h, p = pick[1], pick[2], pick[1].props
+  if string.find(p.key or "", "rail-btn", 1, true) and R() < 0.8 then return end
+  local v = if h == "onHover" or n.kind == "toggle" then tostring(R() < 0.5) elseif n.kind == "slider" then p.min + R() * (p.max - p.min) elseif p.options then R(#p.options) - 1 else "abc"
+  table.insert(last, tostring(p.key) .. " " .. h .. " " .. tostring(v)); if #last > 12 then table.remove(last, 1) end
+  if h == "onDrop" then if #items > 0 then p.onDrop(items[R(#items)], p.value) end else p[h](v) end
+end
+math.randomseed(1); onOpen("settings")
+for _ = 1, 12000 do
+  local r = R(); NOW += ({ 16, 16, 300, 4000 })[R(4)]
+  local ok, e = pcall(if r < 0.5 then press elseif r < 0.85 then (if FRAMES then onFrameTick else update) elseif r < 0.95 then function() noctalia.state.set("agents_live", LIVE) end elseif r < 0.99 then update else function() onClose(); onOpen("settings") end)
+  assert(ok, tostring(e) .. " after: " .. table.concat(last, " > "))
+end
 """),
     "shortcut": ("shortcut_gaming.luau", r"""
 noctalia.state.set("gaming_status", { active = true }); assert(S.active == true)
