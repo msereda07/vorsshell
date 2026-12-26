@@ -418,6 +418,27 @@ end
 put("hover_size", "fit"); onHover(true); width(); onHover(false); put("hover_size", "expand"); width(); VERTICAL = true; update(); assert(find(function(n) return n.props.name == "player-record-filled" end)); VERTICAL = false
 put("hover", false); update(); assert(TOOLTIP); onHover(true); width(); assert(mark("screen-").name == "player-stop-filled", "also without the hover text"); onHover(false); put("hover", true); noctalia.state.set("pill_capture", { MEET }); onHover(true); width(); assert(S.capture_card); noctalia.state.set("pill_event", { kind = "notification", seq = 31, glyph = "bell", message = "Hi", color = "#06B6D4", expiresAtMs = NOW + 1e6 }); width(); assert(not S.capture_card, "a message opens there"); noctalia.state.set("pill_event", nil); onHover(false); width()
 noctalia.state.set("pill_capture", {}); NOW += 16; update(); NOW += 60; update(); assert(key("marks-right") and key("marks-right").props.opacity < 1, "fades"); assert(width() == empty and not key("marks-right"))
+-- a click opens the tab of the part it hits; the pill does not hear of the pointer on a part, and a click there is still its own
+do
+  local CC; local real = noctalia.togglePanelWithContext; noctalia.togglePanelWithContext = function(id, tab) assert(id == "control-center"); CC = tab end
+  local function click(id) onHover(false); local p = key("part-" .. id); assert(p and p.props.onHover and not p.props.onClick, id); p.props.onHover("true"); CC = nil; RUNS = {}; onClick(); p.props.onHover("false") end
+  STATS.net = { rxBytesPerSec = 1e6, txBytesPerSec = 1e3 }
+  -- the host gives the pointer to the topmost lane there, whatever that has under it
+  local function lanesApart(l, r) l, r = key("lane-" .. l) or key("lane-" .. l .. "-b"), key("lane-" .. r) or key("lane-" .. r .. "-b"); return l.props.translateX + l.props.width <= r.props.translateX end
+  for _, c in ipairs({ { "longdate" }, {} }) do look("custom", { hover_idle = { left = { "limit" }, center = c, right = { "cpu" } } }); onHover(true); width(); assert(lanesApart("left", "right"), "the lanes cover each other"); local mid, right = key("lane-center") or key("lane-center-b"), key("lane-right") or key("lane-right-b"); assert(#c == 0 or (mid.props.translateY > right.props.translateY and right.props.translateX > key("pill").props.width / 2), "the center is not free"); onHover(false); width() end
+  look("custom", { hover_idle = { left = { "limit" }, center = { "longdate" }, right = { "cpu", "agenda", "down", "music" } } }); put("max_width", 520); width()
+  click("clock"); assert(CC == "calendar"); onHover(true); width()
+  local seq = S.hub_requested_tab and S.hub_requested_tab.seq or 0
+  click("cpu"); assert(S.hub_requested_tab.tab == "system" and S.hub_requested_tab.seq > seq and ran("toggle msereda07/vorsshell:hub") and not CC); click("limit"); assert(S.hub_requested_tab.tab == "agents")
+  click("longdate"); assert(CC == "calendar"); click("agenda"); assert(CC == "calendar" and #key("part-agenda").children == 2, "icon and text are one part"); click("down"); assert(CC == "network"); click("music"); assert(CC == "media")
+  -- it holds the hover text, and when it goes the next click is the pill's own again
+  key("part-agenda").props.onHover("true"); width(); assert(key("part-agenda"), "still on the pill"); key("part-agenda").props.onHover("false"); width(); assert(key("part-clock") and not key("part-agenda"))
+  seq = S.hub_requested_tab.seq; CC = nil; RUNS = {}; onClick(); assert(ran("toggle msereda07/vorsshell:hub") and not CC and S.hub_requested_tab.seq == seq, "next to the parts")
+  -- the clock next to working agents, the agents themselves, and a connection
+  noctalia.state.set("agents_live", LIVE); width(); click("clock"); assert(CC == "calendar"); assert(key("part-count") and not key("part-count").props.onHover); CC = nil; onClick(); assert(not CC and S.hub_requested_tab.tab == "agents"); noctalia.state.set("agents_live", { count = 0 })
+  for kind, tab in pairs({ bluetooth = "bluetooth", wifi = "network" }) do noctalia.state.set("pill_event", { kind = "connection", id = kind .. "/x", seq = if kind == "wifi" then 40 else 41, glyph = "wifi", up = true, message = "x", color = "#06B6D4", expiresAtMs = NOW + 1e6 }); width(); CC = nil; onClick(); assert(CC == tab, kind) end
+  noctalia.state.set("pill_event", nil); noctalia.togglePanelWithContext = real; put("max_width", 360); look("custom"); width()
+end
 -- the service ends a message; the pill does not show the clock before the next one
 noctalia.state.set("pill_event", { kind = "notification", seq = 40, glyph = "bell", message = "Hi", color = "#06B6D4", expiresAtMs = NOW + 1000 }); NOW += 1500; update(); assert(key("pill-message")); NOW += 2000; width(); assert(key("pill-clock"), "but it does not stay forever"); noctalia.state.set("pill_event", nil); width()
 VERTICAL = true; update(); VERTICAL = false

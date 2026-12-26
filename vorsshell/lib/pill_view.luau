@@ -525,7 +525,7 @@ end
 -- (the other text's `dotsAt`), at (0 = still the other text, 1 = fully here), slot }.
 
 -- ctx: event, seq, count, items (agents), glyph, color, message, title, body, app, up, duration,
--- lyric, gaming, now, room (what the marks take from the pill's width), shelf ({ count, over, onClick,
+-- lyric, gaming, now, onPart(id, entered) (the pointer is on a part that opens something), room (what the marks take from the pill's width), shelf ({ count, over, onClick,
 -- onHover } when it is a part of the pill), and from a peek: layout, idleWidth, maxWidth, stretch (as
 -- wide as allowed).
 local function laneView(ctx: { [string]: any }, layout: { [string]: { string } }): { [string]: any }
@@ -555,8 +555,9 @@ local function laneView(ctx: { [string]: any }, layout: { [string]: { string } }
         if prev ~= nil and prev.text and piece.text then
           table.insert(row, { w = 4, sep = true, node = function(_, dx: number)
             return ui.label({ key = "pill-sep-" .. id, text = "·", fontSize = 12, color = ctx.textColor, opacity = 0.6, translateX = dx })
-          end })
+          end, id = id })
         end
+        piece.id = id
         table.insert(row, piece)
       end
     end
@@ -623,25 +624,53 @@ local function laneView(ctx: { [string]: any }, layout: { [string]: { string } }
 
   view.build = function(w: number, h: number, above: number, m: { [string]: any }): { any }
     local out = {}
-    for _, lane in ipairs(S.LANES) do
+    -- Only the topmost lane under the pointer hears of it. So the center goes first, as wide as the
+    -- pill, and the sides lie over it with no more than the room next to its text.
+    local center = rowWidth(built.center, k)
+    for _, lane in ipairs({ "center", "left", "right" }) do
       local row = built[lane]
       if #row > 0 then
-        local nodes = {}
+        local laneW = w
+        if lane ~= "center" then
+          local other = built[if lane == "left" then "right" else "left"]
+          local free = if center > 0 then (w - center - LANE_GAP) / 2
+            elseif lane == "right" and #other > 0 then 0
+            else w - (if #other > 0 then rowWidth(other, k) + pad + LANE_GAP / 2 else 0)
+          laneW = math.min(w, math.max(free, rowWidth(row, k) + pad + LANE_GAP / 2))
+        end
+        -- One box per part, as high as the pill and with half of the gaps in it, so that the pointer is
+        -- always on one of them. Without `onClick` a click still goes to the pill, right clicks too.
+        local nodes, parts = {}, nil
         for i, piece in ipairs(row) do
           local cut = if piece.wrap then piece.w * k elseif piece.flex and k < 1 then math.max(24, piece.w * k + 8) else nil
-          table.insert(nodes, piece.node(cut, if lane == "center" then side(i, #row) * m.part else 0, m.hideDots))
+          if i == 1 or row[i - 1].id ~= piece.id then
+            local id = piece.id
+            local item = S.ITEMS[id]
+            parts = {}
+            table.insert(nodes, ui.row({
+              key = "part-" .. id,
+              height = h,
+              align = "center",
+              paddingH = GAP / 2,
+              gap = GAP,
+              onHover = if ctx.onPart ~= nil and item ~= nil and (item.tab or item.cc) ~= nil then function(entered)
+                ctx.onPart(id, tostring(entered) == "true")
+              end else nil,
+            }, parts))
+          end
+          table.insert(parts, piece.node(cut, if lane == "center" then side(i, #row) * m.part else 0, m.hideDots))
         end
         table.insert(out, ui.row({
           key = "lane-" .. lane .. m.slot,
-          width = w,
+          width = laneW,
           height = h,
-          translateX = m.dx + (if lane == "left" then -m.part elseif lane == "right" then m.part else 0),
+          translateX = m.dx + (if lane == "left" then -m.part elseif lane == "right" then w - laneW + m.part else 0),
           translateY = m.dy - (above + #out * h),
           opacity = m.opacity,
           align = "center",
           justify = if lane == "left" then "start" elseif lane == "right" then "end" else "center",
-          paddingH = pad,
-          gap = GAP,
+          paddingH = pad - GAP / 2,
+          gap = 0,
         }, nodes))
       end
     end

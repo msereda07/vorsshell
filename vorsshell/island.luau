@@ -6,8 +6,9 @@
 -- new in use > an agent asks > agents work > lyrics > idle. While the pointer is on the pill it shows
 -- more about the same thing. The microphone, the camera and a recording keep an icon in every text.
 --
--- A click answers a waiting agent, opens the latest notification, or opens VorsShell. A right
--- click opens the settings.
+-- A click opens the tab of the part it hits (`S.ITEMS`): the calendar for the clock, Hardware for the
+-- CPU. Elsewhere it answers a waiting agent, opens the latest notification, or opens VorsShell. A
+-- right click opens the settings.
 
 local common = require("./lib/common.luau")
 local S = require("./lib/settings.luau")
@@ -42,6 +43,7 @@ local tickMs: number = 1000
 local ENTER_MS, LEAVE_MS = 80, 150
 local onPill, onMessage = false, false -- the message panel covers the pill it grew out of
 local onMark: string? = nil -- the button of a recording or a share it is on
+local onPart: string? = nil -- the part of the text it is on, if a click on that opens something
 local onShelf = false -- on the shelf's part of the pill, which keeps the pointer to itself
 local shelfDueMs: number? = nil -- when the pointer has been there long enough to open the shelf
 local shelfQuietMs = 0 -- until then the pill moves under the pointer, so that does not count
@@ -264,6 +266,15 @@ local function markPointer(key: string, entered: boolean)
   pointerMoved()
 end
 
+local function partPointer(id: string, entered: boolean)
+  if entered then
+    onPart = id
+  elseif onPart == id then
+    onPart = nil
+  end
+  pointerMoved()
+end
+
 local function stopCapture(item: { [string]: any })
   common.sendServiceCmd("stop_capture", { kind = item.kind, app = item.app })
 end
@@ -329,7 +340,7 @@ local function renderPill()
   ctx.captures = captures
   ctx.now = now
   ctx.actions, ctx.pointed = hovered or onMark ~= nil, onMark
-  ctx.onMark, ctx.onStop = markPointer, stopCapture
+  ctx.onMark, ctx.onStop, ctx.onPart = markPointer, stopCapture, partPointer
   ctx.shelf = shelfPart(ctx.event)
   if ctx.shelf == nil then
     onShelf, shelfDueMs = false, nil
@@ -538,24 +549,27 @@ noctalia.state.watch("gaming_status", function(val)
   end
 end)
 
--- Toggled from this widget so that the panel grows out of the pill (the floating one does not).
-local function toggleHub()
-  local how = common.openAs()
-  if how ~= "tab" then
-    noctalia.togglePanel(common.hubPanelId(how))
-    return
-  end
-  local extraId = common.mountedExtraTabId()
+-- Panels are toggled from this widget so that they grow out of the pill (the floating one does not).
+local function toggleControlCenter(tab: string)
   if noctalia.togglePanelWithContext ~= nil then
-    noctalia.togglePanelWithContext("control-center", extraId)
+    noctalia.togglePanelWithContext("control-center", tab)
     return
   end
   -- Older shell: toggle Control Center from here so it still grows out of the pill, then switch
-  -- it to our tab in place (`panel-open` on an open panel only changes its tab).
+  -- its tab in place (`panel-open` on an open panel only changes its tab).
   local shown = noctalia.state.get("hub_embedded_open") == true
   noctalia.togglePanel("control-center")
   if not shown then
-    noctalia.runAsync({ "noctalia", "msg", "panel-open", "control-center", extraId })
+    noctalia.runAsync({ "noctalia", "msg", "panel-open", "control-center", tab })
+  end
+end
+
+local function toggleHub()
+  local how = common.openAs()
+  if how == "tab" then
+    toggleControlCenter(common.mountedExtraTabId() :: string)
+  else
+    noctalia.togglePanel(common.hubPanelId(how))
   end
 end
 
@@ -646,7 +660,7 @@ end
 pointerMoved = function()
   -- The button of a mark keeps the hover text, but does not ask for it: the pill would grow, and the
   -- button would move away from under the pointer.
-  local there = onPill or onMessage or onShelf
+  local there = onPill or onMessage or onShelf or onPart ~= nil
   if common.shelfInPill(shelfPrefs()) and noctalia.state.get("shelf_pointer") ~= (there or onMark ~= nil) then
     noctalia.state.set("shelf_pointer", there or onMark ~= nil) -- scripts/shelf-drag then stays out of the way
   end
@@ -700,6 +714,22 @@ function onClick()
     return
   end
 
+  if finished and (finishState :: any).sticky then
+    common.sendServiceCmd("dismiss_finish")
+  end
+  local part = if onPart ~= nil then S.ITEMS[onPart] else nil
+  if part ~= nil and part.cc ~= nil then
+    toggleControlCenter(part.cc)
+    return
+  elseif part ~= nil then
+    common.requestHubTab(part.tab)
+    toggleHub()
+    return
+  elseif event ~= nil and event.kind == "connection" then
+    toggleControlCenter(if string.find(tostring(event.id), "^bluetooth/") then "bluetooth" else "network")
+    return
+  end
+
   if inCount > 0 and not finished then
     local first = displayInputItems()[1]
     if inCount == 1 and first ~= nil and first.answerable ~= true then
@@ -708,9 +738,6 @@ function onClick()
     end
   end
 
-  if finished and (finishState :: any).sticky then
-    common.sendServiceCmd("dismiss_finish")
-  end
   local hasActivity = (activeCount() > 0) or (inCount > 0) or finished
   if S.get("agent_popup_enabled") and hasActivity then
     noctalia.togglePanel(common.PLUGIN_ID .. ":menu")

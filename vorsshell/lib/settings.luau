@@ -37,11 +37,13 @@ for _, c in ipairs(S.CAPTURES) do
   S.CAPTURE[c.id] = c
 end
 
+-- What a text is made of. A click on a part opens `tab` of VorsShell or `cc` of Control Center; a part
+-- without either does what a click on the rest of the pill does.
 S.ITEMS = {
-  clock = { label = "Clock", glyph = "clock" },
-  date = { label = "Date", glyph = "calendar" },
+  clock = { label = "Clock", glyph = "clock", cc = "calendar" },
+  date = { label = "Date", glyph = "calendar", cc = "calendar" },
   logo = { label = "Logo", glyph = "sparkles" },
-  gaming = { label = "Gaming", glyph = "device-gamepad-2" },
+  gaming = { label = "Gaming", glyph = "device-gamepad-2", tab = "gaming" },
   icons = { label = "Agent icons", glyph = "robot" },
   dots = { label = "Dots", glyph = "dots" },
   count = { label = "Count", glyph = "number" },
@@ -56,22 +58,22 @@ S.ITEMS = {
   sender = { label = "Sender", glyph = "user" },
   state = { label = "On / off", glyph = "plug-connected" },
   fulltext = { label = "Two lines", glyph = "article" },
-  cpu = { label = "CPU heat", glyph = "temperature" },
-  load = { label = "CPU load", glyph = "cpu" },
-  ram = { label = "Memory", glyph = "stack-2" },
-  cost = { label = "Cost today", glyph = "coin" },
-  tokens = { label = "Tokens today", glyph = "coins" },
-  limit = { label = "Plan limit", glyph = "gauge" },
-  gpu = { label = "GPU heat", glyph = "flame" },
-  down = { label = "Download", glyph = "arrow-down" },
-  up = { label = "Upload", glyph = "arrow-up" },
-  disk = { label = "Free disk", glyph = "database" },
-  uptime = { label = "Uptime", glyph = "clock-up" },
-  longdate = { label = "Full date", glyph = "calendar-month" },
-  week = { label = "Week", glyph = "calendar-week" },
-  agenda = { label = "Next event", glyph = "calendar-event" },
-  music = { label = "Music", glyph = "music" },
-  lastrun = { label = "Last agent", glyph = "history" },
+  cpu = { label = "CPU heat", glyph = "temperature", tab = "system" },
+  load = { label = "CPU load", glyph = "cpu", tab = "system" },
+  ram = { label = "Memory", glyph = "stack-2", tab = "system" },
+  cost = { label = "Cost today", glyph = "coin", tab = "agents" },
+  tokens = { label = "Tokens today", glyph = "coins", tab = "agents" },
+  limit = { label = "Plan limit", glyph = "gauge", tab = "agents" },
+  gpu = { label = "GPU heat", glyph = "flame", tab = "system" },
+  down = { label = "Download", glyph = "arrow-down", cc = "network" },
+  up = { label = "Upload", glyph = "arrow-up", cc = "network" },
+  disk = { label = "Free disk", glyph = "database", tab = "system" },
+  uptime = { label = "Uptime", glyph = "clock-up", tab = "system" },
+  longdate = { label = "Full date", glyph = "calendar-month", cc = "calendar" },
+  week = { label = "Week", glyph = "calendar-week", cc = "calendar" },
+  agenda = { label = "Next event", glyph = "calendar-event", cc = "calendar" },
+  music = { label = "Music", glyph = "music", cc = "media" },
+  lastrun = { label = "Last agent", glyph = "history", tab = "agents" },
 }
 
 local AGENT_ITEMS = { "icons", "dots", "count", "names", "threads", "project", "status", "elapsed", "clock", "date" }

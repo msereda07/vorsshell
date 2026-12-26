@@ -95,6 +95,8 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 
 ## Pill content
 - Priority in `island.luau`: message > needs input > working > lyrics > idle clock.
+- A click opens the tab of the part it hits: `tab` (VorsShell) or `cc` (Control Center) in `S.ITEMS`. The part only reports the pointer (`onHover` → `partPointer`) and has no `onClick`, so left and right clicks still reach the pill's own `onClick`/`onRightClick`.
+- The host gives the pointer to the topmost node there, even one without a callback. So a lane must not lie over another lane's text: the center lane is first and as wide as the pill, the sides get only the room next to it (`view.build` in `laneView`).
 - Messages (finished, notification, connection, capture) take turns; "Messages" in `service.luau` alone decides which one shows. Start one with `addMessage`, end one with `dismissMessage` or `dropMessages`, never by writing `agent_finish` or `pill_event`.
 - Each message has at least `min_seconds`, then the next one takes its place. One that stays until it is clicked (`seconds_` 0, `sticky`) steps aside and comes back after the others. Previews (`test`, `now`) do not wait.
 - The service ends a message, not the island (`LATE_MS` is only for a service that is gone), or the clock shows for a moment between two.
