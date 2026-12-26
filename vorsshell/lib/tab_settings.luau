@@ -1,6 +1,7 @@
 --!nonstrict
--- Settings tab: every VorsShell setting. The first page is the pill, built around styles and
--- events (what the pill shows when); the others are plain cards of rows from lib/settings.luau.
+-- Settings tab: every VorsShell setting, one page per topic and nothing deeper. The Pill page has a
+-- row per event in each of its cards; the other pages are plain cards of rows from lib/settings.luau.
+-- An island in the header, a copy of the pill with the real light, shows what is being changed.
 
 local common = require("./common.luau")
 local S = require("./settings.luau")
@@ -27,16 +28,20 @@ local PLAY = {
   connection = { "test_connection" },
 }
 
-local PREVIEW_H = 36
+M.ISLAND_H = 36
 local PEEK_MS = 1500 -- about a second at full width, plus the way there
+local SHOW_MS = 6000 -- how long the island shows an event that has no end of its own
 
--- Settings that show in the pill's size or clock: what the pill does for a moment.
+local function flip(): { [string]: any }
+  return { event = "idle", hover = if S.get("hover") then "flip" else nil }
+end
+-- Settings that show in the pill's size, clock or movement: what the pill does for a moment.
 local PEEKS: { [string]: (any) -> { [string]: any } } = {
   idle_width = function(v)
     return { event = "idle", idleWidth = v }
   end,
   max_width = function(v)
-    return { maxWidth = v, stretch = true }
+    return { event = "idle", maxWidth = v, stretch = true }
   end,
   clock_format = function()
     return { event = "idle", layout = { left = {}, center = { "clock" }, right = {} } }
@@ -44,10 +49,11 @@ local PEEKS: { [string]: (any) -> { [string]: any } } = {
   date_format = function()
     return { event = "idle", layout = { left = {}, center = { "date", "clock" }, right = {} } }
   end,
-  text_idle = function()
-    return { event = "idle" }
-  end,
+  transition = flip,
+  transition_ms = flip,
 }
+-- An event's setting, by the start of its key: the card it is in.
+local CARDS = { anim = "anim", color = "anim", speed = "anim", strength = "anim", text = "text", seconds = "text", hover = "hover" }
 local AGENT_COLORS = {
   color_claude = "claude",
   color_codex = "codex",
@@ -74,36 +80,55 @@ local function labels(options: { any }): { string }
   return out
 end
 
+local function mix(a: number, b: number, t: number): number
+  return a + (b - a) * t
+end
+
 function M.create(onRedraw: () -> ())
   local page = "pill"
-  local eventId = "working"
+  local card, eventId = "text", "idle" -- what the island shows until `showUntil`
+  local showUntil = 0
+  local openRow: string? = nil -- the row whose details are open, as "<card>_<event>"
   local previewing = false
-  local expanded: { [string]: boolean } = {} -- "Additional" sections, by id
   local addTo: string? = nil -- lane whose "Add" list is open
   local drafts: { [string]: any } = {} -- slider values while dragging
   local newSnippet = { name = "", text = "" }
-  local peek: { [string]: any }? = nil -- what the preview shows for a moment
+  local peek: { [string]: any }? = nil -- what the island shows for a moment
   local onlyAgent: string? = nil -- family whose color was just changed
-  local shownW: number? = nil -- the preview's width right now
-  local wantedW = 0
-  local peeking, animating = false, false
-  local lastFrameMs = 0
+  local swap = pillView.swapper()
+  local full, fullMs = 0, 0 -- how far a message is open
+  local moving, peeking, animating = false, false, false
+  local pointed = false -- the pointer is on the island
 
   local function animate()
     if not animating then
       animating = true
-      lastFrameMs = noctalia.nowMs()
       panel.setNeedsFrameTick(true)
     end
   end
 
-  -- The Agents page is about working agents, whatever was open on the Pill page.
-  local function shownEvent(): string
-    return if page == "agents" then "working" else eventId
+  -- What the island is about: the last thing touched, then the row that is open, then the clock.
+  local function shown(now: number): (string, string)
+    if page == "agents" then
+      return "text", "working"
+    elseif page == "pill" and now < showUntil then
+      return card, eventId
+    elseif page == "pill" and openRow ~= nil then
+      local c, id = string.match(openRow, "^(%a+)_(%a+)$")
+      return tostring(c), tostring(id)
+    end
+    return "text", "idle"
+  end
+
+  local function stop()
+    onlyAgent, peek, showUntil = nil, nil, 0
+    if previewing then
+      previewing = false
+      common.sendServiceCmd("clear_previews")
+    end
   end
 
   local function play(id: string)
-    peek = nil
     if previewing then
       common.sendServiceCmd("clear_previews")
     end
@@ -115,42 +140,44 @@ function M.create(onRedraw: () -> ())
     end
   end
 
-  local function stop()
-    onlyAgent, peek = nil, nil
-    if previewing then
-      previewing = false
-      common.sendServiceCmd("clear_previews")
-    end
+  -- Plays an event in the island, and on the pill in the bar where that is in view.
+  local function show(inCard: string, id: string)
+    local now = noctalia.nowMs()
+    card, eventId, onlyAgent, peek = inCard, id, nil, nil
+    local sec = if id == "idle" then 0 else S.get("seconds_" .. id)
+    showUntil = now + (if sec == 0 then SHOW_MS else common.clamp(sec * 1000, 3000, 15000))
+    play(id)
+    noctalia.state.set("pill_peek", if inCard == "hover" then { event = if id == "idle" then id else nil, hover = true, untilMs = showUntil } else nil)
+    animate()
   end
 
-  -- Lets the preview, and the pill in the bar, show what a setting does. `dragging`: a slider is
-  -- still held, so stay there.
+  -- Shows what a setting does. `dragging`: a slider is still held, so stay there.
   local function showEffect(key: string, value: any, dragging: boolean)
-    local now = noctalia.nowMs()
-    local event = shownEvent()
-    peek = nil
     if PEEKS[key] ~= nil then
+      stop()
       local p = PEEKS[key](value)
-      p.untilMs = now + (if dragging then 4000 else PEEK_MS)
+      p.untilMs = noctalia.nowMs() + (if dragging then 4000 else PEEK_MS)
       peek = p
       noctalia.state.set("pill_peek", p)
+      animate()
+      return
     elseif dragging then
       return
-    elseif AGENT_COLORS[key] ~= nil then
+    end
+    local kind, id = string.match(key, "^(%a+)_(%a+)$")
+    if AGENT_COLORS[key] ~= nil then
       onlyAgent = AGENT_COLORS[key]
       play("working")
-    elseif event ~= "idle" and (S.DEFS[key].look or key == "panel_glow") then
-      -- Working and asking agents stay on; the others are over after a moment.
-      if not previewing or (event ~= "working" and event ~= "input") then
-        play(event)
-      end
-      if key == "seconds_" .. event and value > 0 and value <= 15 then
-        -- The bar does this by itself; the preview goes back to the clock at the same time.
-        peek = { event = "idle", fromMs = now + value * 1000, untilMs = now + value * 1000 + PEEK_MS }
-      end
-    end
-    if peek ~= nil then
-      animate()
+    elseif S.EVENT[id] ~= nil and CARDS[kind] ~= nil then
+      show(CARDS[kind], id)
+    elseif key == "color_source" or key == "color_mode" or key == "panel_glow" then
+      show("anim", "working")
+    elseif key == "style" then
+      show("anim", if eventId ~= "idle" then eventId else "working")
+    elseif key == "hover_size" then
+      show("hover", if value == "full" then "notification" else "idle")
+    elseif key == "hover" then
+      show("hover", "idle")
     end
   end
 
@@ -164,6 +191,14 @@ function M.create(onRedraw: () -> ())
   end
 
   -- ── Rows ──
+
+  local function pickColor(key: string, value: string)
+    noctalia.openColorPicker(value, function(picked)
+      if picked ~= nil then
+        save(key, common.normalizeHex(picked, value))
+      end
+    end)
+  end
 
   local function control(d: any): any
     local value = if drafts[d.key] ~= nil then drafts[d.key] else S.get(d.key)
@@ -227,11 +262,7 @@ function M.create(onRedraw: () -> ())
         align = "center",
         gap = 8,
         onClick = function()
-          noctalia.openColorPicker(value, function(picked)
-            if picked ~= nil then
-              save(d.key, common.normalizeHex(picked, value))
-            end
-          end)
+          pickColor(d.key, value)
         end,
       }, {
         ui.label({ text = value, fontSize = 12, color = "on_surface_variant" }),
@@ -332,36 +363,9 @@ function M.create(onRedraw: () -> ())
     return out
   end
 
-  -- A "More settings" line that opens and closes what is under it.
-  local function additional(id: string, build: () -> { any }): any
-    local open = expanded[id] == true
-    local children = {
-      ui.row({
-        key = "more-" .. id,
-        align = "center",
-        gap = 6,
-        minHeight = 28,
-        onClick = function()
-          expanded[id] = not open
-          onRedraw()
-        end,
-      }, {
-        ui.glyph({ name = if open then "chevron-down" else "chevron-right", size = 14, color = "on_surface_variant" }),
-        ui.label({ text = "Additional", fontSize = 13, fontWeight = "medium", color = "on_surface_variant", flexGrow = 1 }),
-      }),
-    }
-    if open then
-      for _, node in ipairs(build()) do
-        table.insert(children, node)
-      end
-    end
-    return ui.column({ key = "additional-" .. id, gap = 8 }, children)
-  end
-
   -- ── Text lanes ──
 
-  local function setLane(change: ({ [string]: { string } }) -> ())
-    local key = "text_" .. eventId
+  local function setLane(key: string, change: ({ [string]: { string } }) -> ())
     local cur = S.get(key)
     local copy = { left = table.clone(cur.left), center = table.clone(cur.center), right = table.clone(cur.right) }
     change(copy)
@@ -377,21 +381,21 @@ function M.create(onRedraw: () -> ())
     end
   end
 
-  -- `target`: "<lane>|<item it goes before>", or "<lane>|" for the end.
-  local function onDrop(item: string, target: string)
-    local lane, before = string.match(target, "^(%a+)|(.*)$")
-    if lane == nil or before == item then
-      return
-    end
-    setLane(function(lanes)
-      removeItem(lanes, item)
-      table.insert(lanes[lane], table.find(lanes[lane], before) or #lanes[lane] + 1, item)
-    end)
-  end
-
-  local function laneEditor(): { any }
-    local layout = S.get("text_" .. eventId)
+  -- `key`: the text being edited.
+  local function laneEditor(key: string): { any }
+    local layout = S.get(key)
     local m = ui_h.metrics()
+    -- `target`: "<lane>|<item it goes before>", or "<lane>|" for the end.
+    local function onDrop(item: string, target: string)
+      local lane, before = string.match(target, "^(%a+)|(.*)$")
+      if lane == nil or before == item then
+        return
+      end
+      setLane(key, function(lanes)
+        removeItem(lanes, item)
+        table.insert(lanes[lane], table.find(lanes[lane], before) or #lanes[lane] + 1, item)
+      end)
+    end
     local columns = {}
     local used = {}
     for _, lane in ipairs(S.LANES) do
@@ -432,7 +436,7 @@ function M.create(onRedraw: () -> ())
             justify = "center",
             tooltip = "Remove",
             onClick = function()
-              setLane(function(lanes)
+              setLane(key, function(lanes)
                 removeItem(lanes, item)
               end)
             end,
@@ -471,7 +475,7 @@ function M.create(onRedraw: () -> ())
     local out = { ui.row({ key = "lanes", gap = 6, align = "stretch" }, columns) }
     if addTo ~= nil then
       local chips, line = {}, {}
-      for _, item in ipairs(S.EVENT_ITEMS[eventId]) do
+      for _, item in ipairs(S.EVENT_ITEMS[S.DEFS[key].event]) do
         if not used[item] then
           table.insert(line, ui.button({
             key = "pick-" .. item,
@@ -484,7 +488,7 @@ function M.create(onRedraw: () -> ())
             onClick = function()
               local lane = addTo
               addTo = nil
-              setLane(function(lanes)
+              setLane(key, function(lanes)
                 table.insert(lanes[lane], item)
               end)
             end,
@@ -506,67 +510,14 @@ function M.create(onRedraw: () -> ())
     return out
   end
 
-  local function layoutPicker(): any
-    local layouts = S.LAYOUTS[eventId]
-    local cur = S.get("text_" .. eventId)
-    local names, selected = labels(layouts), #layouts
-    for i, l in ipairs(layouts) do
-      if S.sameLanes(l.value, cur) then
-        selected = i - 1
-      end
-    end
-    if selected == #layouts then
-      table.insert(names, "Your own")
-    end
-    return ui.select({
-      key = "layout-" .. eventId,
-      width = 170,
-      options = names,
-      selectedIndex = selected,
-      controlSize = "sm",
-      onChange = function(idx)
-        local l = layouts[(tonumber(idx) or 0) + 1]
-        if l ~= nil and not S.sameLanes(l.value, cur) then
-          addTo = nil
-          save("text_" .. eventId, l.value)
-        end
-      end,
-    })
-  end
-
-  local function hasClock(lanes: { [string]: { string } }): boolean
-    return table.find(lanes.left, "clock") ~= nil or table.find(lanes.center, "clock") ~= nil or table.find(lanes.right, "clock") ~= nil
-  end
-
-  local function clockRow(): any
-    local on = hasClock(S.get("text_" .. eventId))
-    return rowOf("clock", "Show the clock", "Next to the text above", ui.toggle({
-      key = "event-clock",
-      checked = on,
-      onChange = function(v)
-        if (tostring(v) == "true") ~= on then
-          setLane(function(lanes)
-            if on then
-              removeItem(lanes, "clock")
-            else
-              table.insert(lanes.right, "clock")
-            end
-          end)
-        end
-      end,
-    }))
-  end
-
-  -- ── Preview ──
+  -- ── Island ──
 
   local function agentColor(family: string): string
     local d = S.DEFS["color_" .. family]
     return S.get(if d ~= nil then d.key else "color_default_agent")
   end
 
-  local function sample(): { [string]: any }
-    local now = noctalia.nowMs()
-    local eventId = shownEvent()
+  local function sample(eventId: string, now: number): { [string]: any }
     local items = {}
     for i, agent in ipairs(common.DEMO_AGENTS) do
       local wanted = if eventId == "working" and onlyAgent ~= nil then agent.family == onlyAgent else i <= (if eventId == "working" then 3 else 1)
@@ -574,6 +525,7 @@ function M.create(onRedraw: () -> ())
         local a = table.clone(agent)
         a.color = agentColor(a.family)
         a.start = now / 1000 - 60 * i
+        a.createdAt = now / 1000 - 40
         table.insert(items, a)
       end
     end
@@ -584,6 +536,7 @@ function M.create(onRedraw: () -> ())
       ctx.glyph, ctx.message, ctx.duration = "circle-check", "shop finished · 2m 14s", 134
     elseif eventId == "notification" then
       ctx.glyph, ctx.app, ctx.message = "bell", "Messages", "Alex: Are we still on for lunch tomorrow?"
+      ctx.title, ctx.body = "Alex", "Are we still on for lunch tomorrow? I booked a table for half past twelve."
     elseif eventId == "connection" then
       ctx.glyph, ctx.message = "headphones", "Headphones"
     end
@@ -593,57 +546,107 @@ function M.create(onRedraw: () -> ())
     return ctx
   end
 
-  -- The bar's pill hides while a panel grows out of it, so the tab keeps its own copy with the
-  -- real light above the settings. `room`: the width there is.
-  local function preview(room: number): any
-    local ctx = sample()
-    local lit = previewing and ctx.event ~= "idle" and S.get("anim_" .. ctx.event) ~= "none"
-    local socket = noctalia.state.get("wave_socket")
-    local streamed = ctx.event ~= "idle" and type(socket) == "string" and socket ~= ""
-    if pillView.peeking(peek, noctalia.nowMs()) then
-      ctx = pillView.applyPeek(ctx, peek :: any)
+  -- Is the light of the shown event on right now?
+  local function lit(id: string): boolean
+    -- The clock has no light. It can be back a moment before `onTick` ends the preview.
+    if not previewing or id == "idle" or S.get("anim_" .. id) == "none" then
+      return false
+    elseif id == "finish" then
+      return noctalia.state.get("agent_finish") ~= nil
     end
-    local build
-    wantedW, build = pillView.layout(ctx)
-    shownW = shownW or wantedW
-    if shownW ~= wantedW then
+    return id == "working" or id == "input" or noctalia.state.get("pill_event") ~= nil
+  end
+
+  -- The open message, as panel_message.luau draws it.
+  local function message(ctx: { [string]: any }, h: number): any
+    return ui.row({ width = common.MESSAGE_W, height = h, padding = 14, gap = 12, align = "start" }, {
+      ui.column({ width = 32, height = 32, radius = 16, fill = tostring(ctx.color) .. "33", align = "center", justify = "center" }, {
+        ui.glyph({ name = ctx.glyph, size = 17, color = ctx.color }),
+      }),
+      ui.column({ gap = 2, flexGrow = 1 }, {
+        ui.label({ text = ctx.app, fontSize = 11, color = "on_surface_variant", maxLines = 1 }),
+        ui.label({ text = ctx.title, fontSize = 13, fontWeight = "semibold", color = "on_surface", maxLines = 1 }),
+        ui.label({ text = ctx.body, fontSize = 13, color = "on_surface", maxLines = 3, maxWidth = common.MESSAGE_W - 88 }),
+      }),
+    })
+  end
+
+  local api = {}
+
+  -- The pill in the panel's header, for a line that is `room` wide and keeps `side` free at both
+  -- ends. It lies over the page, so a message can open down over it. Returns the node, its width,
+  -- and how far a message is open (0 to 1).
+  function api.island(room: number, side: number): (any, number, number)
+    local now = noctalia.nowMs()
+    local inCard, id = shown(now)
+    local ctx = sample(id, now)
+    if pillView.peeking(peek, now) then
+      ctx = pillView.applyPeek(ctx, peek :: any)
+      ctx.now = now
+    end
+    local held = inCard == "hover"
+    local hovered = pillView.peekHover((pointed or held) and S.get("hover"), peek, now)
+    local opens = ctx.event == "notification"
+      and ((hovered and S.get("hover_size") == "full") or (not held and now < showUntil and S.get("full_message")))
+    -- On its way to full it keeps its usual text.
+    moving = swap.step(pillView.view(ctx, hovered and not opens), now)
+
+    local goal = if opens then 1 else 0
+    if full ~= goal then
+      local step = common.clamp(now - fullMs, 0, 50) / (S.get("transition_ms") * 1.2)
+      full = if noctalia.getSetting("shell.animation.enabled") == false then goal else common.clamp(full + (if opens then step else -step), 0, 1)
+      moving = moving or full ~= goal
+    end
+    fullMs = now
+    if moving then
       animate()
     end
-    local w = math.floor((shownW :: number) + 0.5)
-    local layers = {}
-    if streamed then
-      table.insert(layers, ui.pixelStream({ key = "preview-wave", path = socket, width = w, height = PREVIEW_H, radius = PREVIEW_H / 2, fit = "stretch" }))
+
+    local open = full * full * (3 - 2 * full)
+    -- While it closes, the pill is already about something else.
+    local msg = if ctx.event == "notification" then ctx else sample("notification", now)
+    local size = common.messagePanel(msg)
+    local w = math.floor(mix(swap.width(), common.MESSAGE_W, open) + 0.5)
+    local h = math.floor(mix(M.ISLAND_H, size.h, open) + 0.5)
+    local radius = mix(M.ISLAND_H / 2, ui_h.metrics().cardRadius, open)
+    local on = lit(ctx.event)
+    local layers, above = {}, 0
+    local function layer(node: any)
+      table.insert(layers, node)
+      above += h
     end
-    for _, lane in ipairs(build(w, PREVIEW_H, #layers * PREVIEW_H)) do
-      table.insert(layers, lane)
+    local socket = tostring(noctalia.state.get("wave_socket") or "")
+    if on and socket ~= "" then
+      layer(ui.pixelStream({ key = "island-wave", path = socket, width = w, height = h, radius = radius, fit = "stretch", opacity = 1 - open }))
+      if open > 0 and S.get("panel_glow") then
+        layer(ui.pixelStream({ key = "island-glow", path = noctalia.pluginDataDir() .. "/" .. size.id .. "-wave.sock", width = w, height = h, radius = radius, fit = "stretch", opacity = open, translateY = -above }))
+      end
     end
-    -- A pill wider than the panel is shown smaller. It is laid out from the left edge (a row
-    -- cannot center what does not fit), so move its middle to the middle.
-    local fits = room - 16
-    return ui.row({
-      key = "preview",
-      width = room,
-      height = PREVIEW_H + 20,
-      align = "center",
-      justify = "start",
+    layer(ui.column({ key = "island-text", width = w, height = h, gap = 0, translateY = -above, opacity = common.clamp(1 - 2 * open, 0, 1) }, swap.lanes(w, M.ISLAND_H, 0)))
+    if open > 0 then
+      layer(ui.column({ key = "island-message", width = w, height = h, gap = 0, align = "center", translateY = -above, opacity = common.clamp(2 * open - 1, 0, 1) }, { message(msg, size.h) }))
+    end
+    -- On top: the light would keep the pointer to itself.
+    layer(ui.box({ key = "island-pointer", width = w, height = h, translateY = -above, onHover = function(entered)
+      pointed = tostring(entered) == "true"
+      onRedraw()
+    end }))
+
+    -- Wider than its line: shown smaller.
+    local scale = math.min(1, (room - 2 * side) / w)
+    return ui.column({
+      key = "island",
+      width = w,
+      height = h,
+      translateX = (room - w) / 2,
+      scale = scale,
+      radius = radius,
+      gap = 0,
       clip = true,
-      radius = ui_h.metrics().itemRadius,
-      fill = "surface/0.7",
-    }, {
-      ui.column({
-        key = "preview-pill",
-        width = w,
-        height = PREVIEW_H,
-        translateX = (room - w) / 2,
-        scale = math.min(1, fits / w),
-        radius = PREVIEW_H / 2,
-        gap = 0,
-        clip = true,
-        fill = "surface_container",
-        border = if lit then nil else "outline_variant",
-        borderWidth = if lit then 0 else 1,
-      }, layers),
-    })
+      fill = "surface_container",
+      border = if on then nil else "outline_variant",
+      borderWidth = if on then 0 else 1,
+    }, layers), w * scale, open
   end
 
   -- ── Pill page ──
@@ -654,20 +657,17 @@ function M.create(onRedraw: () -> ())
     for _, o in ipairs(d.options) do
       table.insert(options, { label = o.label, value = o.id, glyph = o.glyph })
     end
-    return ui_h.card(d.label, { key = "card-open", glyph = "app-window" }, {
-      ui.segmented({
-        key = "set-open_as",
-        options = options,
-        selectedIndex = indexOf(d.options, S.get("open_as")),
-        onChange = function(idx)
-          save("open_as", d.options[(tonumber(idx) or 0) + 1].id)
-        end,
-      }),
-      ui.label({
-        text = "The pill hides while a panel grows out of it. With the floating window you see it while you change things here.",
-        fontSize = 11,
-        color = "on_surface_variant",
-        maxLines = 2,
+    return ui_h.card(nil, { key = "card-open", padding = 8 }, {
+      ui.row({ align = "center", gap = 10, paddingH = 6 }, {
+        ui.label({ text = d.label, fontSize = 13, fontWeight = "semibold", color = "on_surface", flexGrow = 1, maxLines = 1 }),
+        ui.segmented({
+          key = "set-open_as",
+          options = options,
+          selectedIndex = indexOf(d.options, S.get("open_as")),
+          onChange = function(idx)
+            save("open_as", d.options[(tonumber(idx) or 0) + 1].id)
+          end,
+        }),
       }),
     })
   end
@@ -681,8 +681,8 @@ function M.create(onRedraw: () -> ())
       table.insert(cards, ui.column({
         key = "style-" .. st.id,
         flexGrow = 1,
-        height = 62,
-        gap = 6,
+        height = 56,
+        gap = 5,
         align = "center",
         justify = "center",
         radius = m.itemRadius,
@@ -691,12 +691,8 @@ function M.create(onRedraw: () -> ())
         borderWidth = if on then 2 else 1,
         tooltip = st.hint,
         onClick = function()
-          addTo = nil
-          onlyAgent = nil
+          openRow, addTo = nil, nil
           save("style", st.id)
-          if eventId ~= "idle" then
-            play(eventId)
-          end
         end,
       }, {
         ui.glyph({ name = st.glyph, size = 18, color = if on then "primary" else "on_surface" }),
@@ -716,106 +712,203 @@ function M.create(onRedraw: () -> ())
         tooltip = "Undo your changes to " .. cur.label,
         onClick = function()
           S.resetStyle()
-          if eventId ~= "idle" then
-            play(eventId)
-          end
+          showEffect("style", cur.id, false)
           onRedraw()
         end,
       }) else nil,
-    }, {
-      ui.row({ gap = 6 }, cards),
-      ui.label({ text = cur.hint .. ". What you change below is kept for this style.", fontSize = 11, color = "on_surface_variant", maxLines = 2 }),
-    })
+    }, { ui.row({ gap = 6 }, cards) })
   end
 
-  local function eventCard(): any
-    local tabs, hint = {}, ""
-    for _, e in ipairs(S.EVENTS) do
-      table.insert(tabs, { label = e.label, value = e.id, tooltip = e.hint })
-      if e.id == eventId then
-        hint = e.hint
-      end
-    end
-    local nodes = {
-      ui.segmented({
-        key = "event-tabs",
-        options = tabs,
-        selectedIndex = indexOf(S.EVENTS, eventId),
-        onChange = function(idx)
-          onlyAgent = nil
-          eventId = S.EVENTS[(tonumber(idx) or 0) + 1].id
-          addTo = nil
-          play(eventId)
-          onRedraw()
-        end,
-      }),
-      ui.row({ align = "center", gap = 6 }, {
-        ui.label({ text = hint, fontSize = 12, color = "on_surface_variant", flexGrow = 1, maxLines = 1 }),
-        if eventId ~= "idle" then ui.button({
-          key = "event-play",
-          text = "Play",
-          glyph = "player-play",
-          glyphSize = 13,
-          variant = "secondary",
-          controlSize = "sm",
-          onClick = function()
-            onlyAgent = nil
-            play(eventId)
-            onRedraw()
-          end,
-        }) else nil,
-        if eventId ~= "idle" then ui.button({
-          key = "event-try",
-          text = "Try on the bar",
-          glyph = "eye",
-          glyphSize = 13,
-          variant = "ghost",
-          controlSize = "sm",
-          tooltip = "Closes this panel and shows it on the real pill",
-          onClick = function()
-            common.sendServiceCmd("try_event", { event = eventId })
-            panel.close()
-          end,
-        }) else nil,
+  local function iconButton(key: string, glyph: string, tooltip: string, onClick: () -> (), on: boolean?): any
+    return ui.button({ key = key, glyph = glyph, glyphSize = 14, variant = if on then "secondary" else "ghost", controlSize = "sm", tooltip = tooltip, onClick = onClick })
+  end
+
+  -- One event in a card: its name, where a click shows it in the island, and its controls. With
+  -- `details` a last button opens them under the row; one row is open at a time.
+  local function eventRow(inCard: string, e: any, controls: { any }, details: (() -> { any })?): any
+    local id = inCard .. "_" .. e.id
+    local now = noctalia.nowMs()
+    local open = openRow == id
+    local on = open or (now < showUntil and card == inCard and eventId == e.id)
+    local row = {
+      ui.row({ key = "show-" .. id, flexGrow = 1, height = 34, align = "center", gap = 8, onClick = function()
+        show(inCard, e.id)
+        onRedraw()
+      end }, {
+        ui.glyph({ name = e.glyph, size = 15, color = if on then "primary" else "on_surface_variant" }),
+        ui.label({ text = e.label, fontSize = 13, fontWeight = if on then "semibold" else "normal", color = "on_surface", maxLines = 1 }),
       }),
     }
-    local function add(list: { any })
-      for _, node in ipairs(list) do
+    table.move(controls, 1, #controls, 2, row)
+    if details ~= nil then
+      table.insert(row, iconButton("open-" .. id, if open then "chevron-up" elseif inCard == "anim" then "adjustments-horizontal" else "pencil", if inCard == "anim" then "Colors, speed and strength" else "Change its parts", function()
+        addTo = nil
+        openRow = if open then nil else id
+        show(inCard, e.id)
+        onRedraw()
+      end, open))
+    else
+      table.insert(row, ui.box({ width = 32, height = 1, fill = "#00000000" })) -- keeps the columns straight
+    end
+    local nodes = { ui.row({ key = "row-" .. id, align = "center", gap = 6, paddingH = 8, radius = ui_h.metrics().itemRadius, fill = if on then "primary/0.10" else "#00000000" }, row) }
+    if open and details ~= nil then
+      table.insert(nodes, ui.column({ key = "details-" .. id, gap = 8, paddingH = 8, paddingV = 4 }, details()))
+    end
+    return ui.column({ key = "event-" .. id, gap = 4 }, nodes)
+  end
+
+  -- The rows of a card, without the events the pill does not show at all.
+  local function eventRows(inCard: string, row: (any) -> any): { any }
+    local out = {}
+    for _, e in ipairs(S.EVENTS) do
+      local switch = S.EVENT_SWITCH[e.id]
+      if (inCard == "text" or switch == nil or S.get(switch)) and (inCard ~= "anim" or e.id ~= "idle") then
+        table.insert(out, row(e))
+      end
+    end
+    return out
+  end
+
+  local function animRow(e: any): any
+    local color = S.DEFS["color_" .. e.id]
+    local controls = { control(S.DEFS["anim_" .. e.id]), iconButton("play-" .. e.id, "player-play", "Play", function()
+      show("anim", e.id)
+      onRedraw()
+    end) }
+    if color ~= nil then
+      local value = S.get(color.key)
+      table.insert(controls, 1, ui.row({ key = "set-" .. color.key, height = 28, align = "center", tooltip = "Color", onClick = function()
+        pickColor(color.key, value)
+      end }, { ui.box({ width = 34, height = 20, radius = 10, fill = value, border = "outline_variant", borderWidth = 1 }) }))
+    end
+    return eventRow("anim", e, controls, function()
+      local list = { S.DEFS["speed_" .. e.id], S.DEFS["strength_" .. e.id] }
+      if e.id == "working" then
+        table.insert(list, 1, S.DEFS.color_source)
+        table.insert(list, 2, S.DEFS.color_mode)
+      end
+      return rows(list)
+    end)
+  end
+
+  -- What the pill shows for an event (`inCard` "text"), or while the pointer is on it ("hover").
+  local function textRow(inCard: string, e: any): any
+    local key = inCard .. "_" .. e.id
+    local usual = inCard == "text"
+    if not usual and e.id == "notification" and S.get("hover_size") == "full" then
+      return eventRow(inCard, e, { ui.label({ text = "The whole message", fontSize = 12, color = "on_surface_variant" }) })
+    end
+    local switch = if usual then S.EVENT_SWITCH[e.id] else nil
+    local off = switch ~= nil and not S.get(switch)
+    local dots = if not usual and e.id == "working" then S.get("hover_dots") else "off"
+    local cur = S.get(key)
+    local expanded = usual and e.id == "notification" and S.get("full_message")
+
+    local names, picks, selected = {}, {}, nil
+    local function option(label: string, on: boolean, pick: () -> ())
+      table.insert(names, label)
+      table.insert(picks, pick)
+      if on and selected == nil then
+        selected = #names - 1
+      end
+    end
+    local function setText(value: any, whole: boolean)
+      if switch ~= nil then
+        S.set(switch, true)
+      end
+      if usual and e.id == "notification" then
+        S.set("full_message", whole)
+      elseif not usual and e.id == "working" then
+        S.set("hover_dots", "off")
+      end
+      save(key, value)
+    end
+    if not usual and e.id == "working" then
+      for _, o in ipairs(S.DEFS.hover_dots.options) do
+        if o.id ~= "off" then
+          option(o.label, dots == o.id, function()
+            S.set("hover_dots", o.id)
+            openRow = nil
+            show(inCard, e.id)
+          end)
+        end
+      end
+    end
+    for _, l in ipairs((if usual then S.LAYOUTS else S.HOVER_LAYOUTS)[e.id]) do
+      local on = if expanded then l.full == true else l.value ~= nil and S.sameLanes(l.value, cur)
+      option(l.label, on and not off and dots == "off", function()
+        setText(l.value or cur, l.full == true)
+      end)
+    end
+    option("Your own", not off and dots == "off" and selected == nil, function()
+      openRow, addTo = key, nil
+      setText(cur, false)
+    end)
+    if switch ~= nil then
+      option("Off", off, function()
+        openRow = nil
+        S.set(switch, false)
+        stop()
+      end)
+    end
+
+    local picker = ui.select({
+      key = "layout-" .. key,
+      width = 204,
+      options = names,
+      selectedIndex = selected or 0,
+      controlSize = "sm",
+      onChange = function(idx)
+        local i = tonumber(idx) or 0
+        if picks[i + 1] ~= nil and i ~= selected then
+          addTo = nil
+          picks[i + 1]()
+          onRedraw()
+        end
+      end,
+    })
+    return eventRow(inCard, e, { picker }, if off or expanded or dots ~= "off" then nil else function()
+      return laneEditor(key)
+    end)
+  end
+
+  local function hoverCard(): any
+    local on = S.get("hover")
+    local nodes = {}
+    if on then
+      local d, options, hint = S.DEFS.hover_size, {}, ""
+      for _, o in ipairs(d.options) do
+        table.insert(options, { label = o.label, value = o.id })
+        hint = if o.id == S.get(d.key) then o.hint else hint
+      end
+      nodes = eventRows("hover", function(e)
+        return textRow("hover", e)
+      end)
+      table.insert(nodes, 1, ui.row({ key = "row-hover_size", align = "center", gap = 10, paddingH = 8 }, {
+        ui.column({ gap = 1, flexGrow = 1 }, {
+          ui.label({ text = d.label, fontSize = 13, color = "on_surface", maxLines = 1 }),
+          ui.label({ text = hint, fontSize = 11, color = "on_surface_variant", maxLines = 2 }),
+        }),
+        ui.segmented({ key = "set-hover_size", options = options, selectedIndex = indexOf(d.options, S.get(d.key)), onChange = function(idx)
+          save(d.key, d.options[(tonumber(idx) or 0) + 1].id)
+        end }),
+      }))
+    end
+    return ui_h.card("Hover", { key = "card-hover", glyph = "pointer", gap = 4, right = control(S.DEFS.hover) }, nodes)
+  end
+
+  local function behaviorCard(): any
+    local nodes = {}
+    for _, group in ipairs(S.BEHAVIOR) do
+      table.insert(nodes, ui.label({ key = "group-" .. group.title, text = group.title, fontSize = 12, fontWeight = "semibold", color = "primary" }))
+      for _, node in ipairs(rows(group.rows)) do
         table.insert(nodes, node)
       end
     end
-
-    local switch = S.EVENT_SWITCH[eventId]
-    if switch ~= nil then
-      add(rows({ switch }))
-    end
-    if switch == nil or S.get(switch.key) then
-      if eventId ~= "idle" then
-        add(rows({ S.DEFS["anim_" .. eventId] }))
-        add(rows(S.EVENT_MAIN[eventId]))
-      end
-      table.insert(nodes, rowOf("text", "Text", "Drag the parts, or pick a ready-made layout", layoutPicker()))
-      add(laneEditor())
-      if eventId ~= "idle" then
-        table.insert(nodes, additional(eventId, function()
-          local more = rows({ S.DEFS["seconds_" .. eventId] })
-          table.insert(more, clockRow())
-          for _, node in ipairs(rows({ S.DEFS["speed_" .. eventId], S.DEFS["strength_" .. eventId] })) do
-            table.insert(more, node)
-          end
-          for _, node in ipairs(rows(S.EVENT_MORE[eventId] or {})) do
-            table.insert(more, node)
-          end
-          return more
-        end))
-      end
-    end
-    return ui_h.card("What the pill shows", { key = "card-event", glyph = "capsule-horizontal" }, nodes)
+    return ui_h.card("Behavior", { key = "card-behavior", glyph = "adjustments-horizontal" }, nodes)
   end
 
   -- ── Tab ──
-
-  local api = {}
 
   function api.showPage(id: string)
     for _, p in ipairs(PAGES) do
@@ -826,32 +919,42 @@ function M.create(onRedraw: () -> ())
     end
   end
 
+  function api.page(): string
+    return page
+  end
+
   function api.onOpen()
-    drafts = {}
-    peek, shownW = nil, nil
+    drafts, peek, pointed, openRow = {}, nil, false, nil
+    showUntil, full = 0, 0
+    swap = pillView.swapper()
+    pillView.wakeSensors()
   end
 
-  api.pinned = function(room: number): any
-    return if page == "pill" or page == "agents" then preview(room) else nil
+  -- An event is over in the island as it would be in the bar, unless it is being pointed at or tuned.
+  function api.onTick()
+    local now = noctalia.nowMs()
+    if page ~= "pill" or not previewing then
+      return
+    elseif pointed or openRow == "anim_" .. eventId then
+      showUntil = math.max(showUntil, now + 1500)
+    elseif now >= showUntil then
+      stop()
+    end
   end
 
-  -- One step of the preview's width. Returns whether it has to be drawn again.
+  -- One step of the island's movement. Returns whether it has to be drawn again.
   function api.onFrame(): boolean
     local now = noctalia.nowMs()
-    local oldW, wasPeeking = shownW, peeking
+    local wasPeeking = peeking
     peeking = pillView.peeking(peek, now)
     if peek ~= nil and now >= peek.untilMs then
       peek = nil
     end
-    if shownW ~= nil then
-      shownW = pillView.ease(shownW, wantedW, now - lastFrameMs)
-    end
-    lastFrameMs = now
-    if peek == nil and shownW == wantedW then
+    if peek == nil and not moving and peeking == wasPeeking then
       animating = false
       panel.setNeedsFrameTick(false)
     end
-    return shownW ~= oldW or peeking ~= wasPeeking
+    return moving or peeking ~= wasPeeking
   end
 
   function api.onClose()
@@ -864,36 +967,51 @@ function M.create(onRedraw: () -> ())
     return "Style: " .. S.style().label
   end
 
-  function api.build()
+  -- The pages, always in view under the header.
+  function api.pinned(): any
     local tabs = {}
     for _, p in ipairs(PAGES) do
       table.insert(tabs, { label = p.label, value = p.id })
     end
-    local nodes = {
-      ui.segmented({
-        key = "settings-pages",
-        options = tabs,
-        selectedIndex = indexOf(PAGES, page),
-        onChange = function(idx)
-          api.showPage(PAGES[(tonumber(idx) or 0) + 1].id)
-          onRedraw()
-        end,
-      }),
-    }
+    return ui.segmented({
+      key = "settings-pages",
+      options = tabs,
+      selectedIndex = indexOf(PAGES, page),
+      onChange = function(idx)
+        api.showPage(PAGES[(tonumber(idx) or 0) + 1].id)
+        onRedraw()
+      end,
+    })
+  end
+
+  function api.build()
+    local nodes = {}
     if page == "pill" then
-      table.insert(nodes, openAsCard())
-      table.insert(nodes, styleCard())
-      table.insert(nodes, eventCard())
-      table.insert(nodes, ui_h.card("Size and clock", { key = "card-size", glyph = "ruler" }, rows(S.PILL_ROWS)))
+      nodes = {
+        openAsCard(),
+        styleCard(),
+        ui_h.card("Animations", { key = "card-anim", glyph = "wave-sine", gap = 4, right = ui.button({
+          key = "event-try",
+          text = "Try on the bar",
+          glyph = "eye",
+          glyphSize = 13,
+          variant = "ghost",
+          controlSize = "sm",
+          tooltip = "Closes this panel and shows the last one on the real pill",
+          onClick = function()
+            common.sendServiceCmd("try_event", { event = if eventId ~= "idle" then eventId else "working" })
+            panel.close()
+          end,
+        }) }, eventRows("anim", animRow)),
+        ui_h.card("Default", { key = "card-text", glyph = "capsule-horizontal", gap = 4 }, eventRows("text", function(e)
+          return textRow("text", e)
+        end)),
+        hoverCard(),
+        behaviorCard(),
+      }
     else
-      for _, card in ipairs(S.PAGES[page]) do
-        if card.more then
-          table.insert(nodes, ui_h.card(nil, { key = "card-" .. card.id }, { additional(card.id, function()
-            return rows(card.rows)
-          end) }))
-        else
-          table.insert(nodes, ui_h.card(card.title, { key = "card-" .. card.title, glyph = card.glyph }, rows(card.rows)))
-        end
+      for _, group in ipairs(S.PAGES[page]) do
+        table.insert(nodes, ui_h.card(group.title, { key = "card-" .. group.title, glyph = group.glyph }, rows(group.rows)))
       end
     end
     return ui.column({ gap = 10 }, nodes)

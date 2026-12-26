@@ -53,7 +53,7 @@ def parse_notify(line):
     title = clean(summary, 80)
     if not title:
         return None
-    return {"t": "notify", "app": clean(app, 40), "title": title, "body": clean(body, 400)}
+    return {"t": "notify", "app": clean(app, 40), "title": title, "body": clean(body, 2000)}
 
 
 def parse_nmcli(out):

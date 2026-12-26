@@ -169,7 +169,7 @@ local function buildHeader(count: number, inCount: number, finished: boolean, gl
   elseif count > 0 then
     iconName = "sparkles"
     iconCol = primaryAgentColor
-    title = if count == 1 then "1 agent working" else (tostring(count) .. " agents working")
+    title = common.agentsText(count, liveState.waiting)
   end
 
   return ui.row({
@@ -327,7 +327,7 @@ local function buildBody(now: number, count: number, inCount: number, finished: 
           }) else nil,
         }),
         if elapsed ~= nil then ui.label({
-          text = elapsed,
+          text = if item.waiting then "Waiting" else elapsed,
           fontSize = 11,
           fontWeight = "medium",
           color = dotCol,

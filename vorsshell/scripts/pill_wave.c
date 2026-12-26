@@ -41,8 +41,9 @@
  *   anim_work anim_input anim_finish color_mode input_hex finish_hex n_colors hex1 [hex2 .. hex8] \
  *   pill_width
  * Each anim is `kind` or `kind:intensity:speed`; without its own values it uses the global ones.
- * A pulse_hold_s of 0 ends the running pulse with a short fade. pill_width is the pill's width on
- * screen, so dots and bars keep their shape when the 300px buffer is stretched to it.
+ * A pulse_hold_s of 0 ends the running pulse with a short fade, another value moves its end.
+ * pill_width is the pill's width on screen, so dots and bars keep their shape when the 300px buffer
+ * is stretched to it.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -1702,6 +1703,8 @@ int main(int argc, char **argv) {
     float finish_age = (pulse_start_t > 0.0) ? (float)(t - pulse_start_t) : -1.0f;
     float finish_env = 0.0f;
     if (state.pulse_hold_s <= 0.0f) pulse_end = fminf(pulse_end, finish_age + 0.85f);
+    /* A message that is held under the pointer lasts longer, or ends soon after it is let go. */
+    else if (finish_age < pulse_end) pulse_end = state.pulse_hold_s;
     bool finish_active = (finish_age >= 0.0f && finish_age < pulse_end);
     if (finish_active) {
       finish_env = smoothstep(0.0f, 0.22f, finish_age)
