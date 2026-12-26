@@ -4,7 +4,7 @@ AI agent status center pill with Google, Apple, Minimal and Custom styles, plus 
 
 ## Entries
 
-- `msereda07/vorsshell:service` — background monitor (T3 Code, Claude Code, Codex, OpenCode, Copilot CLI), wave pixel-stream companion, Gaming Mode (`sys-gaming`), fanctl, clipboard/URL automation, keep-awake, sleep hooks, notification & connection events (`pill-tool`).
+- `msereda07/vorsshell:service` — background monitor (T3 Code, Claude Code, Codex, OpenCode, Copilot CLI), wave pixel-stream companion, Gaming Mode (`sys-gaming`), fanctl, keep-awake, shelf file conversion, sleep hooks, notification & connection events (`pill-tool`).
 - `msereda07/vorsshell:island` — center bar pill widget (`capsule = true`, `capsule_padding = 0.0`).
 - `msereda07/vorsshell:hub` — unified panel with a vertical icon rail: Agents, Hardware, Shelf, one icon per tool, Settings.
 - `msereda07/vorsshell:float` — the same panel as a floating window.

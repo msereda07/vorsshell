@@ -353,6 +353,9 @@ S.PAGES = {
       def({ key = "gpu_control_enabled", t = "bool", default = true, label = "GPU tuning and lighting", hint = "NVIDIA tuning and OpenRGB" }),
       def({ key = "ddc_control_enabled", t = "bool", default = true, label = "Monitor controls", hint = "Brightness, contrast and input of external monitors (DDC/CI)" }),
     } },
+    { title = "Bluetooth", glyph = "bluetooth", rows = {
+      def({ key = "bluetooth_sleep_off", t = "bool", default = false, label = "Bluetooth off during sleep", hint = "Turned on again on wake-up" }),
+    } },
   },
   gaming = {
     { title = "While Gaming Mode is on", glyph = "device-gamepad-2", rows = {
@@ -372,17 +375,6 @@ S.PAGES = {
       def({ key = "gaming_close_apps", t = "string", default = "", label = "Close apps", hint = "App ids, separated by commas. Not restarted afterwards." }),
       def({ key = "gaming_on_enable_cmd", t = "string", default = "", label = "Command at start" }),
       def({ key = "gaming_on_disable_cmd", t = "string", default = "", label = "Command at end" }),
-    } },
-  },
-  tools = {
-    { title = "Clipboard and downloads", glyph = "clipboard", rows = {
-      def({ key = "auto_clean_url", t = "bool", default = false, label = "Clean copied links", hint = "Remove tracking parameters from links as you copy them" }),
-      def({ key = "clipboard_autoclear_seconds", t = "int", default = 0, min = 0, max = 600, step = 10, unit = "s", zero = "Never", label = "Clear the clipboard after" }),
-      def({ key = "downloads_retention_days", t = "int", default = 30, min = 1, max = 365, step = 1, unit = "days", label = "Old downloads after", hint = "The Cleaner lists chat downloads older than this" }),
-      def({ key = "bluetooth_sleep_off", t = "bool", default = false, label = "Bluetooth off during sleep", hint = "Turned on again on wake-up" }),
-    } },
-    { title = "Snippets", glyph = "scissors", rows = {
-      def({ key = "snippets_list", t = "map", default = { date = "{date}", now = "{datetime}", shrug = "¯\\_(ツ)_/¯" }, label = "Snippets", hint = "{date}, {time}, {datetime} and {clipboard} are filled in" }),
     } },
   },
 }

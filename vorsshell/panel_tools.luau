@@ -15,7 +15,7 @@ end)
 
 render = function()
   panel.render(ui.column({ gap = 10, flexGrow = 1 }, {
-    ui_h.panelHeader("Dev & System Tools", view.subtitle(), "tool", view.headerActions()),
+    ui_h.panelHeader("Ports", view.subtitle(), "plug", view.headerActions()),
     ui.scroll({ key = "tools-scroll", flexGrow = 1, gap = 10 }, {
       view.build(),
     }),

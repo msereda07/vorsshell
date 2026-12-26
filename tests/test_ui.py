@@ -63,7 +63,6 @@ noctalia = {
   osd = { show = function() end }, notify = function() end, notifyError = function(_, b) table.insert(RUNS, "error " .. b) end,
   openColorPicker = function(_, cb) cb("#112233"); return true end,
   fuzzyScore = function() return 1 end, compositor = { name = function() return "umbriel" end },
-  nightlight = { state = function() return {} end, watch = function() return 1 end, unwatch = function() end, setEnabled = function() end, setTemperature = function() end },
   layer = { show = function() end, hide = function() end, configure = function() end },
 }
 setmetatable(noctalia, { __index = function(_, k) return function() return nil end end })
@@ -90,13 +89,27 @@ local USAGE = { cards = { { id = "claude", name = "Claude", plan = "Max", window
 local LIVE = { count = 1, effectiveCount = 1, items = {}, displayItems = { { session = "x", who = "Codex", project = "api", title = "T", start = 1 } } }
 """
 
+# What a parked file can become is offered on its row, in the hub's tab and in the hover card.
+SHELF = r"""
+%s
+noctalia.state.set("shelf_items", { { id = "a", kind = "file", value = "/v/Clip.MOV" }, { id = "b", kind = "file", value = "/v/x.mp4" }, { id = "c", kind = "image", value = "/v/s.png" },
+  { id = "d", kind = "file", value = "/v/index.ts" }, { id = "e", kind = "text", value = "see clip.mov" }, { id = "f", kind = "link", value = "https://x.y/clip.mov" }, { id = "g", kind = "file", value = "/v/folder" } })
+assert(not key("convert-a-mp4"), "no ffmpeg, no offer")
+noctalia.commandExists = function(c) return c == "ffmpeg" end; noctalia.state.set("shelf_jobs", {})
+assert(key("convert-a-mp4") and key("convert-a-mp3") and key("convert-a-gif") and key("convert-c-jpg") and key("convert-c-webp"))
+assert(key("convert-a-mp4").children[1].props.text == "MP4" and key("convert-b-mp4").children[1].props.text == "Shrink")
+for _, id in ipairs({ "d", "e", "f", "g" }) do assert(not find(function(n) return string.find(tostring(n.props.key), "convert-" .. id .. "-", 1, true) ~= nil end), id) end
+key("convert-a-gif").props.onClick(); assert(S.service_cmd.action == "shelf_convert" and S.service_cmd.args.id == "a" and S.service_cmd.args.to == "gif")
+noctalia.state.set("shelf_jobs", { a = "gif" }); assert(text("Converting to GIF") and not key("convert-a-mp4") and key("convert-b-mp4"))
+"""
+
 CASES = {
-    "import": ("launcher.luau", r"""
+    "import": ("panel_hub.luau", r"""
 FILE, OLD = nil, { plugin = { anim_finish = "ocean_wave", color_notification = "#074381", wave_intensity = 105, finish_display_seconds = 5, usage_poll_minutes = 4, snippets_list = { a = "b" }, gone = 1 },
   widget = { type = "msereda07/vorsshell:island", agent_display = "number", idle_width = 108, click_action = "hub" } }
-S.settings = nil; onQuery("")
+S.settings = nil; onOpen("")
 local s = FILE; local c = s.styles.custom
-assert(s.style == "custom" and s.usage_poll_minutes == 4 and s.idle_width == 108 and s.open_as == "pill" and s.snippets_list.a == "b" and s.gone == nil)
+assert(s.style == "custom" and s.usage_poll_minutes == 4 and s.idle_width == 108 and s.open_as == "pill" and s.snippets_list == nil and s.gone == nil)
 assert(c.anim_finish == "ocean_wave" and c.color_notification == "#074381" and c.seconds_finish == 5 and c.strength_working == 105 and c.strength_connection == 105)
 assert(table.concat(c.text_working.center, ",") == "dots,count,clock" and c.anim_working == nil)
 """),
@@ -256,13 +269,13 @@ noctalia.state.set("agents_usage", USAGE); noctalia.state.set("agents_live", LIV
 noctalia.state.set("agents_input", { count = 1, displayItems = { Q } })
 S.hub_requested_tab = { seq = 99, tab = "ports" }; onOpen(""); assert(key("hub-scroll-ports"), "asked for before this panel existed"); goTab("agents")
 assert(text("Weekly limit · 71%") and text("Which one?") and not text("Last 30 days"))
-assert(key("rail-btn-gaming") and key("rail-btn-packages") and not key("rail-btn-_tools"))
-for _, id in ipairs({ "awake", "night", "clipboard", "snippets", "gaming", "capture", "media", "docker", "ports", "cleaner", "packages", "system", "shelf", "agents" }) do
+assert(key("rail-btn-gaming") and key("rail-btn-ports") and not key("rail-btn-media"))
+for _, id in ipairs({ "awake", "gaming", "docker", "ports", "system", "shelf", "agents" }) do
   key("rail-btn-" .. id).props.onClick(); assert(key("hub-scroll-" .. id), id); update()
 end
-key("rail-btn-gaming").props.onClick(); assert(text("Gaming Mode") and not text("Text Snippets"))
-for _, old in ipairs({ "sound", "windows", "nope" }) do goTab(old) end
-goTab("tools"); assert(key("hub-scroll-capture"))
+key("rail-btn-gaming").props.onClick(); assert(text("Gaming Mode") and not key("ka-toggle"))
+for _, old in ipairs({ "sound", "windows", "clipboard", "nope" }) do goTab(old) end; assert(key("hub-scroll-gaming"))
+goTab("tools"); assert(key("hub-scroll-ports"))
 -- Settings: a change is saved without Noctalia's config, which would reload the plugin and close the panel
 key("rail-btn-settings").props.onClick(); assert(key("hub-scroll-settings") and key("set-open_as"))
 key("set-open_as").props.onChange(2); assert(FILE.open_as == "float" and not ran("config-set"))
@@ -297,9 +310,7 @@ end
 key("event-tabs").props.onChange(1); key("style-apple").props.onClick()
 key("style-reset").props.onClick(); assert(not key("item-threads") and not key("style-reset"))
 for i = 0, 5 do key("event-tabs").props.onChange(i); assert(key("lanes") or i == 4, "event " .. i) end
-for i = 1, 4 do key("settings-pages").props.onChange(i); assert(find(function(n) return n.kind == "toggle" end), "page " .. i) end
-key("map-new-name-3").props.onChange("hi"); key("map-new-text-3").props.onChange("Hello"); key("map-add").props.onClick(); assert(FILE.snippets_list.hi == "Hello")
-key("map-del-hi").props.onClick(); assert(FILE.snippets_list.hi == nil and FILE.snippets_list.date)
+for i = 1, 3 do key("settings-pages").props.onChange(i); assert(find(function(n) return n.kind == "toggle" end), "page " .. i) end
 goTab("settings:gaming"); assert(key("set-gaming_dnd"))
 goTab("pill"); assert(key("hub-scroll-settings"))
 onConfigChanged(); onClose(); onOpen("embedded:gaming"); assert(key("hub-scroll-gaming"))
@@ -308,6 +319,23 @@ noctalia.state.set("cc_wave_socket", "/d/cc.sock"); update()
 local glow = key("hub-cc-glow-stream"); assert(glow and glow.props.width == 680 and glow.props.height == 520 and glow.props.opacity == 0)
 assert(key("hub-scroll-gaming") and not key("hub-root").props.border)
 """),
+    "convert": ("service.luau", r"""
+local cmd = function(a, x) noctalia.state.set("service_cmd", { seq = 1, action = a, args = x or {} }) end
+noctalia.fileExists = function() return true end; noctalia.expandPath = function(p) return p end
+cmd("shelf_add", { value = "/v/clip.mov" }); local id = S.shelf_items[1].id
+cmd("shelf_convert", { id = id, to = "mp4" }); assert(not ran("shelf-converted") and not next(S.shelf_jobs), "no ffmpeg")
+noctalia.commandExists = function() return true end
+cmd("shelf_convert", { id = id, to = "exe" }); assert(not ran("shelf-converted"), "unknown format")
+cmd("shelf_convert", { id = id, to = "mp4" }); assert(ran("/v/clip.mov mp4 msereda07/vorsshell:service " .. id) and S.shelf_jobs[id] == "mp4")
+RUNS = {}; cmd("shelf_convert", { id = id, to = "gif" }); assert(#RUNS == 0, "one at a time per file")
+noctalia.json.decode = function(v) return if v == "OK" then { path = "/v/my clip.mp4" } else { error = "It has no sound" } end
+onIpc("shelf-converted", id .. " OK"); assert(#S.shelf_items == 2 and S.shelf_items[1].label == "my clip.mp4" and not S.shelf_jobs[id])
+cmd("shelf_convert", { id = id, to = "mp3" }); onIpc("shelf-converted", id .. " BAD"); assert(ran("error clip.mov: It has no sound") and #S.shelf_items == 2 and not S.shelf_jobs[id])
+cmd("shelf_convert", { id = id, to = "mp3" }); onIpc("shelf-converted", id .. " "); assert(ran("error clip.mov: The converter stopped") and not S.shelf_jobs[id], "killed without an answer")
+onIpc("shelf-converted", "")
+"""),
+    "shelf tab": ("panel_hub.luau", SHELF % 'onOpen("shelf")'),
+    "shelf card": ("layer_shelf_card.luau", SHELF % ""),
     "shortcut": ("shortcut_gaming.luau", r"""
 noctalia.state.set("gaming_status", { active = true }); assert(S.active == true)
 onClick(); assert(S.service_cmd.action == "gaming_toggle"); onRightClick(); assert(S.hub_requested_tab.tab == "gaming")

@@ -1,6 +1,6 @@
 --!nonstrict
 -- Quick Shelf tab view: Park files, images, links, and text snippets; pin favorites,
--- open/reveal files natively, ZIP parked files via shelf-tool, share via KDE Connect,
+-- open/reveal files natively, convert and ZIP parked files via shelf-tool, share via KDE Connect,
 -- securely pair & sync across devices (TwinDesk-style mTLS + 6-digit SAS), and
 -- configure hover-edge Shelf settings right inside the Shelf section.
 
@@ -101,6 +101,8 @@ function M.create(onRedraw: () -> ())
       onRedraw()
     end
   end)
+
+  noctalia.state.watch("shelf_jobs", onRedraw)
 
   noctalia.state.watch("shelf_prefs", function(v)
     if type(v) == "table" then
@@ -536,6 +538,25 @@ function M.create(onRedraw: () -> ())
           end,
         }))
 
+        local info = {
+          ui.label({
+            text = tostring(item.label or val),
+            fontSize = 12,
+            fontWeight = "medium",
+            color = "on_surface",
+            maxLines = 1,
+          }),
+        }
+        if subLine ~= nil then
+          table.insert(info, ui.label({
+            text = subLine,
+            fontSize = 11,
+            color = "on_surface_variant",
+            maxLines = 1,
+          }))
+        end
+        table.insert(info, ui_h.convertLine(item))
+
         table.insert(listChildren, ui.row({
           key = "sh-row-" .. tostring(item.id or i),
           align = "center",
@@ -546,21 +567,7 @@ function M.create(onRedraw: () -> ())
           radius = m.itemRadius,
         }, {
           ui.glyph({ name = icon, size = 15, color = "primary" }),
-          ui.column({ gap = 1, flexGrow = 1 }, {
-            ui.label({
-              text = tostring(item.label or val),
-              fontSize = 12,
-              fontWeight = "medium",
-              color = "on_surface",
-              maxLines = 1,
-            }),
-            if subLine ~= nil then ui.label({
-              text = subLine,
-              fontSize = 11,
-              color = "on_surface_variant",
-              maxLines = 1,
-            }) else nil,
-          }),
+          ui.column({ gap = 1, flexGrow = 1 }, info),
           ui.row({ align = "center", gap = 2 }, acts),
         }))
       end

@@ -14,7 +14,6 @@ local PAGES = {
   { id = "agents", label = "Agents" },
   { id = "hardware", label = "Hardware" },
   { id = "gaming", label = "Gaming" },
-  { id = "tools", label = "Tools" },
 }
 
 -- What starts each event's preview.
@@ -81,7 +80,6 @@ function M.create(onRedraw: () -> ())
   local expanded: { [string]: boolean } = {} -- "Additional" sections, by id
   local addTo: string? = nil -- lane whose "Add" list is open
   local drafts: { [string]: any } = {} -- slider values while dragging
-  local newSnippet = { name = "", text = "" }
   local peek: { [string]: any }? = nil -- what the preview shows for a moment
   local onlyAgent: string? = nil -- family whose color was just changed
   local shownW: number? = nil -- the preview's width right now
@@ -260,72 +258,10 @@ function M.create(onRedraw: () -> ())
     })
   end
 
-  -- Snippets: name and text, one row each, plus a row to add one.
-  local function mapRows(d: any): { any }
-    local map = table.clone(S.get(d.key))
-    local names = {}
-    for name in pairs(map) do
-      table.insert(names, name)
-    end
-    table.sort(names)
-    local out = { ui.label({ text = d.hint, fontSize = 11, color = "on_surface_variant", maxLines = 2 }) }
-    for _, name in ipairs(names) do
-      table.insert(out, ui.row({ key = "map-" .. name, align = "center", gap = 8 }, {
-        ui.row({ width = 90 }, { ui.label({ text = name, fontSize = 13, color = "on_surface", maxLines = 1 }) }),
-        ui.input({
-          key = "map-text-" .. name,
-          flexGrow = 1,
-          value = tostring(map[name]),
-          placeholder = "Press Enter to save",
-          controlSize = "sm",
-          onSubmit = function(v)
-            map[name] = tostring(v)
-            save(d.key, map)
-          end,
-        }),
-        ui.button({
-          key = "map-del-" .. name,
-          glyph = "trash",
-          glyphSize = 14,
-          variant = "ghost",
-          controlSize = "sm",
-          tooltip = "Delete",
-          onClick = function()
-            map[name] = nil
-            save(d.key, map)
-          end,
-        }),
-      }))
-    end
-    local function add()
-      local name = noctalia.string.trim(newSnippet.name)
-      if name ~= "" and newSnippet.text ~= "" then
-        map[name] = newSnippet.text
-        newSnippet = { name = "", text = "" }
-        save(d.key, map)
-      end
-    end
-    local count = tostring(#names) -- a new key gives empty inputs after adding
-    table.insert(out, ui.row({ key = "map-new", align = "center", gap = 8 }, {
-      ui.input({ key = "map-new-name-" .. count, width = 90, placeholder = "Name", controlSize = "sm", onChange = function(v)
-        newSnippet.name = tostring(v)
-      end }),
-      ui.input({ key = "map-new-text-" .. count, flexGrow = 1, placeholder = "Text", controlSize = "sm", onChange = function(v)
-        newSnippet.text = tostring(v)
-      end, onSubmit = add }),
-      ui.button({ key = "map-add", glyph = "plus", glyphSize = 14, variant = "secondary", controlSize = "sm", tooltip = "Add", onClick = add }),
-    }))
-    return out
-  end
-
   local function rows(defs: { any }): { any }
     local out = {}
     for _, d in ipairs(defs) do
-      if d.t == "map" then
-        for _, node in ipairs(mapRows(d)) do
-          table.insert(out, node)
-        end
-      elseif d.when == nil or S.get(d.when) then
+      if d.when == nil or S.get(d.when) then
         table.insert(out, rowOf(d.key, d.label, d.hint, control(d)))
       end
     end

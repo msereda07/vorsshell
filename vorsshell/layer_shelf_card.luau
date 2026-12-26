@@ -3,7 +3,7 @@
 --
 -- Opened automatically when hovering the edge strip (or via click/IPC).
 -- Intentionally minimal (matching the compact Agents & Limits popup):
--- shows only parked items with quick copy/open/pin/remove actions.
+-- shows only parked items with quick copy/open/pin/remove actions and what to convert them to.
 -- Full controls, settings, and TwinDesk-style device pairing/sync live in
 -- the Shelf section of the main VorsShell panel.
 
@@ -250,6 +250,25 @@ local function render()
         end,
       }))
 
+      local info = {
+        ui.label({
+          text = common.truncate(tostring(item.label or val), 28),
+          fontSize = 12,
+          fontWeight = "medium",
+          color = "on_surface",
+          maxLines = 1,
+        }),
+      }
+      if sub ~= nil then
+        table.insert(info, ui.label({
+          text = sub,
+          fontSize = 10,
+          color = "on_surface_variant",
+          maxLines = 1,
+        }))
+      end
+      table.insert(info, ui_h.convertLine(item))
+
       table.insert(rows, ui.row({
         key = "sh-ov-row-" .. id,
         align = "center",
@@ -260,21 +279,7 @@ local function render()
         fill = if item.pinned then "primary_container/0.35" else "surface_container_high/0.62",
       }, {
         ui.glyph({ name = itemGlyph(item.kind), size = 14, color = "primary" }),
-        ui.column({ gap = 0, flexGrow = 1 }, {
-          ui.label({
-            text = common.truncate(tostring(item.label or val), 28),
-            fontSize = 12,
-            fontWeight = "medium",
-            color = "on_surface",
-            maxLines = 1,
-          }),
-          if sub ~= nil then ui.label({
-            text = sub,
-            fontSize = 10,
-            color = "on_surface_variant",
-            maxLines = 1,
-          }) else nil,
-        }),
+        ui.column({ gap = 1, flexGrow = 1 }, info),
         ui.row({ align = "center", gap = 1 }, acts),
       }))
     end
@@ -324,6 +329,8 @@ noctalia.state.watch("shelf_items", function(v)
     render()
   end
 end)
+
+noctalia.state.watch("shelf_jobs", render)
 
 noctalia.state.watch("shelf_prefs", function(v)
   if type(v) == "table" then

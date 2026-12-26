@@ -5,14 +5,14 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 ## Repo layout
 - `catalog.toml` — Noctalia plugin source catalog at repo root.
 - `vorsshell/plugin.toml` — manifest: widget/panel/service/launcher entries. It has no `[[setting]]` on purpose, see "Settings".
-- `vorsshell/service.luau` — background service: live/needs-input/full agent polling, `pill-wave.py` stream companion, `sys-fanctl`, keep-awake, clipboard/URL automation, bluetooth-on-sleep, shelf persistence & merge, `shelf-sync` daemon, pill events (`pill-tool events` → state `pill_event`), agent answers.
+- `vorsshell/service.luau` — background service: live/needs-input/full agent polling, `pill-wave.py` stream companion, `sys-fanctl`, keep-awake, bluetooth-on-sleep, shelf persistence, merge & file conversion, `shelf-sync` daemon, pill events (`pill-tool events` → state `pill_event`), agent answers.
 - `vorsshell/island.luau` — main center pill bar widget: `ui.pixelStream` light + the text lanes from `lib/pill_view.luau`.
 - `vorsshell/panel_hub.luau` — unified Control Center embedded tab (`context = "embedded"`) & standalone hub with a second thin vertical pill rail (Agents, Hardware, Shelf, every tool as its own item in a list that scrolls, then the Settings gear). Entries `hub` (out of the pill) and `float` (middle of the screen).
 - `vorsshell/panel_message.luau` — full text of a notification, grown out of the pill (Minimal style, or `full_message`). Entries `message_s/m/l`, one per height, because the host needs a fixed panel size.
 - `vorsshell/panel_menu.luau` — optional quick popup on pill click while an agent is working/waiting/done (`agent_popup_enabled`, off by default; `menu_glow`); when it is off the glow goes around the hub or the whole Control Center (`panel_glow`).
 - `vorsshell/layer_shelf_{strip,card}.luau` — `[[layer]]` edge strip that opens the minimal shelf card on hover. Their settings live in the hub's Shelf tab.
 - `vorsshell/panel_{agents,system,utilities,tools}.luau` — optional standalone individual tab panels.
-- `vorsshell/lib/{common,settings,pill_view,ui_helpers,question_card,tab_agents,tab_settings,tab_system,tab_gaming,tab_utilities,tab_shelf,tab_tools,tab_docker}.luau` — shared modules. `tab_utilities`/`tab_tools` take a `section` (one tool) or nil (all).
+- `vorsshell/lib/{common,settings,pill_view,ui_helpers,question_card,tab_agents,tab_settings,tab_system,tab_gaming,tab_utilities,tab_shelf,tab_tools,tab_docker}.luau` — shared modules. `tab_utilities` takes a `section` (one tool) or nil (all); `tab_tools` is only Ports.
 - `vorsshell/shortcut_gaming.luau` — Gaming Mode Control Center tile.
 - `vorsshell/scripts/` — `agent-usage.py`, `pill_wave.c`, `pill-wave.py`, `sys-fanctl`, `sys-gaming`, `sys-gcc`, `tool-sys`, `sys-docker` (see "Docker"), `pill-tool` (notification/connection events, answering T3 questions, focusing agent windows), `shelf-tool`, `shelf-sync` (paired-device sync: mTLS + 6-digit code, off by default, TCP 47850 / UDP 47851; no external binaries, the shell's PATH has no `openssl`).
 - `vorsshell/resources/agent-prices.json` — model pricing table.
@@ -32,6 +32,13 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - A fan helper reads its config from a file through `feedCommand`: rewrite the file for a new profile, remove it to stop the helper. Never restart a helper to change a profile.
 - `sys-fanctl` drives the motherboard fans. `sys-gcc gpu-fans` drives the NVIDIA fans, needs root and reports a failure through the IPC event `gpu-fans-failed`. Both give the fans back when their input ends or goes silent.
 - For root use `common.rootRunner()` (`root_runner()` in `sys-gaming`): `run0`, else `pkexec`. NixOS has no setuid `pkexec`. The password prompt needs a polkit agent, and Noctalia's is off by default.
+
+- `runAsync` ends every command after at most 60 s, whatever timeout you pass. Longer work runs in the background with `&` and reports back with `noctalia msg plugin ... <event>` (see `shelfConvert` and `gpu-fans-failed` in `service.luau`).
+
+## Shelf conversion
+- `common.convertFormats(item)` decides by file extension what a parked item can become, `ui_h.convertLine(item)` draws the chips in the Shelf tab and the hover card, and `shelf-tool convert` does the work. A new format: add it to `CONVERT` in `lib/common.luau` and to `RECIPES` in `shelf-tool`.
+- State `shelf_jobs` maps an item id to the format it is being converted to. The result comes back through the IPC event `shelf-converted`.
+- A conversion never replaces a file. The result goes next to the original, or into `shelf-store` when the original is a private copy there.
 
 ## Docker
 - `lib/tab_docker.luau` only draws; `scripts/sys-docker` does the work through the Engine API on the local unix socket (the CLI cannot copy a container). It never prints environment variables: they hold passwords. Forms reach it as a file that it deletes, not as arguments.

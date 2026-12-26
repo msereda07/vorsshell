@@ -1,5 +1,5 @@
 --!nonstrict
--- Shared formatting, URL cleaning, snippet expansion, animation/color catalogs,
+-- Shared formatting, file conversions, animation/color catalogs,
 -- and state command helpers for VorsShell (Noctalia v5).
 
 local M = {}
@@ -188,88 +188,32 @@ function M.formatResetUntil(epochSec: number?): string
   return string.format("resets in %dm", math.max(1, m))
 end
 
-function M.formatBytes(bytes: number?): string
-  local n = tonumber(bytes) or 0
-  if n >= 1024 ^ 3 then
-    return string.format("%.1f GiB", n / (1024 ^ 3))
-  elseif n >= 1024 ^ 2 then
-    return string.format("%.1f MiB", n / (1024 ^ 2))
-  elseif n >= 1024 then
-    return string.format("%.0f KiB", n / 1024)
+-- What `shelf-tool convert` can make of a file, by its extension. Two are missing on purpose: .ts
+-- is mostly TypeScript, and ffmpeg takes only one tile of a phone's HEIC photo.
+local CONVERT = {}
+for exts, formats in pairs({
+  ["mp4 mov mkv avi webm wmv flv m4v mpg mpeg 3gp ogv"] = { "mp4", "mp3", "gif" },
+  ["wav flac ogg opus m4a aac wma aiff"] = { "mp3" },
+  ["png bmp tif tiff"] = { "jpg", "webp" },
+  ["webp avif"] = { "jpg", "png" },
+  ["gif"] = { "mp4" },
+}) do
+  for ext in string.gmatch(exts, "%S+") do
+    CONVERT[ext] = formats
   end
-  return tostring(math.floor(n)) .. " B"
 end
 
--- Tracking parameters stripped by URL Cleaner
-local TRACKING_EXACT = {
-  fbclid = true, gclid = true, dclid = true, gbraid = true, wbraid = true,
-  msclkid = true, twclid = true, yclid = true, mc_cid = true, mc_eid = true,
-  igshid = true, si = true, spm = true, ref_src = true, ref_url = true,
-  _hsenc = true, _hsmi = true, hsctatracking = true, vero_id = true,
-  mkt_tok = true, oly_anon_id = true, oly_enc_id = true, s_cid = true,
-  rb_clickid = true, wickedid = true,
-}
-
-local function isTrackingParam(key: string): boolean
-  local k = string.lower(key)
-  if TRACKING_EXACT[k] then
-    return true
-  end
-  if string.sub(k, 1, 4) == "utm_" or string.sub(k, 1, 3) == "ga_" or string.sub(k, 1, 4) == "hsa_" then
-    return true
-  end
-  return false
+function M.fileExt(path: any): string
+  return string.lower(string.match(tostring(path), "%.(%w+)$") or "")
 end
 
--- Returns cleanedUrl, changedBool
-function M.cleanUrl(raw: string?): (string, boolean)
-  if type(raw) ~= "string" then
-    return "", false
+-- Formats to offer for a parked item; none when it is not a file or ffmpeg is not installed.
+function M.convertFormats(item: { [string]: any }): { string }
+  if item.kind ~= "file" and item.kind ~= "image" then
+    return {}
   end
-  local trimmed = noctalia.string.trim(raw)
-  if not (string.sub(trimmed, 1, 7) == "http://" or string.sub(trimmed, 1, 8) == "https://") then
-    return trimmed, false
-  end
-  local hashIdx = string.find(trimmed, "#", 1, true)
-  local beforeHash = if hashIdx then string.sub(trimmed, 1, hashIdx - 1) else trimmed
-  local fragment = if hashIdx then string.sub(trimmed, hashIdx) else ""
-  local qIdx = string.find(beforeHash, "?", 1, true)
-  if not qIdx then
-    return trimmed, false
-  end
-  local base = string.sub(beforeHash, 1, qIdx - 1)
-  local query = string.sub(beforeHash, qIdx + 1)
-  local kept = {}
-  local changed = false
-  for part in string.gmatch(query, "[^&]+") do
-    local eq = string.find(part, "=", 1, true)
-    local key = if eq then string.sub(part, 1, eq - 1) else part
-    if isTrackingParam(key) then
-      changed = true
-    else
-      table.insert(kept, part)
-    end
-  end
-  if not changed then
-    return trimmed, false
-  end
-  local out = base
-  if #kept > 0 then
-    out = out .. "?" .. table.concat(kept, "&")
-  end
-  return out .. fragment, true
-end
-
-function M.expandSnippet(template: string, clipText: string?): string
-  local out = template
-  out = string.gsub(out, "{date}", noctalia.formatTime("{:%Y-%m-%d}"))
-  out = string.gsub(out, "{time}", noctalia.formatTime("{:%H:%M}"))
-  out = string.gsub(out, "{datetime}", noctalia.formatTime("{:%Y-%m-%d %H:%M}"))
-  local clip = if type(clipText) == "string" then clipText else ""
-  out = string.gsub(out, "{clipboard}", function()
-    return clip
-  end)
-  return out
+  local formats = CONVERT[M.fileExt(item.value)]
+  return if formats ~= nil and noctalia.commandExists("ffmpeg") then formats else {}
 end
 
 function M.sendServiceCmd(action: string, args: { [string]: any }?)

@@ -185,6 +185,39 @@ function U.metricRow(label: string, value: string, valueColor: string?, key: str
   })
 end
 
+-- The line under a parked file that ffmpeg can convert: the formats to choose from, or what it is
+-- being converted to now. Nil for anything else.
+function U.convertLine(item: { [string]: any }): any
+  local jobs = noctalia.state.get("shelf_jobs")
+  local busy = if type(jobs) == "table" then jobs[tostring(item.id)] else nil
+  if busy ~= nil then
+    return ui.label({ text = "Converting to " .. string.upper(busy) .. "…", fontSize = 11, color = "primary", maxLines = 1 })
+  end
+  local formats = common.convertFormats(item)
+  if #formats == 0 then
+    return nil
+  end
+  local chips = { ui.glyph({ name = "transform", size = 12, color = "on_surface_variant" }) }
+  for _, to in ipairs(formats) do
+    local same = to == common.fileExt(item.value)
+    table.insert(chips, ui.row({
+      key = "convert-" .. tostring(item.id) .. "-" .. to,
+      paddingH = 5, -- three of them must fit in the hover card
+      paddingV = 1,
+      radius = 999,
+      fill = "primary_container/0.65",
+      align = "center",
+      tooltip = if same then "Make a smaller copy" else "Convert to " .. string.upper(to),
+      onClick = function()
+        common.sendServiceCmd("shelf_convert", { id = item.id, to = to })
+      end,
+    }, {
+      ui.label({ text = if same then "Shrink" else string.upper(to), fontSize = 10, fontWeight = "semibold", color = "primary", maxLines = 1 }),
+    }))
+  end
+  return ui.row({ align = "center", gap = 3 }, chips)
+end
+
 function U.emptyState(glyph: string, title: string, subtitle: string?)
   local items = {
     ui.glyph({ name = glyph, size = 24, color = "on_surface_variant" }),

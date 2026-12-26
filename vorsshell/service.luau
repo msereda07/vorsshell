@@ -8,8 +8,8 @@
 --   3. Managing the pill-wave companion stream (multi-animation, per-agent colors,
 --      outline cut modes, needs-input & completion pulse)
 --   4. Notification & connection effects on the pill, answering agent questions from it
---   5. Fan control (sys-fanctl), Keep Awake (systemd-inhibit), Auto URL Cleaner,
---      Clipboard Auto-Clear, Bluetooth-on-sleep, and Shelf persistence.
+--   5. Fan control (sys-fanctl), Keep Awake (systemd-inhibit), Bluetooth-on-sleep,
+--      and Shelf persistence and file conversion.
 
 local common = require("./lib/common.luau")
 local S = require("./lib/settings.luau")
@@ -53,9 +53,6 @@ local activeFinish: { [string]: any }? = nil
 local pillEvent: { [string]: any }? = nil
 local lastPulse: { [string]: any }? = nil -- what the light shows until its fade-out is over
 local pillEventsRunning = false
-
-local lastClipboardSeen = ""
-local lastClipboardChangedMs = 0
 
 local keepAwakeActive = false
 local keepAwakeUntilMs = 0
@@ -119,6 +116,7 @@ local shelfSyncStatus: { [string]: any } = {
   pendingPair = nil,
 }
 local shelfIdSeq = 0
+local shelfJobs: { [string]: string } = {} -- item id -> format it is being converted to
 local SHELF_MAX_ITEMS = 100 -- keep equal to MAX_ITEMS in scripts/shelf-sync
 local SHELF_TOMB_TTL_MS = 7 * 24 * 3600 * 1000
 
@@ -180,8 +178,6 @@ local function readCfg()
     fanCritCpu = S.get("fan_crit_cpu"),
     fanCritGpu = S.get("fan_crit_gpu"),
     fanPkexec = S.get("fan_pkexec_fallback"),
-    autoCleanUrl = S.get("auto_clean_url"),
-    clipClearSec = S.get("clipboard_autoclear_seconds"),
     btSleepOff = S.get("bluetooth_sleep_off"),
   }
 end
@@ -901,7 +897,7 @@ local function configureShelfCardLayer()
   noctalia.layer.configure("shelf_card", {
     anchors = anchors,
     margins = margins,
-    width = 332,
+    width = 344,
     height = h,
     exclusiveZone = 0,
     keyboard = "on_demand",
@@ -1223,6 +1219,54 @@ local function shelfCopyItem(item: { [string]: any })
     noctalia.copyToClipboard(val, "text/plain")
     noctalia.osd.show("copy", "Copied from Shelf")
   end
+end
+
+local function setShelfJob(id: string, to: string?)
+  shelfJobs[id] = to
+  noctalia.state.set("shelf_jobs", shelfJobs)
+end
+
+-- In the background, because the host ends a command after 60 s. The answer comes through onIpc.
+local function shelfConvert(item: { [string]: any }, to: string)
+  local id = tostring(item.id)
+  if shelfJobs[id] ~= nil or table.find(common.convertFormats(item), to) == nil then
+    return
+  end
+  setShelfJob(id, to)
+  noctalia.runAsync({
+    "/bin/sh",
+    "-c",
+    [[(out=$(python3 -I "$1" convert "$2" "$3" "$4"); noctalia msg plugin "$5" all shelf-converted "$6 $out") </dev/null >/dev/null 2>&1 &]],
+    "sh",
+    pluginDir .. "/scripts/shelf-tool",
+    shelfStoreDir,
+    tostring(item.value),
+    to,
+    common.PLUGIN_ID .. ":service",
+    id,
+  }, function() end, 5000)
+end
+
+-- `payload`: the item's id and what `shelf-tool convert` printed (nothing when it was killed).
+local function shelfConverted(payload: string)
+  local id, json = string.match(payload, "^(%S+)%s*(.*)$")
+  if id == nil then
+    return
+  end
+  setShelfJob(id, nil)
+  local res = if json ~= "" then noctalia.json.decode(json) else nil
+  if type(res) == "table" and type(res.path) == "string" then
+    shelfAdd(res.path, nil)
+    noctalia.osd.show("transform", "Converted to " .. (string.match(res.path, "([^/]+)$") or res.path))
+    return
+  end
+  local name = "File"
+  for _, item in ipairs(shelfItems) do
+    if tostring(item.id) == id then
+      name = tostring(item.label)
+    end
+  end
+  noctalia.notifyError("Shelf", name .. ": " .. (if type(res) == "table" and res.error then tostring(res.error) else "The converter stopped"))
 end
 
 function onShelfNotifyAction(actionId, _ctx)
@@ -2054,15 +2098,6 @@ handleCommand = function(action: string, args: { [string]: any })
   elseif action == "dismiss_finish" then
     dismissFinishPulse()
     writeWaveState()
-  elseif action == "clean_url" then
-    local clip = noctalia.clipboardText()
-    local cleaned, changed = common.cleanUrl(clip)
-    if changed then
-      noctalia.copyToClipboard(cleaned, "text/plain")
-      noctalia.osd.show("link", "Cleaned URL")
-    else
-      noctalia.osd.show("link", "URL already clean")
-    end
   elseif action == "keep_awake_start" then
     startKeepAwake(tonumber(args.minutes) or 0)
     noctalia.osd.show("coffee", if (tonumber(args.minutes) or 0) > 0 then ("Keep awake " .. tostring(args.minutes) .. "m") else "Keep awake on")
@@ -2108,6 +2143,13 @@ handleCommand = function(action: string, args: { [string]: any })
     for _, item in ipairs(shelfItems) do
       if item.id == args.id then
         shelfCopyItem(item)
+        break
+      end
+    end
+  elseif action == "shelf_convert" then
+    for _, item in ipairs(shelfItems) do
+      if item.id == args.id then
+        shelfConvert(item, tostring(args.to))
         break
       end
     end
@@ -2195,35 +2237,6 @@ noctalia.state.watch("service_cmd", function(cmd)
   end
 end)
 
--- ── Clipboard automation ─────────────────────────────────────────────────────
-
-local function tickClipboard(now: number)
-  local cfg = readCfg()
-  if not cfg.autoCleanUrl and cfg.clipClearSec <= 0 then
-    return
-  end
-  local clip = noctalia.clipboardText() or ""
-  if clip ~= lastClipboardSeen then
-    lastClipboardSeen = clip
-    lastClipboardChangedMs = now
-    if cfg.autoCleanUrl and clip ~= "" then
-      local cleaned, changed = common.cleanUrl(clip)
-      if changed then
-        lastClipboardSeen = cleaned
-        noctalia.copyToClipboard(cleaned, "text/plain")
-        noctalia.osd.show("link", "Cleaned URL")
-      end
-    end
-  elseif cfg.clipClearSec > 0 and clip ~= "" and lastClipboardChangedMs > 0 then
-    if now - lastClipboardChangedMs >= cfg.clipClearSec * 1000 then
-      lastClipboardSeen = ""
-      lastClipboardChangedMs = 0
-      noctalia.copyToClipboard("", "text/plain")
-      noctalia.osd.show("clipboard", "Clipboard cleared", { inactive = true })
-    end
-  end
-end
-
 -- ── Lifecycle callbacks ──────────────────────────────────────────────────────
 
 function update()
@@ -2254,8 +2267,6 @@ function update()
   if not shelfSyncRunning and now >= shelfSyncRetryAtMs then
     ensureShelfSyncDaemon()
   end
-
-  tickClipboard(now)
 end
 
 local function applySettings()
@@ -2345,8 +2356,6 @@ function onIpc(event, payload)
     handleCommand("clear_previews", {})
   elseif event == "dismiss" then
     handleCommand("dismiss_finish", {})
-  elseif event == "clean-url" then
-    handleCommand("clean_url", {})
   elseif event == "keep-awake" then
     if payload == "stop" or payload == "off" then
       handleCommand("keep_awake_stop", {})
@@ -2393,6 +2402,8 @@ function onIpc(event, payload)
     else
       handleCommand("set_panel_glow", {})
     end
+  elseif event == "shelf-converted" then
+    shelfConverted(tostring(payload or ""))
   elseif event == "shelf-toggle" then
     handleCommand("shelf_overlay_toggle", {})
   elseif event == "shelf-open" then
@@ -2430,6 +2441,7 @@ S.load(true)
 noctalia.setUpdateInterval(1000)
 loadShelfPrefs()
 loadShelf()
+noctalia.state.set("shelf_jobs", shelfJobs)
 publishShelfOverlay()
 configureShelfStripLayer()
 ensureShelfSyncDaemon()
