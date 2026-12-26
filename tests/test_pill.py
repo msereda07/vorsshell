@@ -30,7 +30,7 @@ def notify(summary, body="", hints=None, member="Notify"):
 
 
 def test_notifications():
-    assert pill.parse_notify(notify("<b>Hi</b>", "a &amp;\n b")) == {"t": "notify", "app": "App", "title": "Hi", "body": "a & b"}
+    assert pill.parse_notify(notify("<b>Hi</b>", "a &amp;\n b")) == {"t": "notify", "app": "App", "title": "Hi", "body": "a & b", "replaces": 0}
     assert pill.parse_notify(notify("Vol", hints={"x-canonical-private-synchronous": {}})) is None
     assert pill.parse_notify(notify("")) is None
     assert pill.parse_notify(notify("x", member="CloseNotification")) is None
@@ -53,6 +53,131 @@ def test_connections():
 
 def ago(seconds):
     return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - seconds))
+
+
+def node(i, cls, **props):
+    return {"id": i, "type": "PipeWire:Interface:Node", "info": {"props": dict({"media.class": cls}, **{k.replace("_", "."): v for k, v in props.items()})}}
+
+
+def link(i, out, into, state="active"):
+    return {"id": i, "type": "PipeWire:Interface:Link", "info": {"output-node-id": out, "input-node-id": into, "state": state}}
+
+
+def test_pipewire_capture():
+    mic, sink = node(1, "Audio/Source"), node(2, "Audio/Sink")
+    cam, screen = node(3, "Video/Source", device_api="v4l2"), node(4, "Video/Source")
+    app = node(10, "Stream/Input/Audio", application_name="Firefox")
+    video = node(11, "Stream/Input/Video", application_name="OBS Studio")
+
+    def users(*objs):
+        g = pill.Graph()
+        g.update([mic, sink, cam, screen, app, video, *objs])
+        return g.users()
+
+    assert users() == set(), "open, but not connected"
+    assert users(link(20, 1, 10)) == {("mic", "Firefox")}
+    assert users(link(20, 1, 10, "paused")) == set(), "muted in the app"
+    assert users(link(20, 2, 10)) == set(), "what the speakers play is not the microphone"
+    assert users(link(20, 3, 11), link(21, 4, 11)) == {("camera", "OBS Studio"), ("screen", "OBS Studio")}
+    meter = node(12, "Stream/Input/Audio", application_name="Volume Control", stream_monitor=True)
+    noise = node(13, "Stream/Input/Audio", node_name="rnnoise", **{"node.link-group": "filter-chain-1"})
+    split = node(14, "Stream/Input/Audio/Internal", node_name="split")
+    assert users(meter, noise, split, link(20, 1, 12), link(21, 1, 13), link(22, 1, 14)) == set(), "level meters and filters are not apps"
+
+    g = pill.Graph()
+    g.update([mic, app, link(20, 1, 10)])
+    g.update([{"id": 20, "info": None}])
+    assert g.users() == set(), "a link that is gone"
+    # The stream comes as lines; a list ends with a lone bracket.
+    lines = json.dumps([mic, app, link(20, 1, 10)], indent=2).encode().split(b"\n")
+    assert [g.feed(line) for line in lines] == [False] * (len(lines) - 1) + [True]
+    assert g.users() == {("mic", "Firefox")}
+
+
+def test_app_names():
+    def name(app, binary=""):
+        return pill.app_name({"application.name": app, "application.process.binary": binary})
+    assert name("Firefox", "firefox") == "Firefox"
+    assert name("WEBRTC VoiceEngine", ".Discord-wrapped") == "Discord"
+    assert name("Chromium input", "chromium") == "Chromium" and name("Google Chrome input") == "Google Chrome"
+    assert name("gsr-default_input", "gpu-screen-recorder") == "Gpu-screen-recorder"
+    assert name("ALSA plug-in [arecord]", "arecord") == "Arecord" and name("", "") == "An app"
+
+
+def test_recorders():
+    assert pill.is_recording(["/nix/store/x/bin/.wrapped/gpu-screen-recorder", "-w", "screen", "-o", "a.mp4"])
+    assert not pill.is_recording(["gpu-screen-recorder", "-w", "screen", "-r", "30", "-o", "dir"]), "a replay buffer always runs"
+    assert not pill.is_recording(["gpu-screen-recorder", "--list-monitors"])
+    assert not pill.is_recording(["gpu-screen-recorder-gtk", "-w"]), "only its window"
+    assert pill.is_recording(["/nix/store/x/bin/.wf-recorder-wrapped"])
+    assert not pill.is_recording(["vim", "wf-recorder"]) and not pill.is_recording([])
+
+
+def test_stop():
+    real = pill.recorder_pids, pill.run
+    try:
+        # A recorder saves its file on SIGINT and ends; a real one may run right now, so only this one is seen.
+        with tempfile.TemporaryDirectory() as d:
+            code = "import signal,sys,time\nsignal.signal(signal.SIGINT, lambda *_: (open(sys.argv[1], 'w').close(), sys.exit()))\nprint(1, flush=True)\ntime.sleep(20)"
+            p = subprocess.Popen([sys.executable, "-c", code, d + "/saved"], stdout=subprocess.PIPE)
+            p.stdout.readline()
+            pill.recorder_pids = lambda: [p.pid] if p.poll() is None else []
+            assert pill.stop_recording() is None and os.path.exists(d + "/saved")
+            assert pill.stop_recording() == "No recording is running."
+            stubborn = subprocess.Popen([sys.executable, "-c", "import signal,time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\nprint(1, flush=True)\ntime.sleep(20)"], stdout=subprocess.PIPE)
+            stubborn.stdout.readline()
+            pill.recorder_pids = lambda: [stubborn.pid]
+            assert pill.stop_recording(0.2) == "The recorder does not stop."
+            stubborn.kill()
+        # A share ends with the app's own stream. Its camera, its microphone and other apps go on.
+        objs = [node(1, "Video/Source"), node(2, "Video/Source", device_api="v4l2"), node(10, "Stream/Input/Video", application_name="Firefox"),
+                node(11, "Stream/Input/Video", application_name="Firefox"), node(12, "Stream/Input/Video", application_name="OBS")]
+        links, gone = [link(20, 1, 10), link(21, 2, 11), link(22, 1, 12)], []
+
+        def fake(argv, **_):
+            if argv[0] == "pw-cli":
+                gone.append(argv[1:])
+                links.pop(0)
+            return subprocess.CompletedProcess(argv, 0, json.dumps(objs + links), "")
+        pill.run = fake
+        assert pill.stop_sharing("Firefox") is None and gone == [["destroy", "10"]]
+        assert pill.stop_sharing("Firefox") == "Firefox does not share the screen." and len(gone) == 1
+    finally:
+        pill.recorder_pids, pill.run = real
+
+
+def test_camera_users():
+    with tempfile.TemporaryDirectory() as proc:
+        for pid, comm, target in ((10, "firefox", "/dev/video0"), (11, "pipewire", "/dev/video0"), (12, "vim", "/dev/null")):
+            os.makedirs("%s/%d/fd" % (proc, pid))
+            os.symlink(target, "%s/%d/fd/3" % (proc, pid))
+            with open("%s/%d/comm" % (proc, pid), "w") as f:
+                f.write(comm + "\n")
+            with open("%s/%d/cmdline" % (proc, pid), "w") as f:
+                f.write("/usr/bin/" + comm + "\0--x\0")
+        assert pill.camera_users(proc) == {("camera", "Firefox")}, "PipeWire opens it for others"
+
+
+def test_capture_state():
+    c = pill.Capture(now=lambda: 100.0)
+    assert c.found("pw", set()) is None, "nothing to say at the start"
+    assert c.found("pw", {("mic", "Firefox")}) == {"t": "capture", "items": [{"kind": "mic", "app": "Firefox", "start": 100.0}]}
+    assert c.found("pw", {("mic", "Firefox")}) is None, "no change"
+    c.now = lambda: 160.0
+    ev = c.found("rec", {("screen", "")}, {("screen", ""): 42.0})
+    assert ev["items"] == [{"kind": "mic", "app": "Firefox", "start": 100.0}, {"kind": "screen", "app": "", "start": 42.0}]
+    assert c.found("cam", {("camera", "Zoom")})["items"][0]["start"] == 160.0
+    # The same camera seen in two ways is one camera, until both say it is off.
+    assert c.found("pw", {("mic", "Firefox"), ("camera", "Zoom")}) is None and c.found("cam", set()) is None
+    assert [i["kind"] for i in c.found("pw", set())["items"]] == ["screen"]
+    assert c.found("rec", {("screen", "")}, {("screen", ""): 42.01}) is None
+    assert c.found("rec", {("screen", "")}, {("screen", ""): 50.0})["items"][0]["start"] == 50.0, "stopped and started again between two looks"
+    assert c.found("rec", set())["items"] == []
+    # A recorder that uses the portal and the microphone is one recording, not three things.
+    mine, rec = {("screen", "gpu-screen-recorder"), ("mic", "Gpu-screen-recorder"), ("mic", "Discord")}, {("screen", ""): 60.0}
+    ev = c.found("pw", mine | set(rec), rec)
+    assert [(i["kind"], i["app"]) for i in ev["items"]] == [("mic", ""), ("mic", "Discord"), ("screen", "")]
+    assert [(i["kind"], i["app"]) for i in c.found("pw", mine)["items"]] == [("mic", "Discord"), ("mic", "Gpu-screen-recorder")], "a replay buffer"
 
 
 def make_db(path, questions, kind="user_input", status="pending"):

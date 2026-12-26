@@ -7,7 +7,8 @@
 --   2. Full incremental usage, API cost & plan-limit aggregation
 --   3. Managing the pill-wave companion stream (multi-animation, per-agent colors,
 --      outline cut modes, needs-input & completion pulse)
---   4. Notification & connection effects on the pill, answering agent questions from it
+--   4. Notification, connection & microphone/camera/recording effects on the pill, answering
+--      agent questions from it
 --   5. Fan control (sys-fanctl), Keep Awake (systemd-inhibit), Auto URL Cleaner,
 --      Clipboard Auto-Clear, Bluetooth-on-sleep, and Shelf persistence.
 
@@ -49,10 +50,13 @@ local previewColorMode: string? = nil
 local liveData: { [string]: any } = { count = 0, effectiveCount = 0, items = {}, updatedAt = 0, demo = false }
 local inputData: { [string]: any } = { count = 0, effectiveCount = 0, items = {}, demo = false }
 local usageData: { [string]: any }? = nil
-local activeFinish: { [string]: any }? = nil
-local pillEvent: { [string]: any }? = nil
+local message: { [string]: any }? = nil -- the one-off message in the pill, see "Messages"
 local lastPulse: { [string]: any }? = nil -- what the light shows until its fade-out is over
 local pillEventsRunning = false
+local captures: { any } = {} -- what `pill-tool events` sees in use: { kind, app, start }
+local shownCaptures: { [string]: boolean } = {} -- the ones the pill already shows
+local demoCaptures: { any }? = nil
+local stopping: { [string]: boolean } = {} -- recordings and shares that were asked to end
 
 local lastClipboardSeen = ""
 local lastClipboardChangedMs = 0
@@ -173,6 +177,8 @@ local function readCfg()
     connPill = S.get("conn_pill_enabled"),
     connNetwork = S.get("conn_pill_network"),
     connBluetooth = S.get("conn_pill_bluetooth"),
+    capturePill = S.get("capture_pill_enabled"),
+    captureIgnoreApps = splitCsv(S.get("capture_ignore_apps")),
     extraClaudeHomes = splitCsv(S.get("extra_claude_homes")),
     extraCodexHomes = splitCsv(S.get("extra_codex_homes")),
     fanEnabled = S.get("fan_control_enabled"),
@@ -244,17 +250,14 @@ local function writeWaveState()
   -- Waiting agents get a light that stands still, unless the user turned the light off.
   local waiting = liveData.waiting and S.get("anim_working") ~= "none"
 
-  -- One pulse, shared: an agent finishing wins over a notification or connection event. After it
-  -- ended, 0 seconds lets the light fade out in the color it had.
-  local pulse = { event = "finish", seconds = 0 }
-  if activeFinish ~= nil then
-    pulse = { event = "finish", seconds = activeFinish.seconds }
-    lastPulse = pulse
-  elseif pillEvent ~= nil then
-    pulse = { event = pillEvent.kind, seconds = pillEvent.seconds }
+  -- One pulse, for whatever message is shown. After it ended, 0 seconds lets the light fade out in
+  -- the color it had.
+  local pulse = { event = "finish", seconds = 0, colorKey = "color_finish" }
+  if message ~= nil then
+    pulse = { event = message.kind, seconds = message.seconds, colorKey = message.colorKey }
     lastPulse = pulse
   elseif lastPulse ~= nil then
-    pulse = { event = lastPulse.event, seconds = 0 }
+    pulse = { event = lastPulse.event, seconds = 0, colorKey = lastPulse.colorKey }
   end
   local effColorMode = previewColorMode or S.get("color_mode")
 
@@ -279,7 +282,7 @@ local function writeWaveState()
     layerToken(pulse.event),
     common.COLOR_MODE_INDEX[effColorMode],
     common.stripHash(cfg.colorNeedsInput),
-    common.stripHash(S.get("color_" .. pulse.event)),
+    common.stripHash(S.get(pulse.colorKey)),
     #hexParts,
     table.concat(hexParts, " "),
     tonumber(noctalia.state.get("pill_width")) or 0
@@ -333,12 +336,169 @@ local function ensureWaveCompanion()
   end)
 end
 
--- ── Agent Finish Pulse & Message ─────────────────────────────────────────────
+-- ── Messages ─────────────────────────────────────────────────────────────────
+-- A finished agent, a notification, a connection and something new in use take turns in the pill:
+-- each stays its own time, but only `min_seconds` while another one waits. One that stays until it
+-- is clicked steps aside for the others and comes back after them.
+
+local MAX_WAITING = 5
+local UPDATE_MS = 1000
+local waiting: { any } = {} -- not shown yet, the oldest first
+local kept: { any } = {} -- stepped aside, the newest last
+local quietUntilMs = 0 -- a click leaves the pill empty for a moment, and a panel the time to close
+
+local function push(list: { any }, msg: { [string]: any })
+  table.insert(list, msg)
+  if #list > MAX_WAITING then
+    table.remove(list, 1)
+  end
+end
+
+local pace = UPDATE_MS
+local function setPace()
+  local ms = if #waiting > 0 or (message ~= nil and not message.sticky) then 200 else UPDATE_MS
+  if ms ~= pace then
+    pace = ms
+    noctalia.setUpdateInterval(ms)
+  end
+end
+
+local function publishMessage()
+  local finish = if message ~= nil and message.kind == "finish" then message else nil
+  local event = if finish == nil then message else nil
+  -- The new one first, or the pill would start to show the clock in between.
+  if finish ~= nil then
+    noctalia.state.set("agent_finish", finish)
+    noctalia.state.set("pill_event", nil)
+  else
+    noctalia.state.set("pill_event", event)
+    noctalia.state.set("agent_finish", nil)
+  end
+  writeWaveState()
+  setPace()
+end
+
+local function showMessage(msg: { [string]: any }?)
+  message = msg
+  if msg ~= nil then
+    msg.startedAtMs = noctalia.nowMs()
+    msg.expiresAtMs = msg.startedAtMs + msg.seconds * 1000
+    msg.dueMs = nil
+    -- Only the first time: one that comes back has been read, so the next need not wait for it.
+    msg.turnUntilMs = msg.turnUntilMs or msg.startedAtMs + S.get("min_seconds") * 1000
+    pulseSeq += 1
+  end
+  publishMessage()
+end
+
+-- Gives the next message its turn, if it is time.
+local function nextMessage()
+  local now = noctalia.nowMs()
+  local cur = message
+  if cur == nil then
+    if now < quietUntilMs or #waiting + #kept == 0 then
+      return
+    end
+  elseif now < cur.expiresAtMs then
+    if #waiting == 0 or now < math.max(cur.turnUntilMs, cur.heldUntilMs or 0) then
+      return
+    elseif cur.sticky and (cur.id == nil or cur.id ~= waiting[1].id) then
+      push(kept, cur)
+    end
+  end
+  showMessage(table.remove(waiting, 1) or table.remove(kept))
+end
+
+-- Takes messages back before their time.
+local function dropMessages(which: ({ [string]: any }) -> boolean)
+  for _, list in ipairs({ waiting, kept }) do
+    for i = #list, 1, -1 do
+      if which(list[i]) then
+        table.remove(list, i)
+      end
+    end
+  end
+  if message ~= nil and which(message) then
+    message = nil
+    nextMessage()
+    if message == nil then
+      publishMessage()
+    end
+  end
+end
+
+-- msg: kind (as in S.EVENTS), what the pill shows, and optionally colorKey; id (a newer message with
+-- the same one replaces it); update (it does so at once, for progress); test (a preview, which
+-- `clear_previews` ends) and now (a preview that does not wait for its turn).
+local function addMessage(msg: { [string]: any })
+  eventSeq += 1
+  msg.seq = eventSeq
+  msg.seconds = messageSeconds(msg.kind)
+  msg.sticky = S.get("seconds_" .. msg.kind) == 0
+  msg.colorKey = msg.colorKey or ("color_" .. msg.kind)
+  msg.color = msg.color or S.get(msg.colorKey)
+  local cur = message
+  if msg.now then
+    if cur ~= nil and not cur.test then
+      if cur.sticky then
+        push(kept, cur)
+      else
+        table.insert(waiting, 1, cur)
+      end
+    end
+    message = nil
+    dropMessages(function(m)
+      return m.test == true
+    end)
+    showMessage(msg)
+    return
+  end
+  if msg.id ~= nil then
+    for _, list in ipairs({ waiting, kept }) do
+      for i = #list, 1, -1 do
+        if list[i].id == msg.id then
+          table.remove(list, i)
+        end
+      end
+    end
+    if msg.update and cur ~= nil and cur.id == msg.id then
+      showMessage(msg)
+      return
+    end
+  end
+  -- ponytail: when more wait, the oldest is not shown. Noctalia's own history still has it.
+  push(waiting, msg)
+  nextMessage()
+  setPace()
+end
+
+local function dismissMessage()
+  message = nil
+  quietUntilMs = noctalia.nowMs() + 400
+  publishMessage()
+end
+
+-- A message stays while the pointer is on the pill, and a moment longer, so there is time to read
+-- it. At most a minute: a pill that is gone never says that the pointer left.
+local function holdMessage(on: boolean)
+  local now = noctalia.nowMs()
+  local msg = message
+  if msg == nil or now >= msg.expiresAtMs then
+    return
+  end
+  msg.heldUntilMs = now + (if on then 60000 else 1500)
+  if not msg.sticky then
+    msg.dueMs = msg.dueMs or msg.expiresAtMs
+    msg.expiresAtMs = math.max(msg.dueMs, msg.heldUntilMs)
+    msg.seconds = (msg.expiresAtMs - msg.startedAtMs) / 1000 -- the light stays as long
+    publishMessage()
+  end
+end
+
+-- ── A finished agent ─────────────────────────────────────────────────────────
 
 local function triggerFinishPulse(info: { [string]: any })
   local cfg = readCfg()
-  local now = noctalia.nowMs()
-  pulseSeq += 1
   local who = tostring(info.who or "Agent")
   local proj = tostring(info.project or "")
   local title = tostring(info.title or "")
@@ -349,10 +509,9 @@ local function triggerFinishPulse(info: { [string]: any })
     shortMsg = string.format("%s stopped · %s", common.truncate(subject, 20), durStr)
   end
 
-  local seconds = messageSeconds("finish")
-  activeFinish = {
-    seq = pulseSeq,
-    key = tostring(info.key or ("pulse-" .. tostring(pulseSeq))),
+  addMessage({
+    kind = "finish",
+    key = tostring(info.key),
     who = who,
     project = proj,
     title = title,
@@ -362,13 +521,9 @@ local function triggerFinishPulse(info: { [string]: any })
     message = shortMsg,
     family = info.family,
     color = familyHex(cfg, info.family, who),
-    startedAtMs = now,
-    seconds = seconds,
-    sticky = S.get("seconds_finish") == 0,
-    expiresAtMs = now + seconds * 1000,
-  }
-  noctalia.state.set("agent_finish", activeFinish)
-  writeWaveState()
+    test = info.test,
+    now = info.now,
+  })
 
   if cfg.notifyOnFinish then
     local body = who .. " · " .. (if proj ~= "" then proj else (if title ~= "" then title else "task")) .. " (" .. durStr .. ")"
@@ -383,13 +538,6 @@ end
 function onAgentNotifyAction(actionId, _ctx)
   if actionId == "open" then
     common.openHub("agents")
-  end
-end
-
-local function dismissFinishPulse()
-  if activeFinish ~= nil then
-    activeFinish = nil
-    noctalia.state.set("agent_finish", nil)
   end
 end
 
@@ -433,52 +581,129 @@ local function connGlyph(kind: string, name: string): string?
   return CONN_GLYPHS[kind]
 end
 
-local function setPillEvent(ev: { [string]: any }?)
-  pillEvent = ev
-  if ev ~= nil then
-    eventSeq += 1
-    ev.seq = eventSeq
-    ev.seconds = messageSeconds(ev.kind)
-    ev.sticky = S.get("seconds_" .. ev.kind) == 0
-    ev.color = S.get("color_" .. ev.kind)
-    ev.startedAtMs = noctalia.nowMs()
-    ev.expiresAtMs = ev.startedAtMs + ev.seconds * 1000
-    if activeFinish == nil then
-      pulseSeq += 1
+local function isListed(apps: { string }, app: string): boolean
+  for _, name in ipairs(apps) do
+    if string.lower(name) == string.lower(app) then
+      return true
     end
   end
-  noctalia.state.set("pill_event", ev)
-  writeWaveState()
+  return false
 end
 
--- A message stays while the pointer is on the pill, and a moment longer, so there is time to read
--- it. At most a minute: a pill that is gone never says that the pointer left.
-local function holdMessage(on: boolean)
-  local now = noctalia.nowMs()
-  local msg = activeFinish or pillEvent
-  if msg == nil or msg.sticky or now >= msg.expiresAtMs then
-    return
-  end
-  msg.dueMs = msg.dueMs or msg.expiresAtMs
-  msg.expiresAtMs = math.max(msg.dueMs, now + (if on then 60000 else 1500))
-  msg.seconds = (msg.expiresAtMs - msg.startedAtMs) / 1000 -- the light stays as long
-  noctalia.state.set(if msg == activeFinish then "agent_finish" else "pill_event", msg)
-  writeWaveState()
+local function captureId(item: { [string]: any }): string
+  return tostring(item.kind) .. "|" .. tostring(item.app)
 end
 
--- `ev` is one line from `pill-tool events`.
-local function handlePillEvent(ev: { [string]: any })
-  local cfg = readCfg()
-  if ev.t == "notify" and cfg.notifPill then
-    local app, title, body = tostring(ev.app or ""), tostring(ev.title or ""), tostring(ev.body or "")
-    for _, skip in ipairs(cfg.notifIgnoreApps) do
-      if string.lower(skip) == string.lower(app) then
-        return
+-- One message per app. What it starts bit by bit, like its camera and then its microphone, goes into
+-- the message that is there already. `new`: captureId -> true, the others of `items` are not new.
+local function showCaptures(items: { any }, new: { [string]: boolean })
+  local told = table.clone(new)
+  for _, list in ipairs({ { message }, waiting, kept }) do
+    for _, msg in ipairs(list) do
+      for _, item in ipairs(if msg.kind == "capture" and not msg.test then msg.items else {}) do
+        told[captureId(item)] = true
       end
     end
+  end
+  local done = {}
+  for _, first in ipairs(items) do
+    if new[captureId(first)] and not done[first.app] then
+      done[first.app] = true
+      local used = {}
+      for _, item in ipairs(items) do
+        if item.app == first.app and told[captureId(item)] then
+          table.insert(used, item)
+        end
+      end
+      addMessage({ kind = "capture", id = "capture/" .. first.app, update = true, items = used, colorKey = "color_" .. used[1].kind })
+    end
+  end
+end
+
+-- The pill keeps an icon for everything in use (state `pill_capture`). Something new also gets the
+-- light and its text for a few seconds.
+local function publishCaptures()
+  local cfg = readCfg()
+  local items, new, shown = {}, {}, {}
+  for _, c in ipairs(S.CAPTURES) do
+    for _, item in ipairs(if cfg.capturePill and S.get("capture_" .. c.id) then captures else {}) do
+      if item.kind == c.id and not isListed(cfg.captureIgnoreApps, tostring(item.app)) then
+        shown[captureId(item)] = true
+        item.stopping = stopping[captureId(item)]
+        table.insert(items, item)
+        if not shownCaptures[captureId(item)] then
+          new[captureId(item)] = true
+        end
+      end
+    end
+  end
+  shownCaptures = shown
+  noctalia.state.set("pill_capture", demoCaptures or items)
+  showCaptures(items, new)
+  -- What is over before its text is, or before its turn.
+  dropMessages(function(msg)
+    if msg.kind ~= "capture" or msg.test then
+      return false
+    end
+    for _, item in ipairs(msg.items) do
+      if not shown[captureId(item)] then
+        return true
+      end
+    end
+    return false
+  end)
+end
+
+local function toolError(res: any): string
+  local msg = noctalia.string.trim(tostring(res.stdout or ""))
+  return if msg ~= "" then msg else "Something went wrong."
+end
+
+-- Ends a recording, or an app's screen share.
+local function stopCapture(item: { [string]: any })
+  local id = captureId(item)
+  if demoCaptures ~= nil or stopping[id] then
+    return
+  end
+  stopping[id] = true
+  publishCaptures()
+  noctalia.runAsync({ "python3", "-I", pillTool, "stop", tostring(item.app or "") }, function(res)
+    stopping[id] = nil
+    if res.exitCode == 0 then
+      -- `pill-tool events` notices it too, but looks for recorders only every 2 seconds.
+      for i = #captures, 1, -1 do
+        if captureId(captures[i]) == id then
+          table.remove(captures, i)
+        end
+      end
+    else
+      noctalia.notifyError("VorsShell", toolError(res))
+    end
+    publishCaptures()
+  end, 20000)
+end
+
+-- `ev` is one line from `pill-tool events`. `test` and `now`: see addMessage.
+local function handlePillEvent(ev: { [string]: any })
+  local cfg = readCfg()
+  if ev.t == "capture" then
+    captures = if type(ev.items) == "table" then ev.items else {}
+    publishCaptures()
+    return
+  end
+  if ev.t == "notify" and cfg.notifPill then
+    local app, title, body = tostring(ev.app or ""), tostring(ev.title or ""), tostring(ev.body or "")
+    if isListed(cfg.notifIgnoreApps, app) then
+      return
+    end
     local long = body ~= "" or common.len(title) > 34
-    setPillEvent({
+    local replaces = tonumber(ev.replaces) or 0
+    addMessage({
       kind = "notification",
+      id = if replaces > 0 then app .. "/" .. tostring(replaces) else nil,
+      update = true,
+      test = ev.test,
+      now = ev.now,
       glyph = "bell",
       app = if app ~= "" then app else "Notification",
       title = title,
@@ -494,8 +719,11 @@ local function handlePillEvent(ev: { [string]: any })
     if not allowed or glyph == nil then
       return
     end
-    setPillEvent({
+    addMessage({
       kind = "connection",
+      id = tostring(ev.kind) .. "/" .. name,
+      test = ev.test,
+      now = ev.now,
       glyph = glyph,
       up = ev.up == true,
       message = common.truncate(name, 24),
@@ -506,7 +734,7 @@ end
 -- A stream cannot be stopped from here, so turning the effects off only ignores its events.
 local function ensurePillEvents()
   local cfg = readCfg()
-  if pillEventsRunning or not (cfg.notifPill or cfg.connPill) then
+  if pillEventsRunning or not (cfg.notifPill or cfg.connPill or cfg.capturePill) then
     return
   end
   pillEventsRunning = true
@@ -714,11 +942,6 @@ local function pollAgentsFull()
       processAgentPayload(parsed, true, seq)
     end
   end, 20000)
-end
-
-local function toolError(res: any): string
-  local msg = noctalia.string.trim(tostring(res.stdout or ""))
-  return if msg ~= "" then msg else "Something went wrong."
 end
 
 local function answerAgent(session: string, requestId: string, text: string)
@@ -1962,9 +2185,10 @@ end
 local TRY_ACTIONS = {
   working = { "demo_working", { count = 3 } },
   input = { "demo_input", { active = true } },
-  finish = { "test_done", {} },
-  notification = { "test_notification", {} },
-  connection = { "test_connection", {} },
+  finish = { "test_done", { now = true } },
+  notification = { "test_notification", { now = true } },
+  connection = { "test_connection", { now = true } },
+  capture = { "test_capture", { now = true } },
 }
 
 local handleCommand
@@ -1984,6 +2208,8 @@ handleCommand = function(action: string, args: { [string]: any })
       duration = tonumber(args.duration) or 134,
       tokens = 428000,
       completed = true,
+      test = true,
+      now = args.now,
     })
   elseif action == "demo_working" then
     local fams = args.families
@@ -2035,25 +2261,56 @@ handleCommand = function(action: string, args: { [string]: any })
   elseif action == "agent_focus" then
     focusAgent(tostring(args.src or ""), tostring(args.project or ""))
   elseif action == "dismiss_event" then
-    setPillEvent(nil)
+    if message ~= nil and message.kind ~= "finish" then
+      dismissMessage()
+    end
+  elseif action == "open_message" then
+    -- Noctalia can only open its newest notification. That may be one that still waits here.
+    local newer = false
+    for _, msg in ipairs(waiting) do
+      newer = newer or msg.kind == "notification"
+    end
+    if not newer then
+      noctalia.runAsync({ "noctalia", "msg", "notification-invoke-latest" })
+    end
+    dismissMessage()
+  elseif action == "stop_capture" then
+    stopCapture(args)
   elseif action == "hold_message" then
     holdMessage(args.on == true)
   elseif action == "test_notification" then
     handlePillEvent({
       t = "notify",
+      test = true,
+      now = args.now,
       app = "Messages",
       title = "Alex",
       body = "Are we still on for lunch tomorrow? I booked a table for half past twelve, and the others will come a bit later.",
     })
   elseif action == "test_connection" then
-    handlePillEvent({ t = "conn", kind = "bluetooth", name = "Headphones", up = args.up ~= false })
+    handlePillEvent({ t = "conn", kind = "bluetooth", name = "Headphones", up = args.up ~= false, test = true, now = args.now })
+  elseif action == "test_capture" then
+    -- Stays until "clear_previews", as the real one does until the app stops.
+    demoCaptures = {}
+    for _, kind in ipairs(if S.CAPTURE[args.kind] ~= nil then { args.kind } else { "camera", "mic" }) do
+      table.insert(demoCaptures :: any, { kind = kind, app = if kind == "screen" then "" else "Firefox", start = noctalia.nowMs() / 1000 })
+    end
+    publishCaptures()
+    if args.quiet then
+      dropMessages(function(msg) -- only the marks
+        return msg.test == true
+      end)
+    else
+      local items = demoCaptures :: any
+      addMessage({ kind = "capture", items = items, colorKey = "color_" .. items[1].kind, test = true, now = args.now })
+    end
   elseif action == "try_event" then
     -- From the Settings tab: wait until its panel is closed, so the real pill shows the event.
     noctalia.runAsync({ "sleep", "0.8" }, function()
       local demo = TRY_ACTIONS[args.event]
       if demo ~= nil then
         handleCommand(demo[1], demo[2])
-        if args.event == "working" or args.event == "input" then
+        if args.event == "working" or args.event == "input" or args.event == "capture" then
           noctalia.runAsync({ "sleep", "8" }, function()
             handleCommand("clear_previews", {})
           end, 10000)
@@ -2089,12 +2346,19 @@ handleCommand = function(action: string, args: { [string]: any })
     demoInputItem = nil
     previewAnimWork = nil
     previewColorMode = nil
-    dismissFinishPulse()
+    if demoCaptures ~= nil then
+      demoCaptures = nil
+      publishCaptures()
+    end
+    dropMessages(function(msg)
+      return msg.test == true
+    end)
     publishLiveAndInput(cfg)
     writeWaveState()
   elseif action == "dismiss_finish" then
-    dismissFinishPulse()
-    writeWaveState()
+    if message ~= nil and message.kind == "finish" then
+      dismissMessage()
+    end
   elseif action == "clean_url" then
     local clip = noctalia.clipboardText()
     local cleaned, changed = common.cleanUrl(clip)
@@ -2271,13 +2535,7 @@ function update()
   local now = noctalia.nowMs()
   local cfg = readCfg()
 
-  if activeFinish ~= nil and now >= (activeFinish.expiresAtMs or 0) then
-    dismissFinishPulse()
-  end
-
-  if pillEvent ~= nil and now >= pillEvent.expiresAtMs then
-    setPillEvent(nil)
-  end
+  nextMessage()
 
   if keepAwakeActive and keepAwakeUntilMs > 0 and now >= keepAwakeUntilMs then
     stopKeepAwake()
@@ -2310,6 +2568,7 @@ local function applySettings()
   agentsWereEnabled = cfg.agentsEnabled
   publishGamingStatus()
   publishLiveAndInput(cfg)
+  publishCaptures()
   writeWaveState()
   ensurePillEvents()
   if cfg.fanProfileDefault ~= fanProfile and fanProfile == "auto" and cfg.fanProfileDefault ~= "auto" then
@@ -2378,6 +2637,8 @@ function onIpc(event, payload)
     handleCommand("test_notification", {})
   elseif event == "test-connection" then
     handleCommand("test_connection", { up = noctalia.string.trim(tostring(payload or "")) ~= "off" })
+  elseif event == "test-capture" then
+    handleCommand("test_capture", { kind = noctalia.string.trim(tostring(payload or "")) })
   elseif event == "preview-anim" then
     handleCommand("preview_anim", { anim = noctalia.string.trim(tostring(payload or "")) })
   elseif event == "preview-color-mode" then
@@ -2468,7 +2729,7 @@ end
 -- ── Boot ─────────────────────────────────────────────────────────────────────
 
 S.load(true)
-noctalia.setUpdateInterval(1000)
+noctalia.setUpdateInterval(UPDATE_MS)
 loadShelfPrefs()
 loadShelf()
 publishShelfOverlay()
@@ -2480,6 +2741,8 @@ local bootCfg = readCfg()
 agentsWereEnabled = bootCfg.agentsEnabled
 publishLiveAndInput(bootCfg)
 noctalia.state.set("pill_event", nil)
+noctalia.state.set("agent_finish", nil)
+noctalia.state.set("pill_capture", {})
 ensureWaveCompanion()
 ensurePillEvents()
 -- Configs of helpers that a crash left behind; without them those end.

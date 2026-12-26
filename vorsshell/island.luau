@@ -2,9 +2,9 @@
 -- VorsShell center pill bar widget for Noctalia v5.
 --
 -- Draws the light (a pixel stream from scripts/pill_wave.c) and, on top of it, the text lanes the
--- user laid out for whatever is going on. Priority: finished > notification or connection > an
--- agent asks > agents work > lyrics > idle. While the pointer is on the pill it shows more about the
--- same thing.
+-- user laid out for whatever is going on. Priority: finished > notification, connection or something
+-- new in use > an agent asks > agents work > lyrics > idle. While the pointer is on the pill it shows
+-- more about the same thing. The microphone, the camera and a recording keep an icon in every text.
 --
 -- A click answers a waiting agent, opens the latest notification, or opens VorsShell. A right
 -- click opens the settings.
@@ -23,6 +23,7 @@ local visualsState: { [string]: any } = noctalia.state.get("agent_visuals") or {
 }
 local finishState: { [string]: any }? = noctalia.state.get("agent_finish")
 local pillEvent: { [string]: any }? = noctalia.state.get("pill_event")
+local captures: { any } = noctalia.state.get("pill_capture") or {}
 -- Slot for the lyrics feature: whoever owns lyrics sets `pill_lyrics` = { active, text }.
 local lyricsState: { [string]: any }? = noctalia.state.get("pill_lyrics")
 -- What the Settings tab shows for a moment, see lib/pill_view.luau.
@@ -40,7 +41,8 @@ local tickMs: number = 1000
 -- The pointer has to stay for a moment, so crossing the pill on the way elsewhere does nothing.
 local ENTER_MS, LEAVE_MS = 80, 150
 local onPill, onMessage = false, false -- the message panel covers the pill it grew out of
-local pointerIn = false -- on either of them
+local onMark: string? = nil -- the button of a recording or a share it is on
+local pointerIn = false -- on any of them, as far as the hover text goes
 local pointerSinceMs = 0
 local hovered = false
 local openedByHover = false -- the message panel, which then closes when the pointer leaves
@@ -53,12 +55,16 @@ local function capsuleHeight(): number
   return math.max(24, math.floor(thickness * ratio + 0.5))
 end
 
+-- The service ends a message and brings the next one. Ending it here first would show the clock in
+-- between, so only a message the service forgot (it was restarted) ends here.
+local LATE_MS = 2000
+
 local function isFinishVisible(now: number): boolean
-  return finishState ~= nil and type(finishState.message) == "string" and (tonumber(finishState.expiresAtMs) or 0) > now
+  return finishState ~= nil and type(finishState.message) == "string" and (tonumber(finishState.expiresAtMs) or 0) + LATE_MS > now
 end
 
 local function visibleEvent(now: number): { [string]: any }?
-  if pillEvent ~= nil and (tonumber(pillEvent.expiresAtMs) or 0) > now then
+  if pillEvent ~= nil and (tonumber(pillEvent.expiresAtMs) or 0) + LATE_MS > now then
     return pillEvent
   end
   return nil
@@ -149,7 +155,11 @@ local function currentText(now: number): { [string]: any }
     }
   end
   local event = visibleEvent(now)
-  if event ~= nil then
+  if event ~= nil and event.kind == "capture" then
+    local ctx = pillView.captureContext(event.items)
+    ctx.seq = event.seq
+    return ctx
+  elseif event ~= nil then
     return {
       event = event.kind, seq = event.seq, glyph = event.glyph, color = event.color, message = event.message,
       title = event.title, body = event.body, app = event.app, long = event.long, up = event.up, items = {}, count = 0,
@@ -166,6 +176,14 @@ local function currentText(now: number): { [string]: any }
       -- Most layouts have no status text, and without it waiting looks like working.
       layout = if liveState.waiting then { left = { "icons" }, center = { "status" }, right = { "clock" } } else nil,
     }
+  end
+  if hovered then
+    for _, item in ipairs(captures) do
+      -- The mark of a recording already says all there is, so then the usual hover text is worth more.
+      if item.app ~= "" or S.get("mark_" .. item.kind) == "none" then
+        return pillView.captureContext(captures)
+      end
+    end
   end
   local idle = pillView.idleContext()
   idle.lyric = lyricsLine()
@@ -188,6 +206,10 @@ local function updateTooltip(count: number, inCount: number, finished: boolean)
   local rows = {}
   if isGamingActive() then
     table.insert(rows, { key = "Gaming Mode", value = "Active" })
+  end
+  if #captures > 0 then
+    local used = pillView.captureContext(captures)
+    table.insert(rows, { key = "In use", value = common.truncate(used.message .. (if used.app ~= "" then " · " .. used.app else ""), 40) })
   end
   if finished and finishState ~= nil then
     table.insert(rows, { key = "Finished", value = tostring(finishState.message or "Done") })
@@ -234,6 +256,21 @@ local function holdMessage(ctx: { [string]: any })
 end
 
 local openMessage: (event: { [string]: any }, byHover: boolean) -> ()
+local pointerMoved: () -> ()
+
+-- The pill does not hear of the pointer while it is on a button of its own.
+local function markPointer(key: string, entered: boolean)
+  if entered then
+    onMark = key
+  elseif onMark == key then
+    onMark = nil
+  end
+  pointerMoved()
+end
+
+local function stopCapture(item: { [string]: any })
+  common.sendServiceCmd("stop_capture", { kind = item.kind, app = item.app })
+end
 
 local function renderPill()
   local now = noctalia.nowMs()
@@ -249,15 +286,19 @@ local function renderPill()
     ctx = pillView.applyPeek(ctx, peek :: any)
   end
   ctx.gaming = isGamingActive()
+  ctx.captures = captures
   ctx.now = now
+  ctx.actions, ctx.pointed = hovered or onMark ~= nil, onMark
+  ctx.onMark, ctx.onStop = markPointer, stopCapture
 
   -- Compact fallback on a vertical bar
   if barWidget.isVertical() then
     updateTooltip(count, inCount, ctx.event == "finish")
     local idle = ctx.event == "idle"
     local col = if idle then "on_surface" else ctx.color
+    local used = if idle and #captures > 0 then pillView.captureContext(captures) else nil
     barWidget.render(ui.column({ align = "center", justify = "center", gap = 3, paddingV = 6 }, {
-      ui.glyph({ name = if idle then "clock" else ctx.glyph, size = 15, color = col }),
+      ui.glyph({ name = if used ~= nil then used.glyph elseif idle then "clock" else ctx.glyph, size = 15, color = if used ~= nil then used.color else col }),
       ui.label({
         text = if ctx.event == "input" then ("?" .. tostring(inCount)) elseif ctx.event == "working" then tostring(count) else noctalia.formatTime("{:%H:%M}"),
         fontSize = 11,
@@ -314,9 +355,7 @@ local function renderPill()
       fit = "stretch",
     }))
   end
-  for _, lane in ipairs(swap.lanes(w, pillH, #layers * pillH)) do
-    table.insert(layers, lane)
-  end
+  table.insert(layers, swap.content(w, pillH, #layers * pillH))
 
   local pillProps: { [string]: any } = {
     key = "pill",
@@ -420,6 +459,19 @@ noctalia.state.watch("pill_event", function(val)
   renderPill()
 end)
 
+noctalia.state.watch("pill_capture", function(val)
+  captures = if type(val) == "table" then val else {}
+  -- The host does not say that the pointer left a button that is gone.
+  local there = false
+  for _, item in ipairs(captures) do
+    there = there or onMark == "mark-" .. item.kind .. "-" .. item.app
+  end
+  if not there then
+    onMark = nil
+  end
+  pointerMoved()
+end)
+
 noctalia.state.watch("pill_lyrics", function(val)
   lyricsState = val
   renderPill()
@@ -489,8 +541,10 @@ function update()
   renderPill()
 end
 
-local function pointerMoved()
-  if pointerIn ~= (onPill or onMessage) then
+pointerMoved = function()
+  -- A button keeps the hover text, but does not ask for it: the pill would grow, and the button
+  -- would move away from under the pointer.
+  if pointerIn ~= (onPill or onMessage or (onMark ~= nil and hovered)) then
     pointerIn = not pointerIn
     pointerSinceMs = noctalia.nowMs()
   end
@@ -533,8 +587,7 @@ function onClick()
   local event = if finished then nil else visibleEvent(now)
 
   if event ~= nil and event.kind == "notification" then
-    noctalia.runAsync({ "noctalia", "msg", "notification-invoke-latest" })
-    common.sendServiceCmd("dismiss_event")
+    common.sendServiceCmd("open_message")
     return
   elseif event ~= nil and event.sticky then
     common.sendServiceCmd("dismiss_event")

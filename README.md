@@ -6,7 +6,7 @@ A native **Noctalia v5** plugin (`msereda07/vorsshell`) centered around live **A
 
 - **Dynamic Center Pill (`msereda07/vorsshell:island`)** — styled frosted blur matching Noctalia's system theme (no liquid glass):
   - **Styles**: pick **Google** (colored waves and glow), **Google old** (Assistant lines, dots and bars), **Apple** (Siri glow and waveform), **Minimal** (just the pill) or **Custom** (every animation). Each style keeps its own changes and can be reset.
-  - **Six moments**, each with its own animation, color, text and time: idle, agents working, an agent asks, done, message, device connected.
+  - **Seven moments**, each with its own animation, color, text and time: idle, agents working, an agent asks, done, message, device connected, microphone/camera/screen in use.
   - **Text editor**: the pill has a left, center and right lane. Drag parts between them or add and remove them: clock, date, agent icons, agent names, thread names, project, count, status, time spent and more. Ready-made layouts are included, with or without the clock.
   - **Per moment**: animation, color, speed, light strength, and how long the text shows (0 = until it is over).
   - **Per-agent colors** and ways to share the outline between several agents (cuts, blends, one color).
@@ -14,6 +14,8 @@ A native **Noctalia v5** plugin (`msereda07/vorsshell`) centered around live **A
   - **Stats on hover**: point at the pill and it shows more about what is going on. The clock: CPU temperature, date and today's cost, or the full date, your next event, the music that plays, CPU and GPU heat, network speed, free disk and uptime, agent usage, or the last agent that finished. Agents working: the dots spread over the pill and rise, with the time, agent or project under each one, or the project sliding out of its dot with the time below. A question: who asks and since when. A message: the app and two lines of text, or the whole message grown out of the pill. It stays while you read it. Every event has its own hover text. The pill stays its size, grows sideways, or (**Full**) also opens a message completely.
   - **Transitions**: the pill changes its text up and down, sideways, apart to the sides, or by vanishing, at the speed you set.
   - **Notifications and connections**: the pill expands with a light effect when a notification arrives (silent during Do Not Disturb; click opens it) or when Wi-Fi, Ethernet, VPN or a Bluetooth device connects or disconnects (device icon and name on the left, connected/disconnected icon on the right). Choose how a message looks when it arrives (just the app, app and sender, compact, or expanded) and, separately, whether it expands when you point at it. Expanded grows the pill sideways and down to show all of it; long ones scroll. The Minimal style starts expanded.
+  - **One message at a time**: when several arrive, each one stays for a minimum time (3 seconds, adjustable) before the next takes its place. One that stays until you click it comes back after the others.
+  - **Microphone, camera and recording**: when an app starts to use one, the pill lights up in its color (microphone orange, camera green, recording red) and says which app it is. After a few seconds a mark stays in the pill for as long as it is in use. For each of the three you choose the color, the look (dot, icon, icon with time, name or app, or nothing) and the side of the pill. **Click the mark of a recording or a screen share to stop it**; it turns into a stop button when you point at the pill. What one app uses is shown together: a recording with a microphone, or a call that shares the screen, is one message and one mark. Point at the pill to see the apps and since when. It sees screen recorders (`gpu-screen-recorder`, `wf-recorder`, `wl-screenrec`) and apps that share the screen, such as OBS or a browser. Each of the three can be turned off, and apps can be ignored.
   - **Click to open**: choose under **Open as**: the VorsShell tab in Control Center, a panel that grows out of the pill, or a floating window. While agents are active the panel opens on **Agents**. A right click opens the settings.
   - **Panels grow out of the pill**: on a Noctalia build with the pill-morph host patch, the panel morphs out of the pill and the pill's outline grows into the panel border. Other builds open the panel normally.
   - **Answer agents**: while an agent waits, the Agents tab shows its question, its options and a field for your own answer. This works for single questions from T3 Code agents; if one agent waits on anything else (approvals, several questions, terminal agents), clicking the pill opens that agent's window instead (Umbriel). An optional small popup with agents and limits is off by default.
@@ -75,6 +77,9 @@ noctalia msg plugin msereda07/vorsshell:service all test-notification
 noctalia msg plugin msereda07/vorsshell:service all test-connection
 noctalia msg plugin msereda07/vorsshell:service all test-connection off
 noctalia msg plugin msereda07/vorsshell:service all demo-input on
+
+# Microphone, camera and recording (mic, camera or screen; stays until clear-previews)
+noctalia msg plugin msereda07/vorsshell:service all test-capture mic
 
 # Preview animation variant & outline cut mode live
 noctalia msg plugin msereda07/vorsshell:service all preview-anim wave_around
