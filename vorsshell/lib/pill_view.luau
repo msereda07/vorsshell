@@ -322,6 +322,16 @@ local function pieces(id: string, ctx: { [string]: any }): { any }
     return { text(statusText(ctx)) }
   elseif id == "elapsed" then
     return { text(elapsed(ctx), 8, "medium") }
+  elseif id == "shelf" then
+    -- Not a part to choose: the shelf puts it there itself when it lives in the pill.
+    local shelf = ctx.shelf
+    local value = tostring(shelf.count)
+    return { { w = 8 + 17 * size + #value * 7.8 * size + 2, node = function(_, dx: number)
+      return ui.row({ key = "pill-shelf", height = 22, paddingH = 4, radius = 11, align = "center", gap = 3, translateX = dx, fill = if shelf.over then "on_surface/0.14" else nil, onClick = shelf.onClick, onHover = shelf.onHover }, {
+        ui.glyph({ name = "box", size = 14 * size, color = ctx.textColor }),
+        ui.label({ key = "value", text = value, fontSize = 13 * size, fontWeight = "medium", color = ctx.textColor, shadow = ctx.shadow, maxLines = 1 }),
+      })
+    end } }
   end
   return {}
 end
@@ -365,10 +375,15 @@ end
 -- (the other text's `dotsAt`), at (0 = still the other text, 1 = fully here), slot }.
 
 -- ctx: event, seq, count, items (agents), glyph, color, message, title, body, app, up, duration,
--- lyric, gaming, now, and from a peek: layout, idleWidth, maxWidth, stretch (as wide as allowed).
+-- lyric, gaming, now, shelf ({ count, over, onClick, onHover } when it is a part of the pill), and from
+-- a peek: layout, idleWidth, maxWidth, stretch (as wide as allowed).
 local function laneView(ctx: { [string]: any }, layout: { [string]: { string } }): { [string]: any }
   local fmt = S.get("clock_format")
   ctx.clock = noctalia.formatTime(if fmt == "" then (noctalia.timeFormat() or "{:%H:%M}") else fmt)
+  if ctx.shelf ~= nil then
+    layout = { left = layout.left, center = layout.center, right = table.clone(layout.right) }
+    table.insert(layout.right, "shelf")
+  end
   local key = ctx.event .. tostring(ctx.seq or "") .. tostring(ctx.lyric or "") .. "/" .. S.laneText(layout)
   local pad = PAD
   if ctx.small then

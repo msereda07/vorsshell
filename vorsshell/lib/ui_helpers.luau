@@ -186,22 +186,24 @@ function U.metricRow(label: string, value: string, valueColor: string?, key: str
 end
 
 -- The line under a parked file that ffmpeg can convert: the formats to choose from, or what it is
--- being converted to now. Nil for anything else.
-function U.convertLine(item: { [string]: any }): any
+-- being converted to now. Nil for anything else. `tight`: only the formats, for narrow places.
+-- `reports(part)` gives the `onHover` of a part, for entries that must know where the pointer is.
+function U.convertLine(item: { [string]: any }, tight: boolean?, reports: ((string) -> any)?): any
   local jobs = noctalia.state.get("shelf_jobs")
   local busy = if type(jobs) == "table" then jobs[tostring(item.id)] else nil
   if busy ~= nil then
-    return ui.label({ text = "Converting to " .. string.upper(busy) .. "…", fontSize = 11, color = "primary", maxLines = 1 })
+    return ui.label({ text = (if tight then "To " else "Converting to ") .. string.upper(busy) .. "…", fontSize = 11, color = "primary", maxLines = 1 })
   end
   local formats = common.convertFormats(item)
   if #formats == 0 then
     return nil
   end
-  local chips = { ui.glyph({ name = "transform", size = 12, color = "on_surface_variant" }) }
+  local chips = if tight then {} else { ui.glyph({ name = "transform", size = 12, color = "on_surface_variant" }) }
   for _, to in ipairs(formats) do
     local same = to == common.fileExt(item.value)
+    local key = "convert-" .. tostring(item.id) .. "-" .. to
     table.insert(chips, ui.row({
-      key = "convert-" .. tostring(item.id) .. "-" .. to,
+      key = key,
       paddingH = 5, -- three of them must fit in the hover card
       paddingV = 1,
       radius = 999,
@@ -211,8 +213,9 @@ function U.convertLine(item: { [string]: any }): any
       onClick = function()
         common.sendServiceCmd("shelf_convert", { id = item.id, to = to })
       end,
+      onHover = if reports ~= nil then reports(key) else nil,
     }, {
-      ui.label({ text = if same then "Shrink" else string.upper(to), fontSize = 10, fontWeight = "semibold", color = "primary", maxLines = 1 }),
+      ui.label({ text = if same and not tight then "Shrink" else string.upper(to), fontSize = 10, fontWeight = "semibold", color = "primary", maxLines = 1 }),
     }))
   end
   return ui.row({ align = "center", gap = 3 }, chips)

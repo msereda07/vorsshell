@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Notices files that are dragged from any app over the shelf's place (run with `python3 -I`).
+
+  shelf-drag CONFIG PLUGIN_ID PARENT_PID
+
+Noctalia never hears of such a drag, so this is a Wayland client of its own: an invisible surface on
+every monitor that lies over the shelf's edge, or over the pill. It reports to the plugin's service
+with `noctalia msg plugin PLUGIN_ID:service all shelf-drag "enter MONITOR"`, `"leave"` and
+`"drop <JSON list of paths and links>"`.
+
+The surface only takes input on the `sensor`. The usual pointer falls through it: once it comes, the
+sensor goes away until it left again. While a file is over it, all of the surface takes the drag and
+lies above the open shelf, so the file can be dropped on that.
+
+CONFIG is a JSON file, read again when it changes; without it, or without its parent, this program ends:
+  {"w", "h", "anchor": ["top", ...], "margin": [top, right, bottom, left], "zone": exclusive zone,
+   "sensor": [x, y, w, h], "hover": the pointer is there, "raise": another number: come to the top}"""
+import array
+import json
+import mmap
+import os
+import select
+import socket
+import struct
+import subprocess
+import sys
+import time
+from urllib.parse import unquote, urlsplit
+
+URI = "text/uri-list"
+ANCHOR = {"top": 1, "bottom": 2, "left": 4, "right": 8}
+TOP, OVERLAY = 2, 3
+RAISE_S = (0, 0.3, 1)  # what was opened may need a moment until it is there
+REARM_S = 1.0  # the pointer left without the plugin noticing, for example next to the pill
+MAX_URIS = 1 << 20
+
+
+class Wayland:
+    """The part of the Wayland wire protocol that is needed here."""
+
+    def __init__(self):
+        name = os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(name if name.startswith("/") else os.path.join(os.environ["XDG_RUNTIME_DIR"], name))
+        self.buf, self.last, self.free = b"", 1, []
+        self.on = {1: self._display}  # object id -> function(opcode, reader)
+        self.globals = {}  # interface -> [(name, version)]
+        self.late = None  # called for a global that appears after the start
+        self.gone = None
+        self.registry = self.new(self._registry)
+        self.send(1, 1, "n", self.registry)
+        self.roundtrip()
+
+    def new(self, handler=None):
+        """An id. The compositor wants to hear of them in the order they were made."""
+        self.last += 1
+        self.on[self.last] = handler or (lambda op, r: None)
+        return self.last
+
+    def send(self, obj, op, sig="", *args, fd=None):
+        """u: unsigned, i: signed, f: fixed, n: object id, s: string or None."""
+        body = b""
+        for kind, v in zip(sig, args, strict=True):
+            if kind == "s":
+                raw = b"" if v is None else v.encode() + b"\0"
+                body += struct.pack("=I", len(raw)) + raw + b"\0" * (-len(raw) % 4)
+            else:
+                body += struct.pack("=i" if kind in "if" else "=I", int(v * 256) if kind == "f" else v)
+        msg = struct.pack("=II", obj, (len(body) + 8) << 16 | op) + body
+        if fd is None:
+            self.sock.sendall(msg)
+        else:
+            self.sock.sendmsg([msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
+
+    def bind(self, interface, version, handler=None, which=None):
+        name, have = which or self.globals[interface][0]
+        obj = self.new(handler)
+        self.send(self.registry, 0, "usun", name, interface, min(version, have), obj)
+        return obj
+
+    def roundtrip(self):
+        done = []
+        self.send(1, 0, "n", self.new(lambda op, r: done.append(1)))
+        while not done:
+            self.dispatch()
+
+    def dispatch(self):
+        data = self.sock.recv(65536)
+        if not data:
+            raise ConnectionError("the compositor is gone")
+        self.buf += data
+        while len(self.buf) >= 8:
+            obj, word = struct.unpack_from("=II", self.buf)
+            size = word >> 16
+            if len(self.buf) < size:
+                break
+            body, self.buf = self.buf[8:size], self.buf[size:]
+            if obj in self.on:
+                self.on[obj](word & 0xFFFF, Reader(body))
+
+    def _display(self, op, r):
+        if op == 0:
+            raise ConnectionError(f"Wayland error: object {r.u()}, code {r.u()}: {r.s()}")
+
+    def _registry(self, op, r):
+        if op == 1:
+            if self.gone:
+                self.gone(r.u())
+            return
+        name, interface, version = r.u(), r.s(), r.u()
+        self.globals.setdefault(interface, []).append((name, version))
+        if self.late:
+            self.late(interface, (name, version))
+
+
+class Reader:
+    def __init__(self, body):
+        self.body, self.at = body, 0
+
+    def u(self):
+        self.at += 4
+        return struct.unpack_from("=I", self.body, self.at - 4)[0]
+
+    def f(self):
+        self.at += 4
+        return struct.unpack_from("=i", self.body, self.at - 4)[0] / 256
+
+    def s(self):
+        n = self.u()
+        raw = self.body[self.at:self.at + n]
+        self.at += n + (-n % 4)
+        return raw.rstrip(b"\0").decode("utf-8", "replace")
+
+
+def pixel(wl, shm, w=1, h=1, value=0):
+    """A buffer of one color."""
+    fd = os.memfd_create("pixel")
+    try:
+        os.ftruncate(fd, w * h * 4)
+        with mmap.mmap(fd, w * h * 4) as m:
+            m.write(struct.pack("=I", value) * (w * h))
+        pool = wl.new()
+        wl.send(shm, 0, "ni", pool, w * h * 4, fd=fd)
+        buf = wl.new()
+        wl.send(pool, 0, "niiiiu", buf, 0, w, h, w * 4, 0)
+        return buf
+    finally:
+        os.close(fd)
+
+
+def parse_uris(text):
+    """Paths of the files and the web links in a text/uri-list."""
+    out = []
+    for line in text.splitlines():
+        line = line.strip("\0 \t")
+        url = urlsplit(line) if line and not line.startswith("#") else None
+        if url is None:
+            continue
+        if url.scheme == "file" and url.netloc in ("", "localhost", socket.gethostname()):
+            path = unquote(url.path)
+            if path.startswith("/") and "\0" not in path:
+                out.append(path)
+        elif url.scheme in ("http", "https"):
+            out.append(line)
+    return out
+
+
+class Sensor:
+    """The invisible surface on one monitor."""
+
+    def __init__(self, app, which):
+        self.app, self.which, self.name = app, which, ""
+        self.layer = None
+        self.mode = None  # "off", "sensor" or "all": where it takes input
+        self.off_since = 0.0
+        self.output = app.wl.bind("wl_output", 4, self.on_output, which)
+
+    def on_output(self, op, r):
+        if op == 4:
+            self.name = r.s()
+
+    def show(self):
+        wl, app = self.app.wl, self.app
+        self.mode, self.ready = None, False
+        self.surface = wl.new()
+        wl.send(app.compositor, 0, "n", self.surface)
+        self.viewport = wl.new()
+        wl.send(app.viewporter, 1, "nn", self.viewport, self.surface)
+        self.layer = wl.new(self.on_layer)
+        wl.send(app.shell, 0, "nnnus", self.layer, self.surface, self.output, OVERLAY, "vorsshell-shelf-drag")
+        self.place()
+
+    def hide(self):
+        if self.layer is None:
+            return
+        for obj, op in ((self.layer, 7), (self.viewport, 0), (self.surface, 0)):
+            self.app.wl.send(obj, op)
+        self.layer = None
+
+    def on_layer(self, op, r):
+        if op == 1:
+            return self.hide()
+        self.app.wl.send(self.layer, 6, "u", r.u())
+        w, h = r.u(), r.u()
+        self.app.wl.send(self.viewport, 2, "ii", max(1, w), max(1, h))
+        if not self.ready:
+            self.ready = True
+            self.app.wl.send(self.surface, 1, "nii", self.app.pixel, 0, 0)
+            self.app.wl.send(self.surface, 9, "iiii", 0, 0, 1, 1)
+        self.app.wl.send(self.surface, 6)
+        self.take(self.mode or "sensor", again=True)
+
+    def place(self):
+        wl, cfg = self.app.wl, self.app.cfg
+        wl.send(self.layer, 0, "uu", cfg["w"], cfg["h"])
+        wl.send(self.layer, 1, "u", sum(ANCHOR[a] for a in cfg["anchor"]))
+        wl.send(self.layer, 2, "i", cfg["zone"])
+        wl.send(self.layer, 3, "iiii", *cfg["margin"])
+        wl.send(self.surface, 6)
+
+    def take(self, mode, again=False):
+        """Changes where the surface takes input."""
+        if self.layer is None or (mode == self.mode and not again):
+            return
+        if mode != self.mode:
+            self.off_since = time.monotonic()
+        self.mode = mode
+        wl, cfg, region = self.app.wl, self.app.cfg, self.app.wl.new()
+        wl.send(self.app.compositor, 1, "n", region)
+        if mode != "off":
+            wl.send(region, 1, "iiii", *(cfg["sensor"] if mode == "sensor" else (0, 0, cfg["w"], cfg["h"])))
+        wl.send(self.surface, 5, "n", region)
+        wl.send(region, 0)
+        wl.send(self.surface, 6)
+
+    def raise_(self):
+        """Above what was opened since: a surface that changes its layer comes to the top of it."""
+        if self.layer is None or not self.ready:
+            return
+        for layer in (TOP, OVERLAY):
+            self.app.wl.send(self.layer, 8, "u", layer)
+            self.app.wl.send(self.surface, 6)
+
+
+class App:
+    def __init__(self, cfg_path, report):
+        self.cfg_path, self.report = cfg_path, report
+        self.cfg, self.stamp = None, None
+        self.wl = wl = Wayland()
+        self.compositor = wl.bind("wl_compositor", 4)
+        self.shell = wl.bind("zwlr_layer_shell_v1", 4)
+        self.viewporter = wl.bind("wp_viewporter", 1)
+        self.pixel = pixel(wl, wl.bind("wl_shm", 1))
+        self.seat = wl.bind("wl_seat", 5, self.on_seat)
+        self.pointer = None
+        manager = wl.bind("wl_data_device_manager", 3)
+        self.device = wl.new(self.on_device)
+        wl.send(manager, 1, "nn", self.device, self.seat)
+        self.offers = {}  # data offer -> its types
+        self.drag = None  # (sensor, offer) while a file is over us
+        self.raises = []  # when to come to the top
+        self.sensors = [Sensor(self, which) for which in wl.globals.get("wl_output", [])]
+        wl.late = self.on_global
+        wl.gone = self.on_gone
+        wl.roundtrip()
+
+    def on_global(self, interface, which):
+        if interface == "wl_output":
+            sensor = Sensor(self, which)
+            self.sensors.append(sensor)
+            self.wl.roundtrip()  # its name
+            sensor.show()
+
+    def on_gone(self, name):
+        for sensor in [s for s in self.sensors if s.which[0] == name]:
+            sensor.hide()
+            self.sensors.remove(sensor)
+
+    def on_seat(self, op, r):
+        if op == 0 and r.u() & 1 and self.pointer is None:
+            self.pointer = self.wl.new(self.on_pointer)
+            self.wl.send(self.seat, 0, "n", self.pointer)
+
+    def sensor_of(self, surface):
+        return next((s for s in self.sensors if s.layer is not None and s.surface == surface), None)
+
+    def on_pointer(self, op, r):
+        # Only sent while nothing is dragged: get out of the way.
+        if op == 0:
+            r.u()
+            sensor = self.sensor_of(r.u())
+            if sensor is not None:
+                sensor.take("off")
+
+    def on_device(self, op, r):
+        wl = self.wl
+        if op == 0:  # an offer comes, its types follow
+            offer = r.u()
+            types = self.offers[offer] = []
+            wl.on[offer] = lambda op, r: types.append(r.s()) if op == 0 else None
+        elif op == 1:  # enter
+            serial, sensor = r.u(), self.sensor_of(r.u())
+            r.f(), r.f()
+            offer = r.u()
+            wanted = sensor is not None and URI in self.offers.get(offer, ())
+            if offer:
+                wl.send(offer, 0, "us", serial, URI if wanted else None)
+                wl.send(offer, 4, "uu", int(wanted), int(wanted))  # copy
+            if wanted:
+                self.drag = (sensor, offer)
+                sensor.take("all")
+                self.report("enter " + sensor.name)
+        elif op == 2:  # leave
+            self.end_drag("leave")
+        elif op == 4 and self.drag:  # drop
+            found = self.receive(self.drag[1])
+            self.end_drag("drop " + json.dumps(found) if found else "leave")
+        elif op == 5:  # the clipboard, which is not for us
+            self.forget(r.u())
+
+    def end_drag(self, message):
+        if self.drag:
+            sensor, offer = self.drag
+            self.drag = None
+            sensor.take("sensor")
+            self.forget(offer)
+            self.report(message)
+
+    def forget(self, offer):
+        if self.offers.pop(offer, None) is not None:
+            del self.wl.on[offer]
+            self.wl.send(offer, 2)
+
+    def receive(self, offer):
+        read, write = os.pipe()
+        try:
+            self.wl.send(offer, 1, "s", URI, fd=write)
+        finally:
+            os.close(write)
+        data, end = b"", time.monotonic() + 3
+        with os.fdopen(read, "rb", 0) as f:
+            while len(data) < MAX_URIS and select.select([f], [], [], max(0, end - time.monotonic()))[0]:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                data += chunk
+        self.wl.send(offer, 3)
+        return parse_uris(data.decode("utf-8", "replace"))
+
+    def read_config(self):
+        """Returns False when it is gone."""
+        try:
+            stat = os.stat(self.cfg_path)
+            stamp = (stat.st_mtime_ns, stat.st_ino, stat.st_size)
+            if stamp == self.stamp:
+                return True
+            with open(self.cfg_path) as f:
+                cfg = json.load(f)
+        except FileNotFoundError:
+            return False
+        except ValueError:
+            return True  # half written, read it again
+        old, self.cfg, self.stamp = self.cfg, cfg, stamp
+        if old is None or cfg.get("raise") != old.get("raise"):
+            self.raises = [time.monotonic() + s for s in RAISE_S]
+        if old is None:
+            for sensor in self.sensors:
+                sensor.show()
+            return True
+        for sensor in self.sensors:
+            if sensor.layer is None:
+                continue
+            if any(cfg[k] != old[k] for k in ("w", "h", "anchor", "margin", "zone", "sensor")):
+                sensor.place()
+                sensor.take(sensor.mode or "sensor", again=True)
+        return True
+
+    def run(self, parent="self"):
+        while self.read_config() and os.path.exists(f"/proc/{parent}"):
+            if select.select([self.wl.sock], [], [], 0.05 if self.drag or self.raises else 0.25)[0]:
+                self.wl.dispatch()
+            raise_now = bool(self.raises) and time.monotonic() >= self.raises[0]
+            if raise_now:
+                self.raises.pop(0)
+            for sensor in self.sensors:
+                if raise_now:
+                    sensor.raise_()
+                if sensor.mode == "off" and not self.cfg.get("hover") and time.monotonic() - sensor.off_since > REARM_S:
+                    sensor.take("sensor")
+
+
+def main():
+    cfg_path, plugin, parent = sys.argv[1:]
+
+    def report(message):
+        # Waits, so that the reports arrive in their order.
+        try:
+            subprocess.run(["noctalia", "msg", "plugin", plugin + ":service", "all", "shelf-drag", message],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    try:
+        App(cfg_path, report).run(parent)
+    except (ConnectionError, KeyError) as e:  # KeyError: the compositor lacks a protocol
+        sys.exit(f"shelf-drag: {e}")
+
+
+if __name__ == "__main__":
+    main()

@@ -10,13 +10,13 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - `vorsshell/panel_hub.luau` — unified Control Center embedded tab (`context = "embedded"`) & standalone hub with a second thin vertical pill rail (Agents, Hardware, Shelf, every tool as its own item in a list that scrolls, then the Settings gear). Entries `hub` (out of the pill) and `float` (middle of the screen).
 - `vorsshell/panel_message.luau` — full text of a notification, grown out of the pill ("Expanded": `full_message` when it arrives, `hover_size = "full"` on hover). Entries `message_s/m/l`, one per height, because the host needs a fixed panel size.
 - `vorsshell/panel_menu.luau` — optional quick popup on pill click while an agent is working/waiting/done (`agent_popup_enabled`, off by default; `menu_glow`); when it is off the glow goes around the hub or the whole Control Center (`panel_glow`).
-- `vorsshell/layer_shelf_{strip,card}.luau` — `[[layer]]` edge strip that opens the minimal shelf card on hover. Their settings live in the hub's Shelf tab.
+- `vorsshell/layer_shelf_{strip,card}.luau` — `[[layer]]` edge strip and the shelf card it opens. `vorsshell/panel_shelf.luau` — the shelf out of the pill (entries `shelf_s/m/l`, one per height). Both only wrap `lib/shelf_view.luau`; see "Shelf".
 - `vorsshell/panel_{agents,system,utilities,tools}.luau` — optional standalone individual tab panels.
-- `vorsshell/lib/{common,settings,pill_view,ui_helpers,question_card,tab_agents,tab_settings,tab_system,tab_gaming,tab_utilities,tab_shelf,tab_tools,tab_docker}.luau` — shared modules. `tab_utilities` takes a `section` (one tool) or nil (all); `tab_tools` is only Ports.
+- `vorsshell/lib/{common,settings,pill_view,ui_helpers,shelf_view,question_card,tab_agents,tab_settings,tab_system,tab_gaming,tab_utilities,tab_shelf,tab_tools,tab_docker}.luau` — shared modules. `tab_utilities` takes a `section` (one tool) or nil (all); `tab_tools` is only Ports.
 - `vorsshell/shortcut_gaming.luau` — Gaming Mode Control Center tile.
-- `vorsshell/scripts/` — `agent-usage.py`, `pill_wave.c`, `pill-wave.py`, `sys-fanctl`, `sys-gaming`, `sys-gcc`, `tool-sys`, `sys-docker` (see "Docker"), `pill-tool` (notification/connection events, answering T3 questions, focusing agent windows), `shelf-tool`, `shelf-sync` (paired-device sync: mTLS + 6-digit code, off by default, TCP 47850 / UDP 47851; no external binaries, the shell's PATH has no `openssl`).
+- `vorsshell/scripts/` — `agent-usage.py`, `pill_wave.c`, `pill-wave.py`, `sys-fanctl`, `sys-gaming`, `sys-gcc`, `tool-sys`, `sys-docker` (see "Docker"), `pill-tool` (notification/connection events, answering T3 questions, focusing agent windows), `shelf-tool`, `shelf-drag` (notices files dragged to the shelf, see "Shelf"), `shelf-sync` (paired-device sync: mTLS + 6-digit code, off by default, TCP 47850 / UDP 47851; no external binaries, the shell's PATH has no `openssl`).
 - `vorsshell/resources/agent-prices.json` — model pricing table.
-- `tests/` — `test_fanctl.py`, `test_gaming.py`, `test_gcc.py`, `test_shelf_sync.py`, `test_pill.py`, `test_docker.py`, `test_ui.py` (renders every entry on a fake host).
+- `tests/` — `test_fanctl.py`, `test_gaming.py`, `test_gcc.py`, `test_shelf_sync.py`, `test_pill.py`, `test_docker.py`, `test_shelf_drag.py` (a real drag in a headless Umbriel), `test_ui.py` (renders every entry on a fake host).
 
 ## Settings
 - All settings are in the plugin's own `settings.json` (in `noctalia.pluginDataDir()`), shared between entries as state `settings`. `lib/settings.luau` holds the list (`DEFS`), the styles and the store. Use `S.get(key)`, `S.set(key, value)` and `S.onChange(fn)`.
@@ -38,6 +38,17 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - For root use `common.rootRunner()` (`root_runner()` in `sys-gaming`): `run0`, else `pkexec`. NixOS has no setuid `pkexec`. The password prompt needs a polkit agent, and Noctalia's is off by default.
 
 - `runAsync` ends every command after at most 60 s, whatever timeout you pass. Longer work runs in the background with `&` and reports back with `noctalia msg plugin ... <event>` (see `shelfConvert` and `gpu-fans-failed` in `service.luau`).
+
+## Shelf
+- `lib/shelf_view.luau` draws the shelf everywhere: `items` the parked items in a view (`list`, `compact`, `tiles`), `create` the whole shelf with its closing by itself, `mini` and `screen` the pictures in the settings. The heights of the views are in `common.shelfListHeight`.
+- Settings are in `shelf-prefs.json` (state `shelf_prefs`), drawn by `placeSettings` in `lib/tab_shelf.luau`. `openOn`: `hover`, `drag` (only a dragged file) or `off`. `common.openHub("shelf:settings")` opens them.
+- `common.shelfInPill(prefs)` says whether the shelf is a part of the pill: edge top, `inPill` on, bar at the top. The service then sets `pill_shelf_request`, and `island.luau` toggles the smallest panel of `common.SHELF_PANELS` that fits, because only the bar widget can let it grow out of the pill.
+- Noctalia never hears of a drag from another app. `shelf-drag` therefore lays an invisible Wayland surface over the shelf's place. A plain pointer makes it step aside, a dragged file makes it cover the whole open shelf, so the drop lands on it. It reports through the IPC event `shelf-drag`. It reads its config file again when it changes and ends when the file is gone.
+- That surface must stay above the shelf. `shelf_layer_up` tells the service that a new layer came up, and the helper then raises itself.
+- A layer that takes the keyboard ends a drag. So the card has `keyboard = "none"` unless a click opened it.
+- Only the innermost part under the pointer gets `onHover`, so every part of the shelf uses `reports(<key>)`. A new part without it closes the shelf under the pointer.
+- Panels get no `update()` ticks, so the panel counts down with frame ticks, and only while nobody uses it.
+- `MAX_SURFACES` in `pill_wave.c` is used up. The small shelf panels share the light of the message panels of their size.
 
 ## Shelf conversion
 - `common.convertFormats(item)` decides by file extension what a parked item can become, `ui_h.convertLine(item)` draws the chips in the Shelf tab and the hover card, and `shelf-tool convert` does the work. A new format: add it to `CONVERT` in `lib/common.luau` and to `RECIPES` in `shelf-tool`.
@@ -92,7 +103,7 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - Offline lint: `noctalia plugins lint vorsshell`
 - Config validate: `noctalia config validate`
 - C wave companion compile check: `cc -O2 -std=c11 -Wall -Wextra -Werror vorsshell/scripts/pill_wave.c -o /tmp/pw -lm`
-- Unit tests: `python3 -I tests/test_gaming.py && python3 -I tests/test_gcc.py && python3 -I tests/test_fanctl.py && python3 -I tests/test_shelf_sync.py && python3 -I tests/test_pill.py && python3 -I tests/test_docker.py && python3 -I vorsshell/scripts/shelf-tool selftest`
+- Unit tests: `python3 -I tests/test_gaming.py && python3 -I tests/test_gcc.py && python3 -I tests/test_fanctl.py && python3 -I tests/test_shelf_sync.py && python3 -I tests/test_pill.py && python3 -I tests/test_docker.py && python3 -I tests/test_shelf_drag.py && python3 -I vorsshell/scripts/shelf-tool selftest`
 - UI render test: `nix shell nixpkgs#luau -c python3 -I tests/test_ui.py`
 - Live install: see "Always update the running Noctalia" below.
 - Logs: `tail -f ~/.cache/noctalia/noctalia.log`

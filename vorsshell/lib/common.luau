@@ -308,4 +308,68 @@ function M.messagePanel(event: { [string]: any }): { [string]: any }
   return M.MESSAGE_PANELS[#M.MESSAGE_PANELS]
 end
 
+-- ── Shelf ────────────────────────────────────────────────────────────────────
+
+M.SHELF_CARD_W = 344
+-- The shelf's panels when it lives in the pill, as wide as a message. Keep the sizes equal to plugin.toml. `glow`: a
+-- message panel of the same size has the light already.
+M.SHELF_PANELS = {
+  { id = "shelf_s", h = 124, glow = "message_m" },
+  { id = "shelf_m", h = 178, glow = "message_l" },
+  { id = "shelf_l", h = 290, glow = "shelf_l" },
+}
+M.SHELF_TILE_W, M.SHELF_TILE_H = 100, 101 -- a tile is at least this wide
+
+function M.shelfColumns(width: number): number
+  return math.max(1, math.floor((width + 6) / (M.SHELF_TILE_W + 6)))
+end
+
+-- How high `n` parked items are in a view: "list", "compact" or "tiles".
+function M.shelfListHeight(view: any, n: number, width: number): number
+  if n == 0 then
+    return 48
+  elseif view == "compact" then
+    return n * 32 - 4
+  elseif view == "tiles" then
+    return math.ceil(n / M.shelfColumns(width)) * (M.SHELF_TILE_H + 6) - 6
+  end
+  return n * 53
+end
+
+M.SHELF_DROP_H = 40 -- the "Drop it here" row
+
+-- How high the list is now. While a file is dragged over the shelf there is room for the drop row, and for the new item.
+local function shelfNowHeight(width: number): number
+  local prefs, items, drag = noctalia.state.get("shelf_prefs"), noctalia.state.get("shelf_items"), noctalia.state.get("shelf_drag")
+  local view, n = if type(prefs) == "table" then prefs.view else "list", if type(items) == "table" then #items else 0
+  local h = M.shelfListHeight(view, n, width)
+  if type(drag) == "table" and drag.active == true then
+    return math.max(if n > 0 then h + M.SHELF_DROP_H + 6 else h, M.shelfListHeight(view, n + 1, width))
+  end
+  return h
+end
+
+function M.shelfCardHeight(): number
+  return 72 + M.clamp(shelfNowHeight(M.SHELF_CARD_W - 32), 48, 330) -- past that it scrolls
+end
+
+-- The smallest panel that shows all items, else the largest one, which scrolls.
+function M.shelfPanelNow(): { [string]: any }
+  local need = shelfNowHeight(M.MESSAGE_W - 28) + 68 -- the panel's padding and the title line
+  for _, p in ipairs(M.SHELF_PANELS) do
+    if need <= p.h then
+      return p
+    end
+  end
+  return M.SHELF_PANELS[#M.SHELF_PANELS]
+end
+
+-- Is the shelf a part of the pill? Its place must be the top edge, and there must be a pill.
+function M.shelfInPill(prefs: { [string]: any }): boolean
+  return prefs.edge == "top"
+    and prefs.inPill ~= false
+    and (noctalia.getSetting("bar.default.position") or "top") == "top"
+    and (tonumber(noctalia.state.get("pill_width")) or 0) > 0
+end
+
 return M

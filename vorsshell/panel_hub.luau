@@ -82,12 +82,12 @@ local function currentView(): any
   return views[META[activeTab].view or activeTab]
 end
 
--- "settings:<page>" also opens that page. Returns nil for an unknown tab.
+-- "settings:<page>" also opens that page, "shelf:settings" the shelf's settings. Returns nil for an unknown tab.
 local function tabId(id: string): string?
   local base, sub = string.match(id, "^([^:]+):?(.*)$")
   base = ALIASES[base] or base
-  if base == "settings" and sub ~= "" then
-    views.settings.showPage(sub)
+  if sub ~= "" and views[base] ~= nil and views[base].showPage ~= nil then
+    views[base].showPage(sub)
   end
   return if META[base] ~= nil then base else nil
 end
@@ -387,7 +387,7 @@ render = function()
   end
   -- A page of its own scrolls from its own top.
   local scrollKey = "hub-scroll-" .. activeTab .. (if cur.page ~= nil then "-" .. cur.page() else "")
-  table.insert(content, ui.scroll({ key = scrollKey, flexGrow = 1, gap = 10, opacity = behind }, { cur.build(section) }))
+  table.insert(content, ui.scroll({ key = scrollKey, flexGrow = 1, gap = 10, opacity = behind }, { cur.build(section, if isEmbedded then contentW else contentW - 8) }))
 
   local hubBodyChildren = {
     buildVerticalRail(),

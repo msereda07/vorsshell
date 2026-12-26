@@ -367,7 +367,7 @@ S.hub_requested_tab = { seq = 99, tab = "ports" }; onOpen(""); assert(key("hub-s
 assert(text("Weekly limit · 71%") and text("Which one?") and not text("Last 30 days"))
 assert(key("rail-btn-gaming") and key("rail-btn-ports") and not key("rail-btn-media"))
 for _, id in ipairs({ "awake", "gaming", "docker", "ports", "system", "shelf", "agents" }) do
-  key("rail-btn-" .. id).props.onClick(); assert(key("hub-scroll-" .. id), id); update()
+  key("rail-btn-" .. id).props.onClick(); assert(key("hub-scroll-" .. id .. (if id == "shelf" then "-items" else "")), id); update()
 end
 key("rail-btn-gaming").props.onClick(); assert(text("Gaming Mode") and not key("ka-toggle"))
 for _, old in ipairs({ "sound", "windows", "clipboard", "nope" }) do goTab(old) end; assert(key("hub-scroll-gaming"))
@@ -465,6 +465,93 @@ onIpc("shelf-converted", "")
 """),
     "shelf tab": ("panel_hub.luau", SHELF % 'onOpen("shelf")'),
     "shelf card": ("layer_shelf_card.luau", SHELF % ""),
+    "shelf settings": ("panel_hub.luau", r"""
+-- The gear leads right to them, and every setting changes the pictures.
+local prefs = {}
+noctalia.state.watch("service_cmd", function(c) if c.action == "shelf_set_pref" then prefs = table.clone(prefs); prefs[c.args.key] = c.args.value; noctalia.state.set("shelf_prefs", prefs) end end)
+noctalia.state.set("shelf_prefs", prefs); noctalia.state.set("pill_width", 160)
+onOpen("shelf:settings"); assert(key("hub-scroll-shelf-settings") and key("shelf-preview"))
+for _, v in ipairs({ "list", "compact", "tiles" }) do key("sh-view-" .. v).props.onClick(); assert(prefs.view == v and key("sh-view-" .. v).props.border == "primary" and key("mini-" .. v)) end
+assert(text("Point at the right edge") and not key("sh-p-inPill"))
+prefs.edge = "top"; noctalia.state.set("shelf_prefs", prefs); assert(key("sh-p-inPill") and text("number in the pill") and not text("Position along the edge"))
+key("sh-p-inPill").props.onClick(); assert(prefs.inPill == false and text("Position along the edge") and text("top edge"))
+for _, how in ipairs({ "drag", "off", "hover" }) do prefs.openOn = how; noctalia.state.set("shelf_prefs", prefs); assert(key("shelf-preview") and (text("Delay (") ~= nil) == (how == "hover"), how) end
+noctalia.state.set("shelf_drag", { failed = true }); noctalia.state.set("shelf_prefs", prefs); assert(text("the compositor lacks a protocol"))
+onClose(); onOpen("shelf"); assert(key("hub-scroll-shelf-items") and not key("shelf-preview"))
+"""),
+    "shelf views": ("panel_shelf.luau", r"""
+local closed = 0; panel.close = function() closed += 1; onClose() end
+noctalia.commandExists = function() return true end; noctalia.fileExists = function() return true end
+local list = {}; for i, n in ipairs({ "a.mov", "b.png", "c.txt", "d.wav", "e.pdf" }) do list[i] = { id = n, kind = if n == "b.png" then "image" else "file", value = "/v/" .. n } end
+noctalia.state.set("shelf_items", list); noctalia.state.set("pill_shelf_request", { seq = 1, trigger = "hover" })
+local function frames(ms) for _ = 1, ms / 16 do NOW += 16; if FRAMES then onFrameTick("16") end end end
+onOpen(""); assert(S.pill_shelf_open and key("shelf-row-a.mov") and key("convert-a.mov-mp4"), "the list has the formats in the row")
+for _, view in ipairs({ "compact", "tiles" }) do
+  noctalia.state.set("shelf_prefs", { view = view })
+  assert(key("shelf-row-e.pdf") and not key("convert-a.mov-mp4") and not key("shelf-convert-c.txt"), view)
+  key("shelf-convert-a.mov").props.onClick(); assert(key("convert-a.mov-mp4") and not key("shelf-copy-a.mov") and key("shelf-copy-b.png"), view)
+  key("shelf-back-a.mov").props.onClick(); assert(not key("convert-a.mov-mp4") and key("shelf-copy-a.mov"))
+end
+assert(key("shelf-thumb-b.png").kind == "image" and key("shelf-thumb-a.mov").kind == "column")
+-- it goes when the pointer has left, or never came; not while it is there or a file is over it
+local function shut() return S.service_cmd ~= nil and S.service_cmd.action == "shelf_overlay_close" end
+frames(1000); assert(not shut() and FRAMES); key("shelf-edge-box").props.onHover("true"); assert(not FRAMES, "no work while it is in use"); frames(5000); assert(not shut())
+key("shelf-row-a.mov").props.onHover("true"); key("shelf-edge-box").props.onHover("false"); frames(2000); assert(not shut(), "from one part to the next")
+key("shelf-row-a.mov").props.onHover("false"); frames(200); assert(not shut()); noctalia.state.set("shelf_drag", { active = true }); assert(key("shelf-drop")); frames(3000); assert(not shut())
+noctalia.state.set("shelf_drag", { active = false }); assert(not key("shelf-drop")); frames(800); assert(shut())
+noctalia.state.set("pill_shelf_close", 1); assert(closed == 1 and not S.pill_shelf_open)
+S.service_cmd = nil; S.pill_shelf_request = { seq = 2, trigger = "click" }; onOpen(""); frames(9000); assert(not shut(), "a click keeps it until the pointer was there")
+onClose(); noctalia.state.set("shelf_items", {}); onOpen(""); assert(text("empty") or text("Drop") or text("drag"), "says what to do")
+"""),
+    "shelf in the pill": ("island.luau", r"""
+local function settle() for _ = 1, 60 do NOW += 50; update() end end
+barWidget.outputName = function() return "DP-1" end
+noctalia.state.set("shelf_items", { { id = "a", kind = "text", value = "x" }, { id = "b", kind = "text", value = "y" } })
+noctalia.state.set("shelf_prefs", { edge = "right" }); settle(); assert(not key("pill-shelf"), "only at the top")
+noctalia.state.set("shelf_prefs", { edge = "top", inPill = false }); settle(); assert(not key("pill-shelf"))
+noctalia.state.set("shelf_prefs", { edge = "top" }); settle(); assert(key("pill-shelf") and key("value").props.text == "2")
+key("pill-shelf").props.onClick(); assert(S.service_cmd.action == "shelf_overlay_toggle" and S.service_cmd.args.output == "DP-1")
+-- opens after the dwell, and only for the pointer when nothing is open
+S.service_cmd = nil; key("pill-shelf").props.onHover("true"); assert(S.shelf_pointer == true); update(); assert(S.service_cmd == nil); NOW += 130; update()
+assert(S.service_cmd.action == "shelf_overlay_open" and S.service_cmd.args.trigger == "hover")
+local panelOpen = true; noctalia.runAsync = function(a, cb) if a[3] == "status" then cb({ exitCode = 0, stdout = { panelOpen = panelOpen } }) end return true end
+local function ask(seq, trigger, output) RUNS = {}; noctalia.state.set("pill_shelf_request", { seq = seq, trigger = trigger, output = output or "DP-1" }); return ran("toggle msereda07/vorsshell:shelf_") end
+NOW += 5000; assert(not ask(1, "hover"), "leaves an open panel alone"); panelOpen = false; assert(ask(2, "hover") and S.pill_shelf_panel.id == "shelf_m")
+NOW += 5000; assert(not ask(3, "drag", "HDMI-1"), "another monitor"); assert(ask(4, "drag") and not ask(5, "drag"), "twice would close it")
+NOW += 5000; S.pill_shelf_open = true; assert(not ask(6, "drag")); S.pill_shelf_open = false
+noctalia.state.set("shelf_prefs", { edge = "top", openOn = "drag" }); settle(); S.service_cmd = nil; key("pill-shelf").props.onHover("true"); NOW += 500; update(); assert(S.service_cmd == nil, "only for a file")
+noctalia.state.set("shelf_prefs", { edge = "top", openOn = "off" }); settle(); assert(not key("pill-shelf"))
+"""),
+    "shelf drag": ("service.luau", r"""
+local cmd = function(a, x) noctalia.state.set("service_cmd", { seq = 1, action = a, args = x or {} }) end
+local CFG, LAYERS, SHOWN, IMPORT = nil, {}, {}, nil
+local write = noctalia.writeFile
+noctalia.writeFile = function(p, t) if string.find(p, "shelfdrag-", 1, true) then CFG = t; return true end return write(p, t) end
+noctalia.removeFile = function(p) if string.find(p, "shelfdrag-", 1, true) then CFG = nil end return true end
+noctalia.layer = { show = function(id) SHOWN[id] = true end, hide = function(id) SHOWN[id] = false end, configure = function(id, c) LAYERS[id] = c end }
+noctalia.runAsync = function(a, cb) if type(a) == "table" and a[4] == "import" then IMPORT = a; cb({ exitCode = 0, stdout = { { ok = true, path = "/v/a.txt" } } }) else table.insert(RUNS, if type(a) == "table" then table.concat(a, " ") else a) end return true end
+local function pref(k, v) cmd("shelf_set_pref", { key = k, value = v }) end
+-- at an edge: the sensor lies on the strip, whatever the place
+assert(ran("/p/scripts/shelf-drag"), "it starts with the shelf")
+for _, edge in ipairs({ "left", "right", "top", "bottom" }) do for _, pos in ipairs({ "start", "center", "end" }) do
+  pref("edge", edge); pref("position", pos); local x, y, w, h = table.unpack(CFG.sensor)
+  assert(x >= 0 and y >= 0 and x + w <= CFG.w and y + h <= CFG.h and CFG.anchor[1] == edge and (if edge == "left" or edge == "right" then w else h) == 12, edge .. pos)
+  assert(if edge == "right" then x + w == CFG.w elseif edge == "bottom" then y + h == CFG.h elseif edge == "left" then x == 0 else y == 0, "at the rim: " .. edge)
+end end
+pref("edge", "right"); pref("position", "center"); pref("openOn", "drag"); assert(SHOWN.shelf_strip == false, "nothing to point at")
+onIpc("shelf-drag", "enter DP-1"); assert(S.shelf_drag.active and S.shelf_overlay.open and S.shelf_overlay.output == "DP-1" and S.shelf_overlay.trigger == "drag")
+assert(LAYERS.shelf_card.keyboard == "none", "taking the keyboard would end the drag")
+noctalia.json.decode = function(v) return if type(v) == "table" then v else { "/home/u/a.txt", "https://x.y/z" } end
+onIpc("shelf-drag", "drop []"); assert(IMPORT[6] == "/home/u/a.txt" and #IMPORT == 6 and #S.shelf_items == 2 and not S.shelf_drag.active and S.shelf_overlay.open)
+cmd("shelf_overlay_close"); cmd("shelf_overlay_toggle"); assert(LAYERS.shelf_card.keyboard == "on_demand"); cmd("shelf_overlay_close"); assert(SHOWN.shelf_strip == true, "the number")
+-- in the pill: the bar widget is asked, and the sensor is in the middle of the bar
+noctalia.state.set("pill_width", 160); pref("edge", "top"); assert(SHOWN.shelf_strip == false and CFG.zone == -1 and CFG.sensor[1] + CFG.sensor[3] / 2 == CFG.w / 2)
+local w = CFG.sensor[3]; noctalia.state.set("pill_width", 260); assert(CFG.sensor[3] == w + 100, "it grows with the pill")
+onIpc("shelf-drag", "enter DP-1"); assert(S.pill_shelf_request.output == "DP-1" and S.pill_shelf_request.trigger == "drag" and not S.shelf_overlay.open); onIpc("shelf-drag", "leave"); assert(not S.shelf_drag.active)
+pref("openOn", "off"); assert(CFG == nil, "the helper ends with its file"); pref("openOn", "hover"); assert(CFG)
+onIpc("shelf-drag", "failed"); assert(S.shelf_drag.failed); onIpc("shelf-drag", ""); onIpc("shelf-drag")
+RUNS = {}; onExit(); assert(CFG == nil)
+"""),
     "hub clicks": ("panel_hub.luau", r"""
 -- Anything clickable, in any order and at any moment: nothing may fail.
 noctalia.umbriel = { action = function() end };

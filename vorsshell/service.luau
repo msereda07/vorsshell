@@ -80,7 +80,9 @@ local gamingPython = "python3"
 local shelfItems: { any } = {}
 local shelfTombstones: { [string]: any } = {}
 local shelfPrefs: { [string]: any } = {
-  hoverEnabled = true,
+  openOn = "hover", -- "drag": only for a file that is dragged there; "off": only by hand
+  view = "list", -- see VIEWS in lib/shelf_view.luau
+  inPill = true, -- at the top edge, be a part of the pill
   edge = "right",
   position = "center",
   stripLength = 200,
@@ -94,6 +96,9 @@ local shelfOverlayOpen = false
 local shelfOverlayOutput = ""
 local shelfOverlayTrigger = "click"
 local shelfKeepOpen = false
+local shelfDragCfgPath: string? = nil -- config file of the running shelf-drag
+local shelfRaise = 0
+local pillShelfSeq = noctalia.nowMs() -- not 0: the shared state remembers the last one across restarts
 local shelfSyncRunning = false
 local shelfSyncRetryAtMs = 0
 local shelfSyncStatus: { [string]: any } = {
@@ -313,6 +318,11 @@ local function ensureWaveCompanion()
   local surfaces = { { menuWaveSockPath, 360, 360 }, { hubWaveSockPath, 680, 580 }, { ccWaveSockPath, ccW, ccH } }
   for _, p in ipairs(common.MESSAGE_PANELS) do
     table.insert(surfaces, { dataDir .. "/" .. p.id .. "-wave.sock", common.MESSAGE_W, p.h })
+  end
+  for _, p in ipairs(common.SHELF_PANELS) do
+    if p.glow == p.id then
+      table.insert(surfaces, { dataDir .. "/" .. p.id .. "-wave.sock", common.MESSAGE_W, p.h })
+    end
   end
   local cmd = string.format("python3 -I %q %q %q", pluginDir .. "/scripts/pill-wave.py", waveSockPath, waveStatePath)
   for _, sf in ipairs(surfaces) do
@@ -862,11 +872,6 @@ local function shelfAnchorsAndMargins(edge: string, position: string, isCard: bo
   return anchors, margins
 end
 
-local function computeShelfCardHeight(nItems: number): number
-  -- Header and paddings, then one row per item; scrolls past six.
-  return 81 + common.clamp(nItems, 1, 6) * 53
-end
-
 local function publishShelfOverlay()
   noctalia.state.set("shelf_overlay", {
     open = shelfOverlayOpen,
@@ -877,34 +882,104 @@ local function publishShelfOverlay()
   })
 end
 
+local function stripLength(): number
+  return common.clamp(tonumber(shelfPrefs.stripLength) or 200, 60, 600)
+end
+
+local function stopShelfDrag()
+  if shelfDragCfgPath ~= nil then
+    noctalia.removeFile(shelfDragCfgPath)
+    shelfDragCfgPath = nil
+  end
+end
+
+-- Keeps scripts/shelf-drag running, which notices files dragged to the shelf's place, and tells it
+-- where that is: an invisible surface over the edge strip or the pill, and over the shelf once it is open.
+local function updateShelfDrag()
+  if shelfPrefs.openOn == "off" then
+    stopShelfDrag()
+    return
+  end
+  local cfg: { [string]: any }
+  if common.shelfInPill(shelfPrefs) then
+    local bar = (tonumber(noctalia.getSetting("bar.default.margin_edge")) or 0) + (tonumber(noctalia.getSetting("bar.default.thickness")) or 38)
+    local pill = (tonumber(noctalia.state.get("pill_width")) or 0) + 16
+    local w = math.max(common.MESSAGE_W, pill)
+    -- ponytail: takes the pill to be in the middle of the screen, the host does not say where it is.
+    -- A little further down than the bar, so that a fast drag from below is not missed.
+    cfg = { w = w, h = bar + common.SHELF_PANELS[#common.SHELF_PANELS].h, anchor = { "top" }, margin = { 0, 0, 0, 0 }, zone = -1, sensor = { (w - pill) // 2, 0, pill, bar + 6 } }
+  else
+    local edge, pos = tostring(shelfPrefs.edge or "right"), tostring(shelfPrefs.position or "center")
+    local anchor, m = shelfAnchorsAndMargins(edge, pos, true)
+    local level = edge == "top" or edge == "bottom"
+    local cardH = common.shelfCardHeight()
+    local shift = if pos == "center" then 0 else 16 -- the strip starts further in than the card
+    local len, thick = stripLength(), 12
+    local along = math.max(if level then common.SHELF_CARD_W else cardH, len + shift)
+    local across = if level then cardH else common.SHELF_CARD_W
+    local from = if pos == "center" then (along - len) // 2 elseif pos == "end" then along - len - shift else shift
+    local depth = if edge == "left" or edge == "top" then 0 else across - thick
+    cfg = {
+      w = if level then along else across,
+      h = if level then across else along,
+      anchor = anchor,
+      margin = { m.top, m.right, m.bottom, m.left },
+      zone = 0,
+      sensor = if level then { from, depth, len, thick } else { depth, from, thick, len },
+    }
+  end
+  cfg.hover = noctalia.state.get("shelf_pointer") == true
+  cfg.raise = shelfRaise
+  local json = noctalia.json.encode(cfg)
+  if json == nil then
+    return
+  end
+  if shelfDragCfgPath ~= nil then
+    noctalia.writeFile(shelfDragCfgPath, json)
+    return
+  end
+  local path = string.format("%s/shelfdrag-%d.json", dataDir, noctalia.nowMs())
+  shelfDragCfgPath = path
+  noctalia.writeFile(path, json)
+  noctalia.runAsync({
+    "/bin/sh",
+    "-c",
+    [[(python3 -I "$1" "$2" "$3" $PPID || noctalia msg plugin "$3:service" all shelf-drag failed) </dev/null >/dev/null 2>&1 &]],
+    "sh",
+    pluginDir .. "/scripts/shelf-drag",
+    path,
+    common.PLUGIN_ID,
+  }, function() end, 5000)
+end
+
 local function configureShelfStripLayer()
   if type(noctalia.layer) ~= "table" then
     return
   end
-  if shelfPrefs.hoverEnabled ~= true then
+  local badge = shelfPrefs.showBadge ~= false and #shelfItems > 0 and not shelfOverlayOpen
+  -- With nothing to show or to point at, the edge belongs to the windows.
+  if shelfPrefs.openOn == "off" or common.shelfInPill(shelfPrefs) or (shelfPrefs.openOn == "drag" and not badge) then
     noctalia.layer.hide("shelf_strip")
-    if shelfOverlayOpen then
-      shelfOverlayOpen = false
-      noctalia.layer.hide("shelf_card")
-      publishShelfOverlay()
+    if not common.shelfInPill(shelfPrefs) then
+      noctalia.state.set("shelf_pointer", false) -- a strip that is gone cannot say so
     end
+    updateShelfDrag()
     return
   end
   local edge = tostring(shelfPrefs.edge or "right")
   local pos = tostring(shelfPrefs.position or "center")
   local anchors, margins = shelfAnchorsAndMargins(edge, pos, false)
   local horiz = (edge == "top" or edge == "bottom")
-  local showBadge = (shelfPrefs.showBadge ~= false) and (#shelfItems > 0) and (not shelfOverlayOpen)
   local w: number
   local h: number
-  if showBadge then
+  if badge then
     if horiz then
       w, h = 68, 28
     else
       w, h = 28, 68
     end
   else
-    local len = common.clamp(tonumber(shelfPrefs.stripLength) or 200, 60, 600)
+    local len = stripLength()
     local thick = common.clamp(tonumber(shelfPrefs.stripThickness) or 4, 2, 12)
     if horiz then
       w, h = len, thick
@@ -922,6 +997,7 @@ local function configureShelfStripLayer()
     output = "all",
   })
   noctalia.layer.show("shelf_strip")
+  updateShelfDrag()
 end
 
 local function configureShelfCardLayer()
@@ -931,19 +1007,26 @@ local function configureShelfCardLayer()
   local edge = tostring(shelfPrefs.edge or "right")
   local pos = tostring(shelfPrefs.position or "center")
   local anchors, margins = shelfAnchorsAndMargins(edge, pos, true)
-  local h = computeShelfCardHeight(#shelfItems)
+  local h = common.shelfCardHeight()
   noctalia.layer.configure("shelf_card", {
     anchors = anchors,
     margins = margins,
-    width = 344,
+    width = common.SHELF_CARD_W,
     height = h,
     exclusiveZone = 0,
-    keyboard = "on_demand",
+    -- Taking the keyboard ends a drag, and on hover it would take it from the window being typed in.
+    keyboard = if shelfOverlayTrigger == "click" then "on_demand" else "none",
     output = if shelfOverlayOutput ~= "" then shelfOverlayOutput else "focused",
   })
 end
 
 local function openShelfOverlay(outputName: string?, trigger: string?)
+  if common.shelfInPill(shelfPrefs) then
+    -- The bar widget has to open it, or it would not grow out of the pill.
+    pillShelfSeq += 1
+    noctalia.state.set("pill_shelf_request", { seq = pillShelfSeq, output = tostring(outputName or ""), trigger = tostring(trigger or "click") })
+    return
+  end
   if type(noctalia.layer) ~= "table" then
     return
   end
@@ -1058,8 +1141,12 @@ local function applyMergedShelf(items: { any }, tombs: { [string]: any })
 end
 
 local function closeShelfOverlay(manualClose: boolean?)
-  if not shelfOverlayOpen then
+  local pillOpen = noctalia.state.get("pill_shelf_open") == true
+  if not shelfOverlayOpen and not pillOpen then
     return
+  end
+  if pillOpen then
+    noctalia.state.set("pill_shelf_close", noctalia.nowMs())
   end
   shelfOverlayOpen = false
   shelfKeepOpen = false
@@ -1081,6 +1168,10 @@ local function loadShelfPrefs()
       for k, v in pairs(decoded) do
         shelfPrefs[k] = v
       end
+      if shelfPrefs.hoverEnabled == false then -- its name before `openOn`
+        shelfPrefs.openOn = "off"
+      end
+      shelfPrefs.hoverEnabled = nil
     end
   end
   noctalia.state.set("shelf_prefs", shelfPrefs)
@@ -1092,6 +1183,9 @@ local function saveShelfPrefs()
     noctalia.writeFile(shelfPrefsPath, encoded)
   end
   noctalia.state.set("shelf_prefs", shelfPrefs)
+  if shelfOverlayOpen and common.shelfInPill(shelfPrefs) then
+    closeShelfOverlay(false)
+  end
   configureShelfStripLayer()
   if shelfOverlayOpen then
     configureShelfCardLayer()
@@ -1181,6 +1275,62 @@ local function shelfAdd(text: string?, kind: string?)
   saveShelf(true)
 end
 
+-- Parks files; what lies in a temporary folder is copied first. `links`: web links to park too.
+local function shelfAddFiles(paths: { any }, links: { any }?)
+  local argv = { "python3", "-I", pluginDir .. "/scripts/shelf-tool", "import", shelfStoreDir }
+  for _, p in ipairs(paths) do
+    table.insert(argv, tostring(p))
+  end
+  noctalia.runAsync(argv, function(ir)
+    local imported = if ir.exitCode == 0 and ir.stdout then noctalia.json.decode(ir.stdout) else nil
+    local added, last = 0, ""
+    for _, entry in ipairs(if type(imported) == "table" then imported else {}) do
+      if type(entry) == "table" and entry.ok and type(entry.path) == "string" then
+        shelfAdd(entry.path, nil)
+        added += 1
+        last = string.match(entry.path, "([^/]+)/*$") or entry.path
+      end
+    end
+    for _, link in ipairs(links or {}) do
+      shelfAdd(link, "link")
+      added += 1
+      last = link
+    end
+    if added > 0 and (shelfOverlayOpen or noctalia.state.get("pill_shelf_open") == true) then
+      return -- it is there to see
+    elseif added > 0 then
+      noctalia.osd.show("pin", if added == 1 then ("Parked " .. common.truncate(last, 40)) else ("Parked " .. tostring(added) .. " items"))
+    else
+      noctalia.osd.show("pin", "Nothing to park", { inactive = true })
+    end
+  end, 30000)
+end
+
+-- What scripts/shelf-drag reports: "enter MONITOR", "leave", "drop <JSON list>" or "failed".
+local function shelfDrag(payload: string)
+  local what, rest = string.match(payload, "^(%a+)%s*(.*)$")
+  if what == "enter" then
+    noctalia.state.set("shelf_drag", { active = true })
+    openShelfOverlay(rest, "drag")
+  elseif what == "leave" then
+    noctalia.state.set("shelf_drag", { active = false })
+  elseif what == "drop" then
+    noctalia.state.set("shelf_drag", { active = false, dropped = true })
+    local files, links = {}, {}
+    local list = noctalia.json.decode(rest)
+    for _, v in ipairs(if type(list) == "table" then list else {}) do
+      table.insert(if string.match(tostring(v), "^https?://") then links else files, v)
+    end
+    shelfAddFiles(files, links)
+  elseif what == "failed" then
+    stopShelfDrag()
+    noctalia.state.set("shelf_drag", { active = false, failed = true })
+  end
+  if shelfOverlayOpen then
+    configureShelfCardLayer() -- room for one more while the file is there
+  end
+end
+
 local function shelfAddClipboard()
   local shelfTool = pluginDir .. "/scripts/shelf-tool"
   noctalia.runAsync({ "python3", "-I", shelfTool, "clip", shelfStoreDir }, function(res)
@@ -1188,25 +1338,7 @@ local function shelfAddClipboard()
       local d = noctalia.json.decode(res.stdout)
       if type(d) == "table" and not d.error then
         if d.kind == "files" and type(d.paths) == "table" and #d.paths > 0 then
-          local argv = { "python3", "-I", shelfTool, "import", shelfStoreDir }
-          for _, p in ipairs(d.paths) do
-            table.insert(argv, tostring(p))
-          end
-          noctalia.runAsync(argv, function(ir)
-            local imported = if ir.exitCode == 0 and ir.stdout then noctalia.json.decode(ir.stdout) else nil
-            local added = 0
-            if type(imported) == "table" then
-              for _, entry in ipairs(imported) do
-                if type(entry) == "table" and entry.ok and type(entry.path) == "string" then
-                  shelfAdd(entry.path, nil)
-                  added += 1
-                end
-              end
-            end
-            if added > 0 then
-              noctalia.osd.show("pin", string.format("Parked %d file%s to Shelf", added, if added == 1 then "" else "s"))
-            end
-          end, 10000)
+          shelfAddFiles(d.paths)
           return
         elseif d.kind == "image" and type(d.path) == "string" and d.path ~= "" then
           shelfAdd(d.path, "image")
@@ -2220,7 +2352,7 @@ handleCommand = function(action: string, args: { [string]: any })
   elseif action == "shelf_overlay_close" then
     closeShelfOverlay(args.manual == true)
   elseif action == "shelf_overlay_toggle" then
-    if shelfOverlayOpen then
+    if shelfOverlayOpen or noctalia.state.get("pill_shelf_open") == true then
       closeShelfOverlay(true)
     else
       openShelfOverlay(args.output, "click")
@@ -2330,7 +2462,22 @@ local function applySettings()
   end
 end
 S.onChange(applySettings)
-noctalia.state.watch("pill_width", writeWaveState)
+local shelfWasInPill = common.shelfInPill(shelfPrefs)
+noctalia.state.watch("pill_width", function()
+  writeWaveState()
+  if common.shelfInPill(shelfPrefs) ~= shelfWasInPill then -- the pill came after the service
+    shelfWasInPill = not shelfWasInPill
+    configureShelfStripLayer()
+  elseif shelfWasInPill then
+    updateShelfDrag()
+  end
+end)
+noctalia.state.watch("shelf_pointer", updateShelfDrag)
+-- The strip and the card come above shelf-drag's surface, which must get the drop.
+noctalia.state.watch("shelf_layer_up", function()
+  shelfRaise += 1
+  updateShelfDrag()
+end)
 
 function onConfigChanged()
   applySettings()
@@ -2443,6 +2590,8 @@ function onIpc(event, payload)
     else
       handleCommand("set_panel_glow", {})
     end
+  elseif event == "shelf-drag" then
+    shelfDrag(tostring(payload or ""))
   elseif event == "shelf-converted" then
     shelfConverted(tostring(payload or ""))
   elseif event == "shelf-toggle" then
@@ -2470,6 +2619,7 @@ function onExit(_signal, _reason)
   gamingAwake.stop()
   stopFanHelper()
   stopGpuFans()
+  stopShelfDrag()
   if type(noctalia.layer) == "table" then
     noctalia.layer.hide("shelf_card")
     noctalia.layer.hide("shelf_strip")
@@ -2483,6 +2633,7 @@ noctalia.setUpdateInterval(1000)
 loadShelfPrefs()
 loadShelf()
 noctalia.state.set("shelf_jobs", shelfJobs)
+noctalia.state.set("shelf_drag", { active = false })
 publishShelfOverlay()
 configureShelfStripLayer()
 ensureShelfSyncDaemon()
@@ -2496,7 +2647,7 @@ ensureWaveCompanion()
 ensurePillEvents()
 -- Configs of helpers that a crash left behind; without them those end.
 for _, name in ipairs(noctalia.listDir(dataDir) or {}) do
-  if string.match(name, "^fanctl[-.]") or string.match(name, "^gpufans%-") then
+  if string.match(name, "^fanctl[-.]") or string.match(name, "^gpufans%-") or (string.match(name, "^shelfdrag%-") and dataDir .. "/" .. name ~= shelfDragCfgPath) then
     noctalia.removeFile(dataDir .. "/" .. name)
   end
 end

@@ -1,6 +1,6 @@
 # VorsShell (Noctalia v5 Plugin)
 
-AI agent status center pill with Google, Apple, Minimal and Custom styles, plus Agents, Hardware, Shelf, Tools and Settings tabs for Noctalia v5.
+AI agent status center pill with Google, Apple, Minimal and Custom styles, plus Agents, Hardware, Shelf, Tools and Settings tabs for Noctalia v5. Files dragged to the pill or to a screen edge are parked on the shelf.
 
 ## Entries
 

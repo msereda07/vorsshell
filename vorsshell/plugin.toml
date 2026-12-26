@@ -142,6 +142,43 @@ layer = "top"
 dismiss_on_outside_click = false
 keyboard_focus = "none"
 
+# The shelf, grown out of the pill. Sizes as in lib/common.luau.
+[[panel]]
+id = "shelf_s"
+entry = "panel_shelf.luau"
+width = 380
+height = 124
+placement = "floating"
+position = "auto"
+open_near_click = true
+layer = "top"
+dismiss_on_outside_click = false
+keyboard_focus = "none"
+
+[[panel]]
+id = "shelf_m"
+entry = "panel_shelf.luau"
+width = 380
+height = 178
+placement = "floating"
+position = "auto"
+open_near_click = true
+layer = "top"
+dismiss_on_outside_click = false
+keyboard_focus = "none"
+
+[[panel]]
+id = "shelf_l"
+entry = "panel_shelf.luau"
+width = 380
+height = 290
+placement = "floating"
+position = "auto"
+open_near_click = true
+layer = "top"
+dismiss_on_outside_click = false
+keyboard_focus = "none"
+
 [[layer]]
 id = "shelf_strip"
 entry = "layer_shelf_strip.luau"
