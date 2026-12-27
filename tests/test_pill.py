@@ -284,6 +284,7 @@ def test_t3_agents():
                     {"nativeThreadRef": {"nativeId": "native-" + thread}, "pendingBackgroundTasks": list(tasks)})))
 
         def item(thread, typ, **payload):
+            payload.setdefault("startedAt", ago(20))
             con.execute(pre + "turn_items VALUES (?,?,?,?,?,'running')", ("i", thread, typ, json.dumps(payload), thread + ":1"))
 
         run("long", "running", 3600)
@@ -351,6 +352,9 @@ def test_t3_agents():
             done = {x["session"].split(":")[0] for x in out[mode]["finished"]}
             assert done == {"busy", "devserver", "failed"}, (mode, done)
             assert next(x for x in out[mode]["live"] if x["session"] == "next")["runId"] == "next:1"
+            since = {x["session"]: round(time.time() - x["waitingSince"]) for x in out[mode]["live"] if "waitingSince" in x}
+            assert since.keys() == {s for s, waits in live.items() if waits}, (mode, since)
+            assert abs(since["subagent"] - 55) < 5 and abs(since["parent"] - 20) < 5, "since its run ended, or since it called the other thread"
             order = [bool(x.get("waiting")) for x in out[mode]["live"]]
             assert order == sorted(order), "working agents come first"
         assert [x["session"] for x in out["--fast"]["live"]] == [x["session"] for x in out["--days=30"]["live"]], "another order looks like a change"

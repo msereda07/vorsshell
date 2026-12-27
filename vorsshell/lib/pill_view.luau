@@ -72,15 +72,15 @@ local function statusText(ctx: { [string]: any }): string
     return if ctx.up == false then "Disconnected" else "Connected"
   elseif ctx.event == "input" then
     return if ctx.count <= 1 then "Needs input" else (tostring(ctx.count) .. " need input")
-  elseif ctx.waiting then
+  elseif ctx.event == "waiting" then
     return if ctx.count <= 1 then "Waiting" else (tostring(ctx.count) .. " waiting")
   end
   return if ctx.count <= 1 then "Working" else (tostring(ctx.count) .. " working")
 end
 
--- When the agent started, or when it asked. 0: not known.
+-- When the agent started, or for one that asks or waits, when that began. 0: not known.
 local function since(item: { [string]: any }, event: string): number
-  return tonumber(if event == "input" then (item.createdAt or item.last or item.start) else item.start) or 0
+  return tonumber(if event == "input" then (item.createdAt or item.last or item.start) elseif event == "waiting" then item.waitingSince else item.start) or 0
 end
 
 -- What is in use, in words. An app that records may also just share the screen.
@@ -801,8 +801,8 @@ local function textView(ctx: { [string]: any }, hovered: boolean): { [string]: a
     return normal
   end
   local fit = S.get("hover_size") == "fit"
-  local what = S.get("hover_dots")
-  if ctx.event == "working" and what ~= "off" and #ctx.items > 0 then
+  local what = if S.DOTS[ctx.event] ~= nil then S.get(S.DOTS[ctx.event]) else "off"
+  if what ~= "off" and #ctx.items > 0 then
     return spreadView(ctx, what, normal.width, fit)
   end
   local more = S.get("hover_" .. ctx.event)

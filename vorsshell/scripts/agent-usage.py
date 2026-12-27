@@ -472,7 +472,8 @@ def t3_rows(con, sql):
 
 
 def t3_background(con):
-    """(native session ids, thread -> open background tasks, run -> does it only wait for other threads)
+    """(native session ids, thread -> open background tasks,
+    run -> for each open call since when it waits for other threads, None for one that does not)
 
     The rules are T3's own, from derivePendingBackgroundWork and deriveBlockedOnThreadWait."""
     native, tasks, blocked = set(), {}, {}
@@ -497,7 +498,7 @@ def t3_background(con):
             tasks.setdefault(thread_id, []).append({"kind": typ})
         if p.get("origin") != "app_owned":
             waits = tool == "t3_thread_wait" or (tool == "delegate_task" and inp.get("mode") == "wait")
-            blocked[run_id] = waits and blocked.get(run_id, True)
+            blocked.setdefault(run_id, []).append(ts(p.get("startedAt")) or 0.0 if waits else None)
     return native, tasks, blocked
 
 
@@ -620,10 +621,12 @@ def scan_t3code_runs(now):
                     **item, "kind": "user_action", "requestId": "background:%s" % action.get("taskId"),
                     "questions": [], "answerable": False, "createdAt": ts(action.get("needsUserActionAt")) or comp_ts or now,
                 })
+            calls = blocked.get(run_id, [None])
+            waiting = background or None not in calls
             live.append({
                 **item, "runId": run_id, "start": req_ts, "last": now,
                 "needsInput": bool(action) or thread_id in waiting_threads,
-                "waiting": background or blocked.get(run_id, False),
+                "waiting": waiting, **({"waitingSince": comp_ts if background else max(calls)} if waiting else {}),
             })
         elif status in ("completed", "failed") and comp_ts is not None:
             if now - comp_ts < 2 * 86400:

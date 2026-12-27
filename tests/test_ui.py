@@ -232,7 +232,9 @@ assert(#S.agent_visuals.colors == 1, "the light shows one part per working agent
 local moving = wave(8)
 fast({ W }); assert(S.agents_live.effectiveCount == 1 and S.agents_live.waiting and wave(1) == "1")
 assert(wave(8) ~= moving, "waiting must look different from working")
+look("custom", { anim_waiting = "pulse", strength_working = 70, speed_waiting = 2 }); assert(wave(8) == "1:0.700:2.000", "its own light, and what is not set is like working: " .. wave(8)); look("custom")
 fast({ agent("w") }); assert(not S.agents_live.waiting and wave(8) == moving, "the same agent works again")
+onIpc("demo-waiting", "2"); assert(S.agents_live.waiting and S.agents_live.effectiveCount == 2 and S.agents_live.displayItems[1].waitingSince and wave(8) ~= moving); onIpc("clear-previews"); assert(not S.agents_live.waiting and wave(8) == moving)
 """),
     "fans": ("service.luau", r"""
 -- What the host does: at most 4 streams, files on disk, and answers that come later.
@@ -305,11 +307,15 @@ look("custom", { seconds_working = 5, text_working = { left = {}, center = { "na
 update(); assert(key("pill-names").props.text == "Claude"); NOW += 6000; width(); assert(key("pill-clock") and not key("pill-names") and not key("pill").props.border)
 noctalia.state.set("agents_live", { count = 2, displayItems = { { session = "y", who = "Claude Code" }, { session = "z", who = "Codex" } } })
 assert(key("pill-names").props.text == "Claude, Codex", "a new agent shows the text again")
--- it starts to wait: said in words in every layout, again for the first seconds
+-- it starts to wait: said in words whatever the text for work is, again for the first seconds
 NOW += 6000; width(); noctalia.state.set("agents_live", { count = 1, waiting = true, displayItems = { { session = "y", who = "Claude Code", waiting = true } } })
 width(); assert(key("pill-status").props.text == "Waiting", "the wait state is not shown")
 noctalia.state.set("agents_live", { count = 1, waiting = true, displayItems = { { session = "y", who = "Claude Code", project = "shop", waiting = true } } }); onHover(true); width(); assert(key("fly-1") and key("under-1"), "waiting agents spread too"); onHover(false); width(); assert(key("pill-clock") and not key("fly-1"), "its 5 s are over")
-look("custom", { anim_working = "none" }); assert(key("pill").props.border, "no light: the pill keeps its own border")
+look("custom", { anim_waiting = "none" }); assert(key("pill").props.border, "no light: the pill keeps its own border")
+-- how long it waits, not how long ago it started; under its dot too
+noctalia.state.set("agents_live", { count = 1, waiting = true, displayItems = { { session = "y", who = "Claude Code", project = "shop", waiting = true, start = NOW / 1000 - 7200, waitingSince = NOW / 1000 - 184 } } })
+look("custom", { text_waiting = { left = { "icons" }, center = { "status" }, right = { "elapsed" } } }); width(); assert(key("pill-status").props.text == "Waiting" and string.match(key("pill-elapsed").props.text, "^3m"), key("pill-elapsed").props.text)
+onHover(true); width(); assert(key("under-1").children[1].props.text == "3m"); put("hover_dots", "project"); width(); assert(key("under-1").children[1].props.text == "shop", "like working agents"); put("hover_dots_waiting", "off"); width(); assert(key("pill-project") and key("pill-elapsed") and not key("fly-1"), "until it has its own"); put("hover_dots_waiting", nil); put("hover_dots", nil); onHover(false); width()
 look("custom"); noctalia.state.set("agents_live", { count = 0 })
 noctalia.state.set("pill_event", { kind = "connection", seq = 1, glyph = "wifi", up = false, message = "Home Wi-Fi 5G", color = "#06B6D4", expiresAtMs = NOW + 1e6 })
 local cw = width()
@@ -503,7 +509,7 @@ local function picked(k) local p = key(k).props; return p.options[p.selectedInde
 wait(9000); local rest = frames(100); assert(key("pill-clock") and rest == 112 and not FRAMES, "starts as the clock")
 key("style-minimal").props.onClick(); assert(FILE.style == "minimal" and not key("style-reset") and S.service_cmd.action == "demo_working", "a style shows its light")
 -- one row per event in every card, and a click on its name shows it for a while
-for _, c in ipairs({ "anim", "text", "hover" }) do for _, e in ipairs({ "idle", "working", "input", "finish", "notification", "connection", "capture" }) do assert(key("show-" .. c .. "_" .. e) or (c == "anim" and e == "idle"), c .. e) end end
+for _, c in ipairs({ "anim", "text", "hover" }) do for _, e in ipairs({ "idle", "working", "waiting", "input", "finish", "notification", "connection", "capture" }) do assert(key("show-" .. c .. "_" .. e) or (c == "anim" and e == "idle"), c .. e) end end
 key("show-anim_connection").props.onClick(); assert(S.service_cmd.action == "test_connection"); frames(900); assert(key("pill-icon") and key("row-anim_connection").props.fill == "primary/0.10"); wait(9000); assert(key("pill-clock") and S.service_cmd.action == "clear_previews" and not FRAMES, "and then the clock again")
 -- the preview is over a moment before the next tick ends it: Noctalia disables a panel that fails five times
 key("show-anim_connection").props.onClick(); frames(900); NOW += 9000; noctalia.state.set("agents_live", LIVE); assert(key("pill-clock") and S.service_cmd.action == "test_connection"); frames(100); wait(2000); assert(S.service_cmd.action == "clear_previews")
@@ -549,6 +555,10 @@ key("set-hover_size").props.onChange(1); assert(FILE.hover_size == "expand" and 
 key("set-hover_size").props.onChange(0); assert(FILE.hover_size == "fit"); frames(900); assert(key("island").props.width == rest and not key("pill-clock"), "inside"); key("set-hover_size").props.onChange(2); assert(S.service_cmd.action == "test_notification"); wait(8000)
 -- the dots of working agents are choices like the others
 assert(picked("layout-hover_working") == "Dots with times" and not key("open-hover_working")); pick("layout-hover_working", "Dots, project and time"); frames(900); assert(FILE.hover_dots == "project_time" and key("from-1")); pick("layout-hover_working", "Agent usage"); frames(900); assert(FILE.hover_dots == "off" and key("pill-limit") and key("open-hover_working")); pick("layout-hover_working", "Dots with times"); assert(FILE.hover_dots == "time"); wait(9000)
+-- an agent that waits has its own text, light and hover
+pick("layout-text_waiting", "Status and wait time"); assert(mine().text_waiting.right[1] == "elapsed" and S.service_cmd.action == "demo_working" and S.service_cmd.args.waiting); frames(900); assert(key("pill-status").props.text == "Waiting" and key("pill-elapsed"))
+key("open-text_waiting").props.onClick(); assert(text("Wait time") and not text("Time spent")); key("open-text_waiting").props.onClick(); key("open-anim_waiting").props.onClick(); assert(key("set-speed_waiting") and not key("set-color_mode")); key("open-anim_waiting").props.onClick()
+pick("layout-hover_waiting", "Who and how long"); assert(FILE.hover_dots_waiting == "off" and FILE.hover_dots == "time"); pick("layout-hover_waiting", "Dots with agents"); assert(FILE.hover_dots_waiting == "name"); wait(9000)
 key("open-anim_capture").props.onClick(); assert(S.service_cmd.action == "test_capture" and text("Camera, Microphone")); key("set-color_screen").props.onClick(); assert(mine().color_screen == "#112233" and S.service_cmd.args.kind == "screen"); frames(900); assert(text("Recording") and key("mark-screen-")); key("open-anim_capture").props.onClick(); wait(20000); assert(S.service_cmd.action == "clear_previews" and not key("marks-right"))
 -- the marks: a row for each, shown next to the clock while it is changed, as a button under the pointer
 key("set-side_mic").props.onChange(0); assert(mine().side_mic == "left" and S.service_cmd.args.kind == "mic" and S.service_cmd.args.quiet); frames(900); assert(key("marks-left") and key("mark-mic") and key("pill-clock") and key("row-mark_mic").props.fill == "primary/0.10")
@@ -560,10 +570,10 @@ goTab("settings:agents"); assert(key("hub-scroll-settings-agents")); key("set-co
 key("settings-pages").props.onChange(0); assert(S.service_cmd.action == "clear_previews"); wait(2000); assert(not text("Update packages"))
 for _, st in ipairs({ "google_old", "minimal", "custom", "google" }) do
   key("style-" .. st).props.onClick()
-  for _, c in ipairs({ "text", "hover" }) do for _, e in ipairs({ "idle", "working", "input", "finish", "notification", "connection", "capture" }) do local l = key("layout-" .. c .. "_" .. e); assert(not l or picked("layout-" .. c .. "_" .. e) ~= "Your own", st .. " " .. e) end end
+  for _, c in ipairs({ "text", "hover" }) do for _, e in ipairs({ "idle", "working", "waiting", "input", "finish", "notification", "connection", "capture" }) do local l = key("layout-" .. c .. "_" .. e); assert(not l or picked("layout-" .. c .. "_" .. e) ~= "Your own", st .. " " .. e) end end
 end
 key("style-apple").props.onClick(); key("style-reset").props.onClick(); assert(picked("layout-text_working") == "Clock on the right" and not key("style-reset"))
-for _, e in ipairs({ "text_idle", "text_working", "text_input", "text_finish", "text_notification", "text_connection", "text_capture", "hover_capture", "hover_idle", "hover_input", "hover_finish", "hover_connection" }) do key("open-" .. e).props.onClick(); assert(key("lanes"), e) end
+for _, e in ipairs({ "text_idle", "text_working", "text_waiting", "text_input", "text_finish", "text_notification", "text_connection", "text_capture", "hover_capture", "hover_idle", "hover_input", "hover_finish", "hover_connection" }) do key("open-" .. e).props.onClick(); assert(key("lanes"), e) end
 for i = 1, 3 do key("settings-pages").props.onChange(i); assert(find(function(n) return n.kind == "toggle" end), "page " .. i) end
 goTab("settings:gaming"); assert(key("set-gaming_dnd"))
 goTab("pill"); assert(key("settings-pages"))

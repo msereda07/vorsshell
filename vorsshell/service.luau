@@ -43,6 +43,7 @@ local eventSeq = noctalia.nowMs() -- not 0: the shared state remembers the last 
 
 local demoWorkingCount: number? = nil
 local demoWorkingFamilies: { string }? = nil
+local demoWaiting = false -- the preview agents only wait
 local demoInputItem: { [string]: any }? = nil
 local previewAnimWork: string? = nil
 local previewColorMode: string? = nil
@@ -248,8 +249,7 @@ local function writeWaveState()
   local cfg = readCfg()
   local effectiveCount = if demoWorkingCount ~= nil then demoWorkingCount else (liveData.count or 0)
   local effectiveInput = if demoInputItem ~= nil then 1 else (inputData.count or 0)
-  -- Waiting agents get a light that stands still, unless the user turned the light off.
-  local waiting = liveData.waiting and S.get("anim_working") ~= "none"
+  local active = if liveData.waiting then "waiting" else "working"
 
   -- One pulse, for whatever message is shown. After it ended, 0 seconds lets the light fade out in
   -- the color it had.
@@ -275,10 +275,10 @@ local function writeWaveState()
     effectiveInput,
     pulseSeq,
     pulse.seconds,
-    S.get("strength_working") / 100,
-    S.get("speed_working"),
+    S.get("strength_" .. active) / 100,
+    S.get("speed_" .. active),
     if noctalia.isDarkMode() then 1 else 0,
-    layerToken("working", previewAnimWork or (if waiting then "static_outline" else nil)),
+    layerToken(active, previewAnimWork),
     layerToken("input"),
     layerToken(pulse.event),
     common.COLOR_MODE_INDEX[effColorMode],
@@ -830,6 +830,8 @@ local function publishLiveAndInput(cfg: { [string]: any })
         project = agent.project,
         title = agent.title,
         start = noctalia.nowMs() / 1000 - 60 * i,
+        waiting = demoWaiting,
+        waitingSince = noctalia.nowMs() / 1000 - 40 * i,
         color = familyHex(cfg, agent.family, agent.who),
       })
     end
@@ -842,7 +844,7 @@ local function publishLiveAndInput(cfg: { [string]: any })
   liveData.effectiveCount = effCount
   liveData.demo = demoWorkingCount ~= nil
   -- Working agents come first in the list.
-  liveData.waiting = not liveData.demo and effCount > 0 and displayItems[1].waiting == true
+  liveData.waiting = effCount > 0 and displayItems[1].waiting == true
   liveData.displayItems = displayItems
   noctalia.state.set("agents_live", liveData)
 
@@ -2396,6 +2398,7 @@ end
 
 local TRY_ACTIONS = {
   working = { "demo_working", { count = 3 } },
+  waiting = { "demo_working", { count = 1, waiting = true } },
   input = { "demo_input", { active = true } },
   finish = { "test_done", { now = true } },
   notification = { "test_notification", { now = true } },
@@ -2424,6 +2427,7 @@ handleCommand = function(action: string, args: { [string]: any })
       now = args.now,
     })
   elseif action == "demo_working" then
+    demoWaiting = args.waiting == true
     local fams = args.families
     if type(fams) == "table" and #fams > 0 then
       demoWorkingFamilies = fams
@@ -2522,7 +2526,7 @@ handleCommand = function(action: string, args: { [string]: any })
       local demo = TRY_ACTIONS[args.event]
       if demo ~= nil then
         handleCommand(demo[1], demo[2])
-        if args.event == "working" or args.event == "input" or args.event == "capture" then
+        if args.event == "working" or args.event == "waiting" or args.event == "input" or args.event == "capture" then
           noctalia.runAsync({ "sleep", "8" }, function()
             handleCommand("clear_previews", {})
           end, 10000)
@@ -2818,6 +2822,8 @@ function onIpc(event, payload)
     else
       handleCommand("demo_working", { families = splitCsv(p) })
     end
+  elseif event == "demo-waiting" then
+    handleCommand("demo_working", { count = tonumber(payload) or 0, waiting = true })
   elseif event == "demo-input" then
     local p = noctalia.string.trim(tostring(payload or ""))
     if p == "" or p == "0" or p == "off" or p == "false" then

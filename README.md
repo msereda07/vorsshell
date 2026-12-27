@@ -214,6 +214,7 @@ For key bindings and scripts, every command starts with `noctalia msg plugin mse
 |---|---|
 | `demo-working 3` | Three agents at work. `0` ends it |
 | `demo-working claude,codex` | The agents you name |
+| `demo-waiting 1` | An agent that waits for its subagents or background work. `0` ends it |
 | `demo-input on` | An agent that asks. `off` ends it |
 | `test-done "My project"` | An agent that is done |
 | `test-notification` | A message |

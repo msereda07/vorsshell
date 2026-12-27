@@ -146,9 +146,15 @@ local function trackSessions(event: string, items: { any })
   knownSessions[event] = current
 end
 
+-- Running and waiting agents are in one list, so they share its time.
 local function textVisible(event: string, now: number): boolean
   local sec = S.get("seconds_" .. event)
-  return sec == 0 or now - shownSince[event] < sec * 1000
+  return sec == 0 or now - shownSince[if event == "waiting" then "working" else event] < sec * 1000
+end
+
+-- Agents that wait count only when no agent works.
+local function activeEvent(): string
+  return if liveState.waiting then "waiting" else "working"
 end
 
 -- What the text is about right now; see lib/pill_view.luau for the fields.
@@ -175,13 +181,9 @@ local function currentText(now: number): { [string]: any }
   if inCount > 0 and (hovered or textVisible("input", now)) then
     return { event = "input", glyph = "help-circle", color = S.get("color_input"), items = displayInputItems(), count = inCount }
   end
-  if count > 0 and (hovered or textVisible("working", now)) then
-    return {
-      event = "working", glyph = "sparkles", color = visualsState.lightColor or "primary", items = displayLiveItems(), count = count,
-      waiting = liveState.waiting,
-      -- Most layouts have no status text, and without it waiting looks like working.
-      layout = if liveState.waiting then { left = { "icons" }, center = { "status" }, right = { "clock" } } else nil,
-    }
+  local active = activeEvent()
+  if count > 0 and (hovered or textVisible(active, now)) then
+    return { event = active, glyph = S.EVENT[active].glyph, color = visualsState.lightColor or "primary", items = displayLiveItems(), count = count }
   end
   local idle = pillView.idleContext()
   idle.lyric = lyricsLine()
@@ -194,7 +196,7 @@ local function lightOn(now: number): boolean
     return S.get("anim_" .. event) ~= "none"
   end
   local event = visibleEvent(now)
-  return (activeCount() > 0 and on("working"))
+  return (activeCount() > 0 and on(activeEvent()))
     or (needsInputCount() > 0 and on("input"))
     or (isFinishVisible(now) and on("finish"))
     or (event ~= nil and on(event.kind))
@@ -287,7 +289,7 @@ end
 -- How many items are parked, as a part of the pill's text, when the shelf lives in the pill.
 local function shelfPart(event: string): { [string]: any }?
   local prefs, items = shelfPrefs(), noctalia.state.get("shelf_items")
-  local brief = event ~= "idle" and event ~= "working" and event ~= "input"
+  local brief = event ~= "idle" and event ~= "working" and event ~= "waiting" and event ~= "input"
   if brief or type(items) ~= "table" or #items == 0 or prefs.showBadge == false or prefs.openOn == "off" or not common.shelfInPill(prefs) then
     return nil
   end
@@ -358,7 +360,7 @@ local function renderPill()
     barWidget.render(ui.column({ align = "center", justify = "center", gap = 3, paddingV = 6 }, {
       ui.glyph({ name = if used ~= nil then used.glyph elseif idle then "clock" else ctx.glyph, size = 15, color = if used ~= nil then used.color else col }),
       ui.label({
-        text = if ctx.event == "input" then ("?" .. tostring(inCount)) elseif ctx.event == "working" then tostring(count) else noctalia.formatTime("{:%H:%M}"),
+        text = if ctx.event == "input" then ("?" .. tostring(inCount)) elseif ctx.event == "working" or ctx.event == "waiting" then tostring(count) else noctalia.formatTime("{:%H:%M}"),
         fontSize = 11,
         fontWeight = "semibold",
         color = col,
