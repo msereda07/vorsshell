@@ -1,4 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#0284c7"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">V</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="VorsShell">
+  <defs><path id="pill" d="M5 32A18.5 18.5 0 0 1 23.5 13.5H40.5A18.5 18.5 0 0 1 40.5 50.5H23.5A18.5 18.5 0 0 1 5 32Z"/></defs>
+  <use href="#pill" fill="#12141D"/>
+  <g fill="none" stroke-width="5.5" stroke-linecap="round"><use href="#pill" stroke="#06B6D4" stroke-dasharray="22.35 127.89" stroke-dashoffset="-0.85"/><use href="#pill" stroke="#4285F4" stroke-dasharray="22.35 127.89" stroke-dashoffset="-30.90"/><use href="#pill" stroke="#A855F7" stroke-dasharray="22.35 127.89" stroke-dashoffset="-60.95"/><use href="#pill" stroke="#D97757" stroke-dasharray="22.35 127.89" stroke-dashoffset="-90.99"/><use href="#pill" stroke="#10A37F" stroke-dasharray="22.35 127.89" stroke-dashoffset="-121.04"/></g>
+  <path d="M22.5 25L32 40.5L41.5 25" fill="none" stroke="#F4F6FB" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

@@ -6,6 +6,7 @@
   pill-tool stop <app>                      end the screen recording (no app: ""), or this app's screen share
   pill-tool answer <thread> <request> <txt> answer a pending T3 Code question
   pill-tool focus <src> <project>           focus the window an agent runs in (Umbriel)
+  pill-tool phone <json>                    a button of the phone's player, for TwinDesk's "Audio sync" plugin
 """
 import ctypes
 import glob
@@ -15,6 +16,7 @@ import os
 import re
 import selectors
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -509,6 +511,21 @@ def focus(src, project):
     return None if r.returncode == 0 else "Could not focus the window."
 
 
+# ---------- phone ----------
+def phone(text, path=None):
+    """Returns once the plugin has done it. Silent when the plugin is not there: most people have none."""
+    path = path or os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "twindesk-audio-sync.sock")
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(5)
+            s.connect(path)
+            s.sendall(text.encode())
+            s.shutdown(socket.SHUT_WR)
+            s.recv(1)
+    except OSError:
+        pass
+
+
 def main(argv):
     if argv[:1] == ["events"]:
         return events()
@@ -518,6 +535,8 @@ def main(argv):
         err = answer(*argv[1:])
     elif argv[:1] == ["focus"] and len(argv) == 3:
         err = focus(*argv[1:])
+    elif argv[:1] == ["phone"] and len(argv) == 2:
+        err = phone(argv[1])
     else:
         sys.exit(__doc__)
     if err:

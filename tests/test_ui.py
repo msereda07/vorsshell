@@ -26,7 +26,7 @@ local function check(node, path)
   end
 end
 ui = setmetatable({}, { __index = function(_, kind)
-  return function(props, children) return { kind = kind, props = props or {}, children = children } end
+  return function(props, children) return { kind = kind, type = kind, props = props or {}, children = children or {} } end
 end })
 local function host(tree) check(tree, ""); trees[1] = tree end
 panel = { render = host, close = function() end, setWantsSecondTicks = function() end, setNeedsFrameTick = function(v) FRAMES = v end }
@@ -51,7 +51,10 @@ noctalia = {
     return nil
   end,
   nowMs = function() return NOW end,
-  runAsync = function(a, cb) local c = if type(a) == "table" then table.concat(a, " ") else a; table.insert(RUNS, c); table.insert(CALLS, { cmd = c, cb = cb }); return true end,
+  runAsync = function(a, cb)
+    local w = if type(a) == "table" then a else { a }; local c = {}; for i, x in ipairs(w) do c[i] = tostring(x) end
+    c = table.concat(c, " "); table.insert(RUNS, c); table.insert(CALLS, { cmd = c, cb = cb, last = w[#w] }); return true
+  end,
   runStream = function(c, cb) table.insert(RUNS, c); table.insert(STREAMED, { cmd = c, cb = cb }); return true end,
   togglePanel = function(id) table.insert(RUNS, "toggle " .. id) end,
   togglePanelWithContext = function(id, c) table.insert(RUNS, "toggle " .. id .. " " .. c) end,
@@ -113,6 +116,20 @@ local s = FILE; local c = s.styles.custom
 assert(s.style == "custom" and s.usage_poll_minutes == 4 and s.idle_width == 108 and s.open_as == "pill" and s.snippets_list == nil and s.gone == nil)
 assert(c.anim_finish == "ocean_wave" and c.color_notification == "#074381" and c.seconds_finish == 5 and c.strength_working == 105 and c.strength_connection == 105)
 assert(table.concat(c.text_working.center, ",") == "dots,count,clock" and c.anim_working == nil)
+"""),
+    "island in the card": ("island.luau", r"""
+local function rest() for _ = 1, 60 do NOW += 50; update() end end
+rest(); assert(S.pill_width_now == key("pill").props.width and S.pill_mirror == nil); onHover(true); assert(S.player_main.on); onHover(false); assert(not S.player_main.on)
+-- open, the card gets a copy without functions, omits the wave stream while idle, and skips duplicate writes
+noctalia.state.set("wave_socket", "/tmp/wave.sock")
+local mirrorSets = 0; noctalia.state.watch("pill_mirror", function() mirrorSets += 1 end)
+noctalia.state.set("player_open", "DP-1"); rest()
+local function plain(n) for _, v in pairs(n.props) do assert(type(v) ~= "function") end; assert(n.kind ~= "pixelStream", "idle mirror must omit wave stream"); for _, c in ipairs(n.children) do plain(c) end end; plain(S.pill_mirror.tree)
+local before = mirrorSets; NOW += 1000; update(); assert(mirrorSets == before, "unchanged idle tick must not republish pill_mirror")
+noctalia.state.set("pill_mirror_act", { output = "DP-1", act = "over", args = { true } }); rest(); assert(not key("pill-clock"), "hover text"); noctalia.state.set("pill_mirror_act", { output = "HDMI-1", act = "over", args = { false } }); rest(); assert(not key("pill-clock"), "another monitor")
+RUNS = {}; noctalia.state.set("pill_mirror_act", { output = "DP-1", act = "click", args = {} }); assert(#RUNS > 0, "a click"); noctalia.state.set("player_open", nil); rest(); assert(key("pill-clock"))
+-- what is in use keeps the pill
+noctalia.state.set("pill_capture", { { kind = "mic", app = "Firefox", start = NOW / 1000 } }); onHover(true); rest(); assert(not S.player_main.on)
 """),
     "service": ("service.luau", r"""
 assert(ran("pill-tool\" events") or ran("pill-tool events"), "event stream not started")
@@ -232,7 +249,9 @@ assert(#S.agent_visuals.colors == 1, "the light shows one part per working agent
 local moving = wave(8)
 fast({ W }); assert(S.agents_live.effectiveCount == 1 and S.agents_live.waiting and wave(1) == "1")
 assert(wave(8) ~= moving, "waiting must look different from working")
+look("custom", { anim_waiting = "pulse", strength_working = 70, speed_waiting = 2 }); assert(wave(8) == "1:0.700:2.000", "its own light, and what is not set is like working: " .. wave(8)); look("custom")
 fast({ agent("w") }); assert(not S.agents_live.waiting and wave(8) == moving, "the same agent works again")
+onIpc("demo-waiting", "2"); assert(S.agents_live.waiting and S.agents_live.effectiveCount == 2 and S.agents_live.displayItems[1].waitingSince and wave(8) ~= moving); onIpc("clear-previews"); assert(not S.agents_live.waiting and wave(8) == moving)
 """),
     "fans": ("service.luau", r"""
 -- What the host does: at most 4 streams, files on disk, and answers that come later.
@@ -305,11 +324,15 @@ look("custom", { seconds_working = 5, text_working = { left = {}, center = { "na
 update(); assert(key("pill-names").props.text == "Claude"); NOW += 6000; width(); assert(key("pill-clock") and not key("pill-names") and not key("pill").props.border)
 noctalia.state.set("agents_live", { count = 2, displayItems = { { session = "y", who = "Claude Code" }, { session = "z", who = "Codex" } } })
 assert(key("pill-names").props.text == "Claude, Codex", "a new agent shows the text again")
--- it starts to wait: said in words in every layout, again for the first seconds
+-- it starts to wait: said in words whatever the text for work is, again for the first seconds
 NOW += 6000; width(); noctalia.state.set("agents_live", { count = 1, waiting = true, displayItems = { { session = "y", who = "Claude Code", waiting = true } } })
 width(); assert(key("pill-status").props.text == "Waiting", "the wait state is not shown")
 noctalia.state.set("agents_live", { count = 1, waiting = true, displayItems = { { session = "y", who = "Claude Code", project = "shop", waiting = true } } }); onHover(true); width(); assert(key("fly-1") and key("under-1"), "waiting agents spread too"); onHover(false); width(); assert(key("pill-clock") and not key("fly-1"), "its 5 s are over")
-look("custom", { anim_working = "none" }); assert(key("pill").props.border, "no light: the pill keeps its own border")
+look("custom", { anim_waiting = "none" }); assert(key("pill").props.border, "no light: the pill keeps its own border")
+-- how long it waits, not how long ago it started; under its dot too
+noctalia.state.set("agents_live", { count = 1, waiting = true, displayItems = { { session = "y", who = "Claude Code", project = "shop", waiting = true, start = NOW / 1000 - 7200, waitingSince = NOW / 1000 - 184 } } })
+look("custom", { text_waiting = { left = { "icons" }, center = { "status" }, right = { "elapsed" } } }); width(); assert(key("pill-status").props.text == "Waiting" and string.match(key("pill-elapsed").props.text, "^3m"), key("pill-elapsed").props.text)
+onHover(true); width(); assert(key("under-1").children[1].props.text == "3m"); put("hover_dots", "project"); width(); assert(key("under-1").children[1].props.text == "shop", "like working agents"); put("hover_dots_waiting", "off"); width(); assert(key("pill-project") and key("pill-elapsed") and not key("fly-1"), "until it has its own"); put("hover_dots_waiting", nil); put("hover_dots", nil); onHover(false); width()
 look("custom"); noctalia.state.set("agents_live", { count = 0 })
 noctalia.state.set("pill_event", { kind = "connection", seq = 1, glyph = "wifi", up = false, message = "Home Wi-Fi 5G", color = "#06B6D4", expiresAtMs = NOW + 1e6 })
 local cw = width()
@@ -418,6 +441,27 @@ end
 put("hover_size", "fit"); onHover(true); width(); onHover(false); put("hover_size", "expand"); width(); VERTICAL = true; update(); assert(find(function(n) return n.props.name == "player-record-filled" end)); VERTICAL = false
 put("hover", false); update(); assert(TOOLTIP); onHover(true); width(); assert(mark("screen-").name == "player-stop-filled", "also without the hover text"); onHover(false); put("hover", true); noctalia.state.set("pill_capture", { MEET }); onHover(true); width(); assert(S.capture_card); noctalia.state.set("pill_event", { kind = "notification", seq = 31, glyph = "bell", message = "Hi", color = "#06B6D4", expiresAtMs = NOW + 1e6 }); width(); assert(not S.capture_card, "a message opens there"); noctalia.state.set("pill_event", nil); onHover(false); width()
 noctalia.state.set("pill_capture", {}); NOW += 16; update(); NOW += 60; update(); assert(key("marks-right") and key("marks-right").props.opacity < 1, "fades"); assert(width() == empty and not key("marks-right"))
+-- a click opens the tab of the part it hits; the pill does not hear of the pointer on a part, and a click there is still its own
+do
+  local CC; local real = noctalia.togglePanelWithContext; noctalia.togglePanelWithContext = function(id, tab) assert(id == "control-center"); CC = tab end
+  local function click(id) onHover(false); local p = key("part-" .. id); assert(p and p.props.onHover and not p.props.onClick, id); p.props.onHover("true"); CC = nil; RUNS = {}; onClick(); p.props.onHover("false") end
+  STATS.net = { rxBytesPerSec = 1e6, txBytesPerSec = 1e3 }
+  -- the host gives the pointer to the topmost lane there, whatever that has under it
+  local function lanesApart(l, r) l, r = key("lane-" .. l) or key("lane-" .. l .. "-b"), key("lane-" .. r) or key("lane-" .. r .. "-b"); return l.props.translateX + l.props.width <= r.props.translateX end
+  for _, c in ipairs({ { "longdate" }, {} }) do look("custom", { hover_idle = { left = { "limit" }, center = c, right = { "cpu" } } }); onHover(true); width(); assert(lanesApart("left", "right"), "the lanes cover each other"); local mid, right = key("lane-center") or key("lane-center-b"), key("lane-right") or key("lane-right-b"); assert(#c == 0 or (mid.props.translateY > right.props.translateY and right.props.translateX > key("pill").props.width / 2), "the center is not free"); onHover(false); width() end
+  look("custom", { hover_idle = { left = { "limit" }, center = { "longdate" }, right = { "cpu", "agenda", "down", "music" } } }); put("max_width", 520); width()
+  click("clock"); assert(CC == "calendar"); onHover(true); width()
+  local seq = S.hub_requested_tab and S.hub_requested_tab.seq or 0
+  click("cpu"); assert(S.hub_requested_tab.tab == "system" and S.hub_requested_tab.seq > seq and ran("toggle msereda07/vorsshell:hub") and not CC); click("limit"); assert(S.hub_requested_tab.tab == "agents")
+  click("longdate"); assert(CC == "calendar"); click("agenda"); assert(CC == "calendar" and #key("part-agenda").children == 2, "icon and text are one part"); click("down"); assert(CC == "network"); click("music"); assert(CC == "media")
+  -- it holds the hover text, and when it goes the next click is the pill's own again
+  key("part-agenda").props.onHover("true"); width(); assert(key("part-agenda"), "still on the pill"); key("part-agenda").props.onHover("false"); width(); assert(key("part-clock") and not key("part-agenda"))
+  seq = S.hub_requested_tab.seq; CC = nil; RUNS = {}; onClick(); assert(ran("toggle msereda07/vorsshell:hub") and not CC and S.hub_requested_tab.seq == seq, "next to the parts")
+  -- the clock next to working agents, the agents themselves, and a connection
+  noctalia.state.set("agents_live", LIVE); width(); click("clock"); assert(CC == "calendar"); assert(key("part-count") and not key("part-count").props.onHover); CC = nil; onClick(); assert(not CC and S.hub_requested_tab.tab == "agents"); noctalia.state.set("agents_live", { count = 0 })
+  for kind, tab in pairs({ bluetooth = "bluetooth", wifi = "network" }) do noctalia.state.set("pill_event", { kind = "connection", id = kind .. "/x", seq = if kind == "wifi" then 40 else 41, glyph = "wifi", up = true, message = "x", color = "#06B6D4", expiresAtMs = NOW + 1e6 }); width(); CC = nil; onClick(); assert(CC == tab, kind) end
+  noctalia.state.set("pill_event", nil); noctalia.togglePanelWithContext = real; put("max_width", 360); look("custom"); width()
+end
 -- the service ends a message; the pill does not show the clock before the next one
 noctalia.state.set("pill_event", { kind = "notification", seq = 40, glyph = "bell", message = "Hi", color = "#06B6D4", expiresAtMs = NOW + 1000 }); NOW += 1500; update(); assert(key("pill-message")); NOW += 2000; width(); assert(key("pill-clock"), "but it does not stay forever"); noctalia.state.set("pill_event", nil); width()
 VERTICAL = true; update(); VERTICAL = false
@@ -482,7 +526,7 @@ local function picked(k) local p = key(k).props; return p.options[p.selectedInde
 wait(9000); local rest = frames(100); assert(key("pill-clock") and rest == 112 and not FRAMES, "starts as the clock")
 key("style-minimal").props.onClick(); assert(FILE.style == "minimal" and not key("style-reset") and S.service_cmd.action == "demo_working", "a style shows its light")
 -- one row per event in every card, and a click on its name shows it for a while
-for _, c in ipairs({ "anim", "text", "hover" }) do for _, e in ipairs({ "idle", "working", "input", "finish", "notification", "connection", "capture" }) do assert(key("show-" .. c .. "_" .. e) or (c == "anim" and e == "idle"), c .. e) end end
+for _, c in ipairs({ "anim", "text", "hover" }) do for _, e in ipairs({ "idle", "working", "waiting", "input", "finish", "notification", "connection", "capture" }) do assert(key("show-" .. c .. "_" .. e) or (c == "anim" and e == "idle"), c .. e) end end
 key("show-anim_connection").props.onClick(); assert(S.service_cmd.action == "test_connection"); frames(900); assert(key("pill-icon") and key("row-anim_connection").props.fill == "primary/0.10"); wait(9000); assert(key("pill-clock") and S.service_cmd.action == "clear_previews" and not FRAMES, "and then the clock again")
 -- the preview is over a moment before the next tick ends it: Noctalia disables a panel that fails five times
 key("show-anim_connection").props.onClick(); frames(900); NOW += 9000; noctalia.state.set("agents_live", LIVE); assert(key("pill-clock") and S.service_cmd.action == "test_connection"); frames(100); wait(2000); assert(S.service_cmd.action == "clear_previews")
@@ -518,7 +562,9 @@ pick("layout-hover_idle", "Network"); frames(900); assert(key("pill-down").child
 pick("layout-hover_idle", "Last agent"); frames(900); assert(text("api · 10m ago")); pick("layout-hover_idle", "Music"); frames(900); assert(text("Nothing playing"))
 noctalia.mediaPlayer = function() return { title = "Song", artists = { "Band" }, status = "Playing" } end; update(); assert(text("Band – Song"))
 noctalia.calendarEvents = function() return { { title = "Late", startMs = NOW + 9e6, endMs = NOW + 9.9e6 }, { title = "Trip", allDay = true, startMs = NOW, endMs = NOW + 9e7 }, { title = "Standup", startMs = NOW + 3e6, endMs = NOW + 4e6 }, { title = "Gone", startMs = NOW - 9e6, endMs = NOW - 8e6 } } end
-pick("layout-hover_idle", "Next event"); frames(900); assert(text("Standup") and not text("Gone"), "the next one")
+pick("layout-hover_idle", "Next event"); frames(900); assert(text("Standup · 50m") and not text("Gone"), "the next one, and how soon")
+do local all = noctalia.calendarEvents; noctalia.calendarEvents = function() return { { title = "Today", allDay = true, startMs = NOW - 1e7, endMs = NOW + 7e7 }, { title = "Far", startMs = NOW + 11 * 864e5, endMs = NOW + 12 * 864e5 }, { title = "Holiday", allDay = true, startMs = NOW + 8.4 * 864e5, endMs = NOW + 9.4 * 864e5 } } end
+update(); frames(900); assert(text("Holiday · 8d"), "all-day and more than a week away"); noctalia.calendarEvents = all; update(); frames(900) end
 for _, l in ipairs(options("layout-hover_idle")) do if l ~= "Your own" then pick("layout-hover_idle", l); frames(700) end end; wait(8000)
 key("open-hover_idle").props.onClick(); key("add-left").props.onClick(); key("pick-gpu").props.onClick(); assert(key("pill-gpu").children[2].props.text == "44°"); key("open-hover_idle").props.onClick(); onOpen(""); assert(GPU == true, "asks for the GPU only when it is shown")
 assert(text("The whole message") and not key("layout-hover_notification")); key("show-hover_notification").props.onClick(); frames(900); assert(key("island").props.height == 124, "full is the default"); wait(8000)
@@ -526,6 +572,10 @@ key("set-hover_size").props.onChange(1); assert(FILE.hover_size == "expand" and 
 key("set-hover_size").props.onChange(0); assert(FILE.hover_size == "fit"); frames(900); assert(key("island").props.width == rest and not key("pill-clock"), "inside"); key("set-hover_size").props.onChange(2); assert(S.service_cmd.action == "test_notification"); wait(8000)
 -- the dots of working agents are choices like the others
 assert(picked("layout-hover_working") == "Dots with times" and not key("open-hover_working")); pick("layout-hover_working", "Dots, project and time"); frames(900); assert(FILE.hover_dots == "project_time" and key("from-1")); pick("layout-hover_working", "Agent usage"); frames(900); assert(FILE.hover_dots == "off" and key("pill-limit") and key("open-hover_working")); pick("layout-hover_working", "Dots with times"); assert(FILE.hover_dots == "time"); wait(9000)
+-- an agent that waits has its own text, light and hover
+pick("layout-text_waiting", "Status and wait time"); assert(mine().text_waiting.right[1] == "elapsed" and S.service_cmd.action == "demo_working" and S.service_cmd.args.waiting); frames(900); assert(key("pill-status").props.text == "Waiting" and key("pill-elapsed"))
+key("open-text_waiting").props.onClick(); assert(text("Wait time") and not text("Time spent")); key("open-text_waiting").props.onClick(); key("open-anim_waiting").props.onClick(); assert(key("set-speed_waiting") and not key("set-color_mode")); key("open-anim_waiting").props.onClick()
+pick("layout-hover_waiting", "Who and how long"); assert(FILE.hover_dots_waiting == "off" and FILE.hover_dots == "time"); pick("layout-hover_waiting", "Dots with agents"); assert(FILE.hover_dots_waiting == "name"); wait(9000)
 key("open-anim_capture").props.onClick(); assert(S.service_cmd.action == "test_capture" and text("Camera, Microphone")); key("set-color_screen").props.onClick(); assert(mine().color_screen == "#112233" and S.service_cmd.args.kind == "screen"); frames(900); assert(text("Recording") and key("mark-screen-")); key("open-anim_capture").props.onClick(); wait(20000); assert(S.service_cmd.action == "clear_previews" and not key("marks-right"))
 -- the marks: a row for each, shown next to the clock while it is changed, as a button under the pointer
 key("set-side_mic").props.onChange(0); assert(mine().side_mic == "left" and S.service_cmd.args.kind == "mic" and S.service_cmd.args.quiet); frames(900); assert(key("marks-left") and key("mark-mic") and key("pill-clock") and key("row-mark_mic").props.fill == "primary/0.10")
@@ -537,10 +587,10 @@ goTab("settings:agents"); assert(key("hub-scroll-settings-agents")); key("set-co
 key("settings-pages").props.onChange(0); assert(S.service_cmd.action == "clear_previews"); wait(2000); assert(not text("Update packages"))
 for _, st in ipairs({ "google_old", "minimal", "custom", "google" }) do
   key("style-" .. st).props.onClick()
-  for _, c in ipairs({ "text", "hover" }) do for _, e in ipairs({ "idle", "working", "input", "finish", "notification", "connection", "capture" }) do local l = key("layout-" .. c .. "_" .. e); assert(not l or picked("layout-" .. c .. "_" .. e) ~= "Your own", st .. " " .. e) end end
+  for _, c in ipairs({ "text", "hover" }) do for _, e in ipairs({ "idle", "working", "waiting", "input", "finish", "notification", "connection", "capture" }) do local l = key("layout-" .. c .. "_" .. e); assert(not l or picked("layout-" .. c .. "_" .. e) ~= "Your own", st .. " " .. e) end end
 end
 key("style-apple").props.onClick(); key("style-reset").props.onClick(); assert(picked("layout-text_working") == "Clock on the right" and not key("style-reset"))
-for _, e in ipairs({ "text_idle", "text_working", "text_input", "text_finish", "text_notification", "text_connection", "text_capture", "hover_capture", "hover_idle", "hover_input", "hover_finish", "hover_connection" }) do key("open-" .. e).props.onClick(); assert(key("lanes"), e) end
+for _, e in ipairs({ "text_idle", "text_working", "text_waiting", "text_input", "text_finish", "text_notification", "text_connection", "text_capture", "hover_capture", "hover_idle", "hover_input", "hover_finish", "hover_connection" }) do key("open-" .. e).props.onClick(); assert(key("lanes"), e) end
 for i = 1, 3 do key("settings-pages").props.onChange(i); assert(find(function(n) return n.kind == "toggle" end), "page " .. i) end
 goTab("settings:gaming"); assert(key("set-gaming_dnd"))
 goTab("pill"); assert(key("settings-pages"))
@@ -771,6 +821,114 @@ OUT.apply = { ok = false, kind = "noimage", error = "Not here" }; click("dk-form
 click("dk-form-cancel"); click("dk-head-w1"); if not key("dk-logs-w1") then click("dk-head-w1") end; click("dk-logs-w1"); click("dk-shell-w1"); assert(ran("term docker logs") and ran("term docker exec -it w1 sh"))
 OUT.list = { ok = true, containers = {} }; click("dk-refresh"); assert(text("No containers"))
 """),
+    "player": ("service.luau", r"""
+local NOWPLAYING, SHOWN, HTTP = nil, {}, {}
+noctalia.mediaPlayer = function() return NOWPLAYING end
+noctalia.http = function(req, cb) table.insert(HTTP, { url = req.url, cb = cb }) end
+noctalia.string.urlEncode = function(t) return (string.gsub(t, " ", "+")) end; noctalia.string.urlDecode = function(t) return t end
+noctalia.layer.show = function(id) SHOWN[id] = true end; noctalia.layer.hide = function(id) SHOWN[id] = nil end
+local cmd = function(x) CALLS = {}; noctalia.state.set("service_cmd", { seq = 1, action = "player", args = x }) end
+local function plays(title, artist, more) local p = { busName = "org.mpris.MediaPlayer2.x", identity = "Player", desktopEntry = "", title = title, artists = { artist }, album = "", url = "", trackId = "/t/1", artUrl = "file:///c.png", status = "Playing", positionMs = 1000, lengthMs = 200000, rate = 1 }
+  for k, v in pairs(more or {}) do p[k] = v end; NOWPLAYING = p; NOW += 1000; update() end
+local SAID; local decode = noctalia.json.decode; noctalia.json.decode = function(v) return if v == "said" then SAID else decode(v) end
+local function phone(p) SAID = p; onIpc("phone-media", "said") end
+S.pill_width = 100; update(); assert(S.player == nil and not SHOWN.player)
+-- the version that is as long as this one, and only synced lyrics
+plays("Song (Official Video) [4K]", "Band, Guest"); assert(S.player.title == "Song (Official Video) [4K]" and S.player.art == "/c.png" and SHOWN.player)
+assert(#HTTP == 1 and HTTP[1].url == "https://lrclib.net/api/search?artist_name=Band&track_name=Song", HTTP[1].url)
+HTTP[1].cb({ ok = true, status = 200, body = { { duration = 260, syncedLyrics = "[00:01]live" }, { duration = 199, plainLyrics = "x" }, { duration = 201, syncedLyrics = "[00:09.50][00:01.00] One\n[ar:Band]\n[00:05.25]<00:05.30>Two\r\n[00:07]" } } })
+local l = S.player_lyrics.lines; assert(#l == 4 and l[1][1] == 1000 and l[1][2] == "One" and l[2][1] == 5250 and l[2][2] == "Two" and l[3][2] == "" and l[4][2] == "One")
+-- it moves on by itself; only a jump is news
+local was = S.player; NOWPLAYING.positionMs += 1000; NOW += 1000; update(); assert(S.player == was); NOWPLAYING.positionMs = 90000; NOW += 500; update(); assert(S.player ~= was and #HTTP == 1)
+cmd({ act = "seek", value = 61500.4 }); assert(ran("SetPosition ox /t/1 61500400")); cmd({ act = "next" }); assert(CALLS[1].cmd == "noctalia msg media next")
+-- a moved slider: one at a time, then the last value
+cmd({ act = "volume", value = 0.5 }); local first = CALLS[1]; assert(first.cmd == "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.50"); cmd({ act = "volume", value = 0.6 }); cmd({ act = "volume", value = 7 }); assert(#CALLS == 0); first.cb({}); assert(#CALLS == 1 and string.find(CALLS[1].cmd, " 1.00", 1, true)); CALLS[1].cb({}); assert(#CALLS == 1)
+-- what someone watches in a browser is not looked up, a song there is
+local web = { desktopEntry = "firefox", url = "https://www.youtube.com/watch?v=1" }
+plays("How to fix a tap", "Some Channel", web); assert(#HTTP == 1 and not S.player_lyrics); plays("Band - Other (Lyrics)", "Some Channel", web); assert(#HTTP == 2 and HTTP[2].url == "https://lrclib.net/api/search?artist_name=Band&track_name=Other", HTTP[2].url)
+plays("Third", "Band - Topic", web); assert(#HTTP == 3); HTTP[3].cb({ ok = false, status = 0 }); assert(#HTTP == 3); put("player_lyrics", false); plays("Fourth", "Band"); assert(#HTTP == 3); put("player_lyrics", true)
+-- the phone's: shown only when sound is redirected to this pc (`here = true`), buttons go to TwinDesk
+local beforePhone = S.player
+phone({ title = "PhoneOnly", artist = "Band", playing = true, position = 5000, duration = 200000, here = false })
+assert(S.player == beforePhone, "phone without sound redirected must not show")
+phone({ title = "Ferry", artist = "Band", playing = true, position = 12000, duration = 200000, here = true, volume = 0.4, speakers = { { id = "usb", name = "Desk" } }, speaker = "usb" })
+assert(S.player.source == "phone" and S.player.positionMs == 12000 and S.player.lengthMs == 200000 and S.player.here); cmd({ act = "toggle" }); assert(string.find(CALLS[1].cmd, "pill-tool phone", 1, true) and CALLS[1].last.act == "toggle")
+-- unchanged periodic phone update does not republish state
+local phoneRef = S.player; NOW += 15000; phone({ title = "Ferry", artist = "Band", playing = true, position = 27000, duration = 200000, here = true, volume = 0.4, speakers = { { id = "usb", name = "Desk" } }, speaker = "usb" }); assert(S.player == phoneRef)
+cmd({ act = "volume", value = 0.3 }); assert(CALLS[1].last.act == "volume" and CALLS[1].last.value == 0.3); CALLS[1].cb({})
+phone({ title = "Ferry", artist = "Band", playing = true, position = 27000, duration = 200000, here = false }); assert(S.player.source == "pc", "turning off redirect clears phone track")
+phone({}); assert(S.player.source == "pc")
+-- paused, it stays for a while; ended, everything goes
+NOWPLAYING.status = "Paused"; NOW += 1000; update(); assert(S.player and not S.player.playing); NOW += 4 * 60000; update(); assert(S.player); NOW += 59500; update(); assert(S.player); NOW += 1000; update(); assert(not S.player and SHOWN.player); NOW += 3000; update(); assert(not SHOWN.player)
+plays("Song", "Band"); assert(SHOWN.player); NOWPLAYING = nil; NOW += 3000; update(); assert(not S.player and not S.player_lyrics); NOW += 3000; update(); assert(not SHOWN.player)
+plays("Song", "Band"); put("player", false); NOW += 3000; update(); assert(not S.player)
+"""),
+    "player card": ("layer_player.luau", r"""
+local PLACE, SHOWN, CLICKS, TICK, IV_SET, LAST_IV = {}, {}, nil, nil, 0, nil
+noctalia.outputs = function() return { { name = "DP-1", width = 2560 } } end
+noctalia.layer.show = function(id) SHOWN[id] = true end; noctalia.layer.hide = function(id) SHOWN[id] = nil end
+noctalia.layer.configure = function(id, c) PLACE[id] = c; if id == "player" then CLICKS = not c.clickThrough end end
+noctalia.setUpdateInterval = function(ms) assert(ms ~= LAST_IV, "duplicate setUpdateInterval(" .. tostring(ms) .. ")"); LAST_IV = ms; IV_SET += 1 end
+layer.setNeedsFrameTick = function(v) TICK = v end
+local OPEN = false
+local async = noctalia.runAsync; noctalia.runAsync = function(a, cb) async(a, cb); if a[3] == "status" then cb({ exitCode = 0, stdout = { panelOpen = OPEN } }) elseif a[1] == "wpctl" then cb({ stdout = "Volume: 0.60" }) end end
+local function checkAnimNodes(node)
+  if node.kind == "label" and node.props.fontSize ~= nil then
+    assert(node.props.fontSize == math.floor(node.props.fontSize), "fractional fontSize thrashes Pango cache: " .. tostring(node.props.fontSize))
+  elseif node.kind == "image" then
+    assert(node.props.width == 62 and node.props.height == 62 and node.props.scaleX == node.props.scaleY, "image must stay fixed 62x62 with GPU scale")
+  end
+  for _, c in pairs(node.children or {}) do checkAnimNodes(c) end
+end
+local function run(ms) for _ = 1, ms / 16 do NOW += 16; if TICK then onFrameTick(16) end; update(); if trees[1] then checkAnimNodes(trees[1]) end end end
+local function point(name, on) noctalia.state.set(name, { output = "DP-1", on = on }) end
+local function track(more) local t = { source = "pc", app = "x", title = "Song", artist = "Band", art = "/cover.png", playing = true, positionMs = 1000, atMs = NOW, lengthMs = 200000, rate = 1 }; for k, v in pairs(more or {}) do t[k] = v end; noctalia.state.set("player", t) end
+S.pill_width_now = 112
+-- without lyrics: one pill, at rest, and the pointer finds it
+track(); run(1500); assert(key("left") and not key("right") and TICK == false, "it never comes to rest"); assert(SHOWN.player_left and not SHOWN.player_right)
+local at = PLACE.player_left; assert(at.margins.left + at.width == math.floor(1280 - 56 - 8 + 0.5) or math.abs(at.margins.left + at.width - 1216) <= 1, "next to the main pill")
+noctalia.state.set("player_lyrics", { key = "a", lines = { { 0, "One" }, { 60000, "Two" } } }); run(1500); assert(key("right") and SHOWN.player_right and text("One") and not text("Two") and TICK == false)
+-- hovering any of the three opens it, not when only crossing and not over a panel; dwell never spins frame ticks
+point("player_left", true); run(48); assert(TICK == false, "dwell must not enable frame ticks"); point("player_left", false); run(500); assert(not S.player_open)
+OPEN = true; point("player_main", true); run(500); assert(not S.player_open and not CLICKS); point("player_main", false); run(500); OPEN = false
+point("player_right", true); run(1000); assert(S.player_open == "DP-1" and CLICKS and key("card") and key("play") and text("Two") and not key("left"), "open card drops redundant side box"); point("player_right", false); key("card").props.onHover("true"); run(1000); assert(S.player_open)
+-- the host tells of values that come from here too: only the pointer's count
+local function said(f) S.service_cmd = nil; f(); return S.service_cmd and S.service_cmd.args end
+local v, k = key("volume"), key("seek"); assert(v.props.value == 60); assert(not said(function() v.props.onChange("60") end)); local a = said(function() v.props.onChange("30") end); assert(a.act == "volume" and a.value == 0.3 and key("volume").props.value == 30)
+run(3000); assert(not said(function() key("seek").props.onChange(tostring(key("seek").props.value)); key("seek").props.onDragEnd() end), "playing is not seeking")
+key("seek").props.onChange("90"); run(500); assert(key("seek").props.value == 90); a = said(function() key("seek").props.onDragEnd() end); assert(a.act == "seek" and a.value == 90000); run(3000); assert(key("seek").props.value < 20, "the player did not go there")
+a = said(function() key("play").props.onClick() end); assert(a.act == "toggle")
+-- the main pill in the card gives its clicks back
+noctalia.state.set("pill_mirror", { output = "DP-1", w = 112, tree = { kind = "box", props = { key = "pill" } } })
+key("card").props.onHover("false"); key("outside").props.onHover("true"); run(160); assert(TICK == false and S.player_open, "leave grace must not spin frame ticks")
+a = said(function() run(1000) end); assert(not S.player_open and not CLICKS and not key("card") and not a, "closing changes nothing")
+-- a message has the place, and closing while hovering the card clears stale hover state
+point("player_main", true); run(500); assert(S.player_open); key("card").props.onHover("true"); point("player_main", false)
+noctalia.state.set("pill_message_open", true); run(500); assert(not S.player_open)
+noctalia.state.set("pill_message_open", false); run(1000); assert(not S.player_open, "card must not reopen from stale hover")
+-- pin keeps the miniplayer open, shrinks the layer to card bounds so outside clicks pass through, and steps aside for messages
+point("player_left", true); run(1000); assert(S.player_open == "DP-1" and key("pin") and key("pin").children[1].props.name == "pin")
+point("player_left", false); key("pin").props.onHover("true"); key("pin").props.onClick(); run(100)
+assert(S.player_open == "DP-1" and key("pin").children[1].props.name == "pinned" and not key("outside") and PLACE.player.width == 452 and PLACE.player.height < 340 and not SHOWN.player_left and not SHOWN.player_right)
+key("pin").props.onHover("false"); run(6000); assert(S.player_open == "DP-1" and key("card"), "pinned card must stay open after pointer leaves")
+-- message temporarily steps pinned card aside, then pinned card reopens automatically
+noctalia.state.set("pill_message_open", true); run(500); assert(not S.player_open and PLACE.player.width == 1240)
+noctalia.state.set("pill_message_open", false); run(1000); assert(S.player_open == "DP-1" and PLACE.player.width == 452, "pinned card must reopen after message")
+-- unpin restores full surface and lets pointer leave close the card
+key("pin").props.onHover("true"); key("pin").props.onClick(); assert(key("pin").children[1].props.name == "pin" and PLACE.player.width == 1240 and key("outside"))
+key("pin").props.onHover("false"); key("outside").props.onHover("true"); run(1000); assert(not S.player_open and not CLICKS and SHOWN.player_left)
+-- pinned card unpins when playback ends
+point("player_left", true); run(1000); point("player_left", false); key("pin").props.onClick(); run(100); assert(PLACE.player.width == 452)
+noctalia.state.set("player", nil); run(1000); assert(not S.player_open and PLACE.player.width == 1240)
+track(); run(1000); assert(not S.player_open, "new track after ending must not auto-open")
+-- paused, only the card has the lyrics; the phone's sound has its speaker
+track({ playing = false }); run(1000); assert(not key("right") and not SHOWN.player_right)
+track({ source = "phone" }); point("player_left", true); run(1000); assert(not key("volume") and not key("back")); track({ source = "phone", here = true, volume = 0.4, speaker = "b", speakers = { { id = "a", name = "TV" }, { id = "b", name = "Desk" } } }); run(100)
+assert(text("Desk") and key("volume").props.value == 40); a = said(function() key("back").props.onClick() end); assert(a.act == "back")
+-- over: all of it goes
+noctalia.state.set("player", nil); noctalia.state.set("player_lyrics", nil); run(3000); assert(not S.player_open and not SHOWN.player_left and not key("left") and TICK == false)
+"""),
+    "player hits": ("layer_player_left.luau", r"""assert(S.player_left.on == false); key("hit").props.onHover(true); assert(S.player_left.on and S.player_left.output == "DP-1")"""),
     "launcher": ("launcher.luau", r"""onQuery(""); assert(#trees.results > 10); onActivate("hub:settings"); assert(S.hub_requested_tab.tab == "settings")"""),
 }
 for _p in ("agents", "system", "utilities", "tools"):

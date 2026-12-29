@@ -472,7 +472,8 @@ def t3_rows(con, sql):
 
 
 def t3_background(con):
-    """(native session ids, thread -> open background tasks, run -> does it only wait for other threads)
+    """(native session ids, thread -> open background tasks,
+    run -> for each open call since when it waits for other threads, None for one that does not)
 
     The rules are T3's own, from derivePendingBackgroundWork and deriveBlockedOnThreadWait."""
     native, tasks, blocked = set(), {}, {}
@@ -497,7 +498,7 @@ def t3_background(con):
             tasks.setdefault(thread_id, []).append({"kind": typ})
         if p.get("origin") != "app_owned":
             waits = tool == "t3_thread_wait" or (tool == "delegate_task" and inp.get("mode") == "wait")
-            blocked[run_id] = waits and blocked.get(run_id, True)
+            blocked.setdefault(run_id, []).append(ts(p.get("startedAt")) or 0.0 if waits else None)
     return native, tasks, blocked
 
 
@@ -620,10 +621,12 @@ def scan_t3code_runs(now):
                     **item, "kind": "user_action", "requestId": "background:%s" % action.get("taskId"),
                     "questions": [], "answerable": False, "createdAt": ts(action.get("needsUserActionAt")) or comp_ts or now,
                 })
+            calls = blocked.get(run_id, [None])
+            waiting = background or None not in calls
             live.append({
                 **item, "runId": run_id, "start": req_ts, "last": now,
                 "needsInput": bool(action) or thread_id in waiting_threads,
-                "waiting": background or blocked.get(run_id, False),
+                "waiting": waiting, **({"waitingSince": comp_ts if background else max(calls)} if waiting else {}),
             })
         elif status in ("completed", "failed") and comp_ts is not None:
             if now - comp_ts < 2 * 86400:
@@ -925,8 +928,34 @@ def merge_live(t3_live, cli_live):
     return sorted(t3_live + sorted(cli_live, key=lambda x: x["session"]), key=lambda x: x.get("waiting", False))
 
 
-def fast_cli_live(srcs, dbs, now):
-    """Fast check (~10 ms) of only recently touched CLI logs (< LIVE_SECS)."""
+def load_cache(path):
+    try:
+        cache = json.load(gzip.open(path, "rt"))
+    except (OSError, ValueError, EOFError):
+        cache = {}
+    if cache.get("v") != VERSION:
+        cache = {"v": VERSION}
+    cache.setdefault("f", {})
+    cache.setdefault("oc", {})
+    return cache
+
+
+def save_cache(path, cache):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".%d.tmp" % os.getpid()
+        with gzip.open(tmp, "wt", compresslevel=3) as f:
+            json.dump(cache, f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def fast_cli_live(srcs, dbs, now, cache):
+    """Fast check (~10 ms) of only recently touched CLI logs (< LIVE_SECS).
+
+    It continues where the last one stopped, like the full scan. The end of a log alone does not tell the turn:
+    one line with a screenshot can be megabytes, and the agent would come and go in the pill."""
     live, ends = [], []
     recent_cut = now - LIVE_SECS
     for sid, (_name, _home, kind, root) in srcs.items():
@@ -961,37 +990,22 @@ def fast_cli_live(srcs, dbs, now):
             for pat in pats:
                 files += glob.glob(os.path.join(root, pat))
             for path in files:
-                try:
-                    st_info = os.stat(path)
-                except OSError:
+                e = scan_file(cache, kind, path, PARSERS[kind], recent_cut, sid)
+                if not e:
                     continue
-                if st_info.st_mtime < recent_cut:
-                    continue
-                # Read only the tail (last 64 KiB) to determine current turn state rapidly
-                st, out = {}, {"recs": {}, "ends": [], "limits": None}
-                try:
-                    with open(path, "rb") as f:
-                        if st_info.st_size > 65536:
-                            f.seek(st_info.st_size - 65536)
-                            f.readline()  # discard partial first line
-                        data = f.read()
-                except OSError:
-                    continue
-                for line in data.split(b"\n"):
-                    if line.strip():
-                        try:
-                            PARSERS[kind](line, st, out)
-                        except Exception:
-                            pass
-                ends += out["ends"]
-                if st.get("open") and now - st_info.st_mtime < LIVE_SECS:
+                e["recs"] = {}  # the full scan counts the tokens
+                # A log that wakes up after hours brings its old turns with it: those are no news.
+                ends += [x for x in e["ends"] if x[3] > recent_cut]
+                st = e["st"]
+                if st.get("open"):
                     live.append({
                         "src": sid, "family": kind, "who": provider_label(sid),
                         "project": st.get("proj", "") or "session",
-                        "session": st.get("sess", ""), "last": st.get("last") or st_info.st_mtime,
+                        "session": st.get("sess", ""), "last": st.get("last") or e["mt"],
                         "start": st.get("start"),
                         "needsInput": bool(st.get("wait_input")),
                     })
+    cache["f"] = {p: e for p, e in cache["f"].items() if now - e["mt"] < 86400}
     return live, ends
 
 
@@ -1012,7 +1026,12 @@ def main():
     t3_live, t3_finished, t3_input, t3_native = ([], [], [], set()) if a.no_t3code else scan_t3code_runs(now)
 
     if a.fast:
-        cli_live, cli_ends = fast_cli_live(srcs, dbs, now)
+        fast_cache = os.path.join(os.path.dirname(a.cache), "agent-live.json.gz")
+        cache = load_cache(fast_cache)
+        before = json.dumps(cache)
+        cli_live, cli_ends = fast_cli_live(srcs, dbs, now, cache)
+        if json.dumps(cache) != before:
+            save_cache(fast_cache, cache)
         cli_live = [x for x in cli_live if x["session"] not in t3_native]
         cli_ends = [x for x in cli_ends if x[2] not in t3_native]
         live = merge_live(t3_live, cli_live)
@@ -1043,14 +1062,7 @@ def main():
 
     cutoff = now - a.days * 86400
     pr = Prices(a.prices)
-    try:
-        cache = {} if a.reset else json.load(gzip.open(a.cache, "rt"))
-    except (OSError, ValueError, EOFError):
-        cache = {}
-    if cache.get("v") != VERSION:
-        cache = {"v": VERSION}
-    cache.setdefault("f", {})
-    cache.setdefault("oc", {})
+    cache = load_cache("" if a.reset else a.cache)
 
     cli_live, ends, cards, seen_files, by_sess = [], [], [], set(), {}
     for sid, (name, home, kind, root) in srcs.items():
@@ -1132,14 +1144,7 @@ def main():
         e["recs"] = {k: r for k, r in e["recs"].items() if r[0] >= cutoff}
     for oc in cache["oc"].values():
         oc["recs"] = {k: r for k, r in oc["recs"].items() if r[0] >= cutoff}
-    try:
-        os.makedirs(os.path.dirname(a.cache), exist_ok=True)
-        tmp = a.cache + ".%d.tmp" % os.getpid()
-        with gzip.open(tmp, "wt", compresslevel=3) as f:
-            json.dump(cache, f, separators=(",", ":"))
-        os.replace(tmp, a.cache)
-    except OSError:
-        pass
+    save_cache(a.cache, cache)
 
     cli_live = [x for x in cli_live if x["session"] not in t3_native]
     ends = [x for x in ends if x[2] not in t3_native]

@@ -21,6 +21,7 @@ local PAGES = {
 local PLAY = {
   idle = { "clear_previews" },
   working = { "demo_working", { count = 3 } },
+  waiting = { "demo_working", { count = 1, waiting = true } },
   input = { "demo_input", { active = true } },
   finish = { "test_done", { now = true } },
   notification = { "test_notification", { now = true } },
@@ -329,6 +330,10 @@ function M.create(onRedraw: () -> ())
   local function laneEditor(key: string): { any }
     local layout = S.get(key)
     local m = ui_h.metrics()
+    local event = S.DEFS[key].event
+    local function labelOf(item: string): string
+      return if item == "elapsed" and (event == "input" or event == "waiting") then "Wait time" else S.ITEMS[item].label
+    end
     -- `target`: "<lane>|<item it goes before>", or "<lane>|" for the end.
     local function onDrop(item: string, target: string)
       local lane, before = string.match(target, "^(%a+)|(.*)$")
@@ -371,7 +376,7 @@ function M.create(onRedraw: () -> ())
             ui.glyph({ name = "menu-2", size = 12, color = "on_surface_variant" }),
           }),
           ui.glyph({ name = S.ITEMS[item].glyph, size = 13, color = "primary" }),
-          ui.label({ text = S.ITEMS[item].label, fontSize = 12, color = "on_surface", flexGrow = 1, maxLines = 1 }),
+          ui.label({ text = labelOf(item), fontSize = 12, color = "on_surface", flexGrow = 1, maxLines = 1 }),
           ui.row({
             key = "remove-" .. item,
             width = 18,
@@ -419,11 +424,11 @@ function M.create(onRedraw: () -> ())
     local out = { ui.row({ key = "lanes", gap = 6, align = "stretch" }, columns) }
     if addTo ~= nil then
       local chips, line = {}, {}
-      for _, item in ipairs(S.EVENT_ITEMS[S.DEFS[key].event]) do
+      for _, item in ipairs(S.EVENT_ITEMS[event]) do
         if not used[item] then
           table.insert(line, ui.button({
             key = "pick-" .. item,
-            text = S.ITEMS[item].label,
+            text = labelOf(item),
             glyph = S.ITEMS[item].glyph,
             glyphSize = 12,
             fontSize = 12,
@@ -483,12 +488,13 @@ function M.create(onRedraw: () -> ())
         a.color = agentColor(a.family)
         a.start = now / 1000 - 60 * i
         a.createdAt = now / 1000 - 40
+        a.waitingSince = a.createdAt
         table.insert(items, a)
       end
     end
     local ctx: { [string]: any } = { event = eventId, items = items, count = #items, now = now, gaming = false, glyph = "sparkles", color = "primary" }
-    if eventId == "input" then
-      ctx.glyph = "help-circle"
+    if eventId == "input" or eventId == "waiting" then
+      ctx.glyph = S.EVENT[eventId].glyph
     elseif eventId == "finish" then
       ctx.glyph, ctx.message, ctx.duration = "circle-check", "shop finished · 2m 14s", 134
     elseif eventId == "notification" then
@@ -511,7 +517,7 @@ function M.create(onRedraw: () -> ())
     elseif id == "finish" then
       return noctalia.state.get("agent_finish") ~= nil
     end
-    return id == "working" or id == "input" or noctalia.state.get("pill_event") ~= nil
+    return id == "working" or id == "waiting" or id == "input" or noctalia.state.get("pill_event") ~= nil
   end
 
   -- The open message, as panel_message.luau draws it.
@@ -796,7 +802,8 @@ function M.create(onRedraw: () -> ())
     end
     local switch = if usual then S.EVENT_SWITCH[e.id] else nil
     local off = switch ~= nil and not S.get(switch)
-    local dots = if not usual and e.id == "working" then S.get("hover_dots") else "off"
+    local dotsKey = if usual then nil else S.DOTS[e.id]
+    local dots = if dotsKey ~= nil then S.get(dotsKey) else "off"
     local cur = S.get(key)
     local expanded = usual and e.id == "notification" and S.get("full_message")
 
@@ -814,16 +821,16 @@ function M.create(onRedraw: () -> ())
       end
       if usual and e.id == "notification" then
         S.set("full_message", whole)
-      elseif not usual and e.id == "working" then
-        S.set("hover_dots", "off")
+      elseif dotsKey ~= nil then
+        S.set(dotsKey, "off")
       end
       save(key, value)
     end
-    if not usual and e.id == "working" then
-      for _, o in ipairs(S.DEFS.hover_dots.options) do
+    if dotsKey ~= nil then
+      for _, o in ipairs(S.DEFS[dotsKey].options) do
         if o.id ~= "off" then
           option(o.label, dots == o.id, function()
-            S.set("hover_dots", o.id)
+            S.set(dotsKey, o.id)
             openRow = nil
             show(inCard, e.id)
           end)

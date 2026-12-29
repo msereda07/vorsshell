@@ -18,6 +18,7 @@ local STATE = "settings"
 S.EVENTS = {
   { id = "idle", label = "Clock", glyph = "clock" },
   { id = "working", label = "Agent works", glyph = "sparkles" },
+  { id = "waiting", label = "Agent waits", glyph = "hourglass" }, -- for its subagents or background work, not for the user
   { id = "input", label = "Agent asks", glyph = "help-circle" },
   { id = "finish", label = "Agent is done", glyph = "circle-check" },
   { id = "notification", label = "Message", glyph = "bell" },
@@ -37,11 +38,13 @@ for _, c in ipairs(S.CAPTURES) do
   S.CAPTURE[c.id] = c
 end
 
+-- What a text is made of. A click on a part opens `tab` of VorsShell or `cc` of Control Center; a part
+-- without either does what a click on the rest of the pill does.
 S.ITEMS = {
-  clock = { label = "Clock", glyph = "clock" },
-  date = { label = "Date", glyph = "calendar" },
+  clock = { label = "Clock", glyph = "clock", cc = "calendar" },
+  date = { label = "Date", glyph = "calendar", cc = "calendar" },
   logo = { label = "Logo", glyph = "sparkles" },
-  gaming = { label = "Gaming", glyph = "device-gamepad-2" },
+  gaming = { label = "Gaming", glyph = "device-gamepad-2", tab = "gaming" },
   icons = { label = "Agent icons", glyph = "robot" },
   dots = { label = "Dots", glyph = "dots" },
   count = { label = "Count", glyph = "number" },
@@ -56,28 +59,29 @@ S.ITEMS = {
   sender = { label = "Sender", glyph = "user" },
   state = { label = "On / off", glyph = "plug-connected" },
   fulltext = { label = "Two lines", glyph = "article" },
-  cpu = { label = "CPU heat", glyph = "temperature" },
-  load = { label = "CPU load", glyph = "cpu" },
-  ram = { label = "Memory", glyph = "stack-2" },
-  cost = { label = "Cost today", glyph = "coin" },
-  tokens = { label = "Tokens today", glyph = "coins" },
-  limit = { label = "Plan limit", glyph = "gauge" },
-  gpu = { label = "GPU heat", glyph = "flame" },
-  down = { label = "Download", glyph = "arrow-down" },
-  up = { label = "Upload", glyph = "arrow-up" },
-  disk = { label = "Free disk", glyph = "database" },
-  uptime = { label = "Uptime", glyph = "clock-up" },
-  longdate = { label = "Full date", glyph = "calendar-month" },
-  week = { label = "Week", glyph = "calendar-week" },
-  agenda = { label = "Next event", glyph = "calendar-event" },
-  music = { label = "Music", glyph = "music" },
-  lastrun = { label = "Last agent", glyph = "history" },
+  cpu = { label = "CPU heat", glyph = "temperature", tab = "system" },
+  load = { label = "CPU load", glyph = "cpu", tab = "system" },
+  ram = { label = "Memory", glyph = "stack-2", tab = "system" },
+  cost = { label = "Cost today", glyph = "coin", tab = "agents" },
+  tokens = { label = "Tokens today", glyph = "coins", tab = "agents" },
+  limit = { label = "Plan limit", glyph = "gauge", tab = "agents" },
+  gpu = { label = "GPU heat", glyph = "flame", tab = "system" },
+  down = { label = "Download", glyph = "arrow-down", cc = "network" },
+  up = { label = "Upload", glyph = "arrow-up", cc = "network" },
+  disk = { label = "Free disk", glyph = "database", tab = "system" },
+  uptime = { label = "Uptime", glyph = "clock-up", tab = "system" },
+  longdate = { label = "Full date", glyph = "calendar-month", cc = "calendar" },
+  week = { label = "Week", glyph = "calendar-week", cc = "calendar" },
+  agenda = { label = "Next event", glyph = "calendar-event", cc = "calendar" },
+  music = { label = "Music", glyph = "music", cc = "media" },
+  lastrun = { label = "Last agent", glyph = "history", tab = "agents" },
 }
 
 local AGENT_ITEMS = { "icons", "dots", "count", "names", "threads", "project", "status", "elapsed", "clock", "date" }
 S.EVENT_ITEMS = {
   idle = { "clock", "date", "logo", "gaming" },
   working = AGENT_ITEMS,
+  waiting = AGENT_ITEMS,
   input = { "icon", table.unpack(AGENT_ITEMS) },
   finish = { "icon", "message", "icons", "names", "threads", "project", "elapsed", "clock", "date" },
   notification = { "icon", "message", "app", "sender", "clock", "date" },
@@ -119,8 +123,18 @@ S.LAYOUTS = {
     { label = "Only the clock", value = lanes({}, { "clock" }, {}) },
     { label = "Only the light", value = lanes({}, {}, {}) },
   },
+  waiting = {
+    { label = "Status and clock", value = lanes({ "icons" }, { "status" }, { "clock" }) },
+    { label = "Status and wait time", value = lanes({ "icons" }, { "status" }, { "elapsed" }) },
+    { label = "Clock and wait time", value = lanes({ "icons" }, { "clock" }, { "elapsed" }) },
+    { label = "Thread and wait time", value = lanes({ "icons" }, { "threads" }, { "elapsed" }) },
+    { label = "Status, no clock", value = lanes({ "icons" }, { "status" }, {}) },
+    { label = "Only the clock", value = lanes({}, { "clock" }, {}) },
+    { label = "Only the light", value = lanes({}, {}, {}) },
+  },
   input = {
     { label = "Status, no clock", value = lanes({ "icon" }, { "status" }, {}) },
+    { label = "Status and wait time", value = lanes({ "icon" }, { "status" }, { "elapsed" }) },
     { label = "Status and clock", value = lanes({ "icon" }, { "status" }, { "clock" }) },
     { label = "Icon and clock", value = lanes({ "icon" }, { "clock" }, {}) },
     { label = "Names, no clock", value = lanes({ "icons" }, { "names" }, {}) },
@@ -174,6 +188,12 @@ S.HOVER_LAYOUTS = {
   },
   working = {
     { label = "Names, time, cost", value = lanes({ "icons" }, { "names", "elapsed" }, { "cost" }) },
+    { label = "Thread and time", value = lanes({ "icons" }, { "threads" }, { "elapsed" }) },
+    { label = "Agent usage", value = lanes({ "limit" }, { "cost" }, { "tokens" }) },
+    { label = "Nothing", value = lanes({}, {}, {}) },
+  },
+  waiting = {
+    { label = "Who and how long", value = lanes({ "icons" }, { "names", "project" }, { "elapsed" }) },
     { label = "Thread and time", value = lanes({ "icons" }, { "threads" }, { "elapsed" }) },
     { label = "Agent usage", value = lanes({ "limit" }, { "cost" }, { "tokens" }) },
     { label = "Nothing", value = lanes({}, {}, {}) },
@@ -327,7 +347,7 @@ S.PALETTES = {
 -- ── Setting definitions ──────────────────────────────────────────────────────
 
 -- t = bool | int | double | select | color | string | map | lanes. `when`: only shown while that
--- bool setting is on.
+-- bool setting is on. `like`: until it is set itself, it has the value of that other setting.
 local DEFS: { [string]: any } = {}
 S.DEFS = DEFS
 
@@ -365,6 +385,7 @@ S.EVENT = EVENT
 local EVENT_DEFAULTS = {
   idle = { text = lanes({}, { "gaming", "clock" }, {}) },
   working = { text = lanes({ "icons" }, { "clock" }, { "count" }), anim = "wave_around", seconds = 0 },
+  waiting = { text = lanes({ "icons" }, { "status" }, { "clock" }), anim = "static_outline", seconds = 0, like = "working" },
   input = { text = lanes({ "icon" }, { "status" }, {}), anim = "pulse", seconds = 0, color = "#FF9F0A" },
   finish = { text = lanes({}, { "icon", "message" }, {}), anim = "pulse", seconds = 9, color = "#30D158" },
   notification = { text = lanes({}, { "icon", "message" }, {}), anim = "stretch", seconds = 6, color = "#0A84FF" },
@@ -375,13 +396,16 @@ for id, d in pairs(EVENT_DEFAULTS) do
   def({ key = "text_" .. id, t = "lanes", look = true, default = d.text, event = id })
   def({ key = "hover_" .. id, t = "lanes", look = true, default = S.HOVER_LAYOUTS[id][1].value, event = id })
   if d.anim ~= nil then
-    local lasting = id == "working" or id == "input"
+    local lasting = id == "working" or id == "waiting" or id == "input"
+    local function like(key: string): string?
+      return if d.like ~= nil then key .. "_" .. d.like else nil
+    end
     def({ key = "anim_" .. id, t = "select", look = true, default = d.anim, label = "Animation", options = common.ANIM_OPTIONS })
-    def({ key = "seconds_" .. id, t = "int", look = true, default = d.seconds, min = 0, max = 60, step = 1, unit = "s", label = EVENT[id].label,
+    def({ key = "seconds_" .. id, t = "int", look = true, default = d.seconds, like = like("seconds"), min = 0, max = 60, step = 1, unit = "s", label = EVENT[id].label,
       zero = if lasting then "While active" else "Until you click",
       hint = if lasting then "After that the clock is back and only the light goes on" else nil })
-    def({ key = "speed_" .. id, t = "double", look = true, default = 1, min = 0.4, max = 2.5, step = 0.1, unit = "×", label = "Speed", hint = "Animation speed" })
-    def({ key = "strength_" .. id, t = "int", look = true, default = 100, min = 30, max = 150, step = 5, unit = "%", label = "Light strength", hint = "How bright the light is" })
+    def({ key = "speed_" .. id, t = "double", look = true, default = 1, like = like("speed"), min = 0.4, max = 2.5, step = 0.1, unit = "×", label = "Speed", hint = "Animation speed" })
+    def({ key = "strength_" .. id, t = "int", look = true, default = 100, like = like("strength"), min = 30, max = 150, step = 5, unit = "%", label = "Light strength", hint = "How bright the light is" })
   end
   if d.color ~= nil then
     def({ key = "color_" .. id, t = "color", look = true, default = d.color, label = "Color", hint = "Light and icon color" })
@@ -412,7 +436,11 @@ def({ key = "hover_size", t = "select", default = "full", label = "Expansion", o
   { id = "expand", label = "Sideways", hint = "It gets wider" },
   { id = "full", label = "Full", hint = "It gets wider, and a message opens completely, also downwards" },
 } })
-def({ key = "hover_dots", t = "select", default = "time", options = opts({ { "time", "Dots with times" }, { "name", "Dots with agents" }, { "project", "Dots with projects" }, { "project_time", "Dots, project and time" }, { "off", "Text, no dots" } }) })
+-- The events whose agents can spread as dots, and the setting that says how.
+S.DOTS = { working = "hover_dots", waiting = "hover_dots_waiting" }
+local DOT_OPTIONS = opts({ { "time", "Dots with times" }, { "name", "Dots with agents" }, { "project", "Dots with projects" }, { "project_time", "Dots, project and time" }, { "off", "Text, no dots" } })
+def({ key = "hover_dots", t = "select", default = "time", options = DOT_OPTIONS })
+def({ key = "hover_dots_waiting", t = "select", default = "time", like = "hover_dots", options = DOT_OPTIONS })
 def({ key = "transition", t = "select", default = "updown", label = "Transition", hint = "How one text makes room for the next", options = opts({ { "updown", "Up and down" }, { "slide", "Slide sideways" }, { "sides", "Apart to the sides" }, { "vanish", "Vanish" } }) })
 def({ key = "transition_ms", t = "int", default = 320, min = 120, max = 900, step = 20, unit = "ms", label = "Transition time" })
 
@@ -431,8 +459,12 @@ end
 -- The Behavior card of the Pill page: groups of rows.
 S.BEHAVIOR = {
   { title = "Movement", rows = { DEFS.transition, DEFS.transition_ms } },
-  { title = "How long the text stays", rows = { DEFS.seconds_working, DEFS.seconds_input, DEFS.seconds_finish, DEFS.seconds_notification, DEFS.seconds_connection, DEFS.seconds_capture, DEFS.min_seconds } },
+  { title = "How long the text stays", rows = { DEFS.seconds_working, DEFS.seconds_waiting, DEFS.seconds_input, DEFS.seconds_finish, DEFS.seconds_notification, DEFS.seconds_connection, DEFS.seconds_capture, DEFS.min_seconds } },
   { title = "Size and clock", rows = { DEFS.idle_width, DEFS.max_width, DEFS.clock_format, DEFS.date_format, DEFS.panel_glow } },
+  { title = "Player", rows = {
+    def({ key = "player", t = "bool", default = true, label = "Show what plays", hint = "A pill left of this one with the title and the artist, a card with the controls when you point at it" }),
+    def({ key = "player_lyrics", t = "bool", default = true, label = "Synced lyrics", hint = "The line that is sung, in a pill on the right. Artist and title go to lrclib.net to find them", when = "player" }),
+  } },
   { title = "What it reacts to", rows = {
     def({ key = "finish_min_seconds", t = "int", default = 15, min = 0, max = 600, step = 5, unit = "s", label = "Shortest run to report", hint = "Agents that finish sooner do so silently" }),
     def({ key = "notify_on_finish", t = "bool", default = false, label = "Notify when an agent is done", hint = "Also send a normal desktop notification" }),
@@ -695,9 +727,12 @@ end
 function S.get(key: string): any
   local d = assert(DEFS[key], "unknown setting " .. key)
   local all = data()
+  local function default(): any
+    return if d.like ~= nil then S.get(d.like) else d.default
+  end
   if not d.look then
     local v = clean(d, all[key])
-    return if v == nil then d.default else v
+    return if v == nil then default() else v
   end
   local style = S.style()
   local changed = if type(all.styles) == "table" then all.styles[style.id] else nil
@@ -705,7 +740,7 @@ function S.get(key: string): any
   if v == nil then
     v = style.set[key]
   end
-  return if v == nil then d.default else v
+  return if v == nil then default() else v
 end
 
 function S.set(key: string, value: any)

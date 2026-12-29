@@ -4,10 +4,12 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.dont_write_bytecode = True
@@ -284,6 +286,7 @@ def test_t3_agents():
                     {"nativeThreadRef": {"nativeId": "native-" + thread}, "pendingBackgroundTasks": list(tasks)})))
 
         def item(thread, typ, **payload):
+            payload.setdefault("startedAt", ago(20))
             con.execute(pre + "turn_items VALUES (?,?,?,?,?,'running')", ("i", thread, typ, json.dumps(payload), thread + ":1"))
 
         run("long", "running", 3600)
@@ -351,9 +354,50 @@ def test_t3_agents():
             done = {x["session"].split(":")[0] for x in out[mode]["finished"]}
             assert done == {"busy", "devserver", "failed"}, (mode, done)
             assert next(x for x in out[mode]["live"] if x["session"] == "next")["runId"] == "next:1"
+            since = {x["session"]: round(time.time() - x["waitingSince"]) for x in out[mode]["live"] if "waitingSince" in x}
+            assert since.keys() == {s for s, waits in live.items() if waits}, (mode, since)
+            assert abs(since["subagent"] - 55) < 5 and abs(since["parent"] - 20) < 5, "since its run ended, or since it called the other thread"
             order = [bool(x.get("waiting")) for x in out[mode]["live"]]
             assert order == sorted(order), "working agents come first"
         assert [x["session"] for x in out["--fast"]["live"]] == [x["session"] for x in out["--days=30"]["live"]], "another order looks like a change"
+
+
+def test_big_log_lines():
+    """SolidCraft's agent gets screenshots, so one line of its log can be megabytes: the fast scan must still know the turn."""
+    with tempfile.TemporaryDirectory() as home:
+        path = home + "/.claude/projects/x/s.jsonl"
+        os.makedirs(os.path.dirname(path))
+
+        def add(typ, seconds, content, **message):
+            with open(path, "a") as f:
+                f.write(json.dumps({"type": typ, "entrypoint": "sdk-ts", "sessionId": "s", "cwd": "/x/work", "timestamp": ago(seconds),
+                                    "message": {"content": content, **message}}, separators=(",", ":")) + "\n")
+
+        def scans():
+            out = []
+            for mode in ("--fast", "--days=30"):
+                r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "vorsshell/scripts/agent-usage.py"), mode],
+                                   env={"HOME": home, "PATH": os.environ["PATH"]}, capture_output=True, text=True, check=True)
+                d = json.loads(r.stdout)
+                out.append(([(x["session"], x["project"], round(x["start"])) for x in d["live"]],
+                            [round(x["duration"]) for x in d["finished"]]))
+            (fast, news), (full, done) = out
+            assert fast == full, out
+            assert done == [1000] + news, "the fast scan leaves out what ended long ago"
+            return fast, news
+
+        add("user", 5000, "old")
+        add("assistant", 4000, [], stop_reason="end_turn")
+        add("user", 300, "hi")
+        start = round(time.time() - 300)
+        for i in range(3):
+            add("assistant", 200 - i, [{"type": "tool_use", "name": "mcp__solidcraft__screenshot"}], stop_reason="tool_use")
+            add("user", 200 - i, [{"type": "tool_result", "content": "x" * 300000}])
+            live, _ = scans()
+            assert len(live) == 1 and abs(live[0][2] - start) < 3, live
+        add("assistant", 100, [], stop_reason="end_turn")
+        live, done = scans()
+        assert live == [] and len(done) == 1 and abs(done[0] - 200) < 3, (live, done)
 
 
 def test_answer_guard():
@@ -385,6 +429,25 @@ def test_focus():
     assert pill.pick_window("claude", "proj", wins, procs) == "b"
     assert pill.pick_window("codex", "elsewhere", wins, procs) == "c"
     assert pill.pick_window("opencode", "proj", wins, procs) is None
+
+
+def test_phone():
+    assert pill.phone('{"act":"next"}', "/nowhere.sock") is None  # no plugin: no error
+    with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_UNIX) as s:
+        path, got = os.path.join(d, "s"), []
+        s.bind(path)
+        s.listen()
+
+        def plugin():
+            c, _ = s.accept()
+            with c:
+                while data := c.recv(4096):
+                    got.append(data)
+        t = threading.Thread(target=plugin)
+        t.start()
+        assert pill.phone('{"act":"next"}', path) is None
+        t.join(5)
+        assert b"".join(got) == b'{"act":"next"}'
 
 
 if __name__ == "__main__":

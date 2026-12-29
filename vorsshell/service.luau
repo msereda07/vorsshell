@@ -14,6 +14,7 @@
 
 local common = require("./lib/common.luau")
 local S = require("./lib/settings.luau")
+local player = require("./lib/player.luau")
 
 local pluginDir = noctalia.pluginDir() or "."
 local dataDir = noctalia.pluginDataDir() or "/tmp/vorsshell"
@@ -43,6 +44,7 @@ local eventSeq = noctalia.nowMs() -- not 0: the shared state remembers the last 
 
 local demoWorkingCount: number? = nil
 local demoWorkingFamilies: { string }? = nil
+local demoWaiting = false -- the preview agents only wait
 local demoInputItem: { [string]: any }? = nil
 local previewAnimWork: string? = nil
 local previewColorMode: string? = nil
@@ -248,8 +250,7 @@ local function writeWaveState()
   local cfg = readCfg()
   local effectiveCount = if demoWorkingCount ~= nil then demoWorkingCount else (liveData.count or 0)
   local effectiveInput = if demoInputItem ~= nil then 1 else (inputData.count or 0)
-  -- Waiting agents get a light that stands still, unless the user turned the light off.
-  local waiting = liveData.waiting and S.get("anim_working") ~= "none"
+  local active = if liveData.waiting then "waiting" else "working"
 
   -- One pulse, for whatever message is shown. After it ended, 0 seconds lets the light fade out in
   -- the color it had.
@@ -275,10 +276,10 @@ local function writeWaveState()
     effectiveInput,
     pulseSeq,
     pulse.seconds,
-    S.get("strength_working") / 100,
-    S.get("speed_working"),
+    S.get("strength_" .. active) / 100,
+    S.get("speed_" .. active),
     if noctalia.isDarkMode() then 1 else 0,
-    layerToken("working", previewAnimWork or (if waiting then "static_outline" else nil)),
+    layerToken(active, previewAnimWork),
     layerToken("input"),
     layerToken(pulse.event),
     common.COLOR_MODE_INDEX[effColorMode],
@@ -349,6 +350,7 @@ end
 
 local MAX_WAITING = 5
 local UPDATE_MS = 1000
+local PLAYER_MS = 500 -- while something plays
 local waiting: { any } = {} -- not shown yet, the oldest first
 local kept: { any } = {} -- stepped aside, the newest last
 local quietUntilMs = 0 -- a click leaves the pill empty for a moment, and a panel the time to close
@@ -361,8 +363,9 @@ local function push(list: { any }, msg: { [string]: any })
 end
 
 local pace = UPDATE_MS
+local playing = false -- a player, here or on the phone
 local function setPace()
-  local ms = if #waiting > 0 or (message ~= nil and not message.sticky) then 200 else UPDATE_MS
+  local ms = if #waiting > 0 or (message ~= nil and not message.sticky) then 200 elseif playing then PLAYER_MS else UPDATE_MS
   if ms ~= pace then
     pace = ms
     noctalia.setUpdateInterval(ms)
@@ -498,6 +501,32 @@ local function holdMessage(on: boolean)
     msg.expiresAtMs = math.max(msg.dueMs, msg.heldUntilMs)
     msg.seconds = (msg.expiresAtMs - msg.startedAtMs) / 1000 -- the light stays as long
     publishMessage()
+  end
+end
+
+-- ── The player ───────────────────────────────────────────────────────────────
+
+-- The layer that draws it is only there while there is something to draw, and a moment longer.
+local playerLayer = false
+local playerSeenMs = 0
+
+local function feedPlayer()
+  local now = noctalia.nowMs()
+  playing = player.feed(now)
+  setPace()
+  if type(noctalia.layer) ~= "table" then
+    return
+  elseif noctalia.state.get("player") ~= nil then
+    playerSeenMs = now
+    if not playerLayer and (tonumber(noctalia.state.get("pill_width")) or 0) > 0 then
+      playerLayer = true
+      noctalia.layer.show("player")
+    end
+  elseif playerLayer and now - playerSeenMs > 2000 then
+    playerLayer = false
+    for _, id in ipairs({ "player", "player_left", "player_right" }) do
+      noctalia.layer.hide(id)
+    end
   end
 end
 
@@ -830,6 +859,8 @@ local function publishLiveAndInput(cfg: { [string]: any })
         project = agent.project,
         title = agent.title,
         start = noctalia.nowMs() / 1000 - 60 * i,
+        waiting = demoWaiting,
+        waitingSince = noctalia.nowMs() / 1000 - 40 * i,
         color = familyHex(cfg, agent.family, agent.who),
       })
     end
@@ -842,7 +873,7 @@ local function publishLiveAndInput(cfg: { [string]: any })
   liveData.effectiveCount = effCount
   liveData.demo = demoWorkingCount ~= nil
   -- Working agents come first in the list.
-  liveData.waiting = not liveData.demo and effCount > 0 and displayItems[1].waiting == true
+  liveData.waiting = effCount > 0 and displayItems[1].waiting == true
   liveData.displayItems = displayItems
   noctalia.state.set("agents_live", liveData)
 
@@ -2396,6 +2427,7 @@ end
 
 local TRY_ACTIONS = {
   working = { "demo_working", { count = 3 } },
+  waiting = { "demo_working", { count = 1, waiting = true } },
   input = { "demo_input", { active = true } },
   finish = { "test_done", { now = true } },
   notification = { "test_notification", { now = true } },
@@ -2424,6 +2456,7 @@ handleCommand = function(action: string, args: { [string]: any })
       now = args.now,
     })
   elseif action == "demo_working" then
+    demoWaiting = args.waiting == true
     local fams = args.families
     if type(fams) == "table" and #fams > 0 then
       demoWorkingFamilies = fams
@@ -2522,7 +2555,7 @@ handleCommand = function(action: string, args: { [string]: any })
       local demo = TRY_ACTIONS[args.event]
       if demo ~= nil then
         handleCommand(demo[1], demo[2])
-        if args.event == "working" or args.event == "input" or args.event == "capture" then
+        if args.event == "working" or args.event == "waiting" or args.event == "input" or args.event == "capture" then
           noctalia.runAsync({ "sleep", "8" }, function()
             handleCommand("clear_previews", {})
           end, 10000)
@@ -2683,6 +2716,8 @@ handleCommand = function(action: string, args: { [string]: any })
         noctalia.notifyError("Shelf Pairing", tostring(r.error))
       end
     end)
+  elseif action == "player" then
+    player.act(args, feedPlayer)
   elseif action == "shelf_sync_confirm" then
     sendShelfSyncCtl({ cmd = "pair_confirm", token = args.token })
   elseif action == "shelf_sync_reject" then
@@ -2717,6 +2752,7 @@ function update()
   local cfg = readCfg()
 
   nextMessage()
+  feedPlayer()
 
   if keepAwakeActive and keepAwakeUntilMs > 0 and now >= keepAwakeUntilMs then
     stopKeepAwake()
@@ -2748,6 +2784,7 @@ local function applySettings()
   publishGamingStatus()
   publishLiveAndInput(cfg)
   publishCaptures()
+  feedPlayer()
   writeWaveState()
   ensurePillEvents()
   if cfg.fanProfileDefault ~= fanProfile and fanProfile == "auto" and cfg.fanProfileDefault ~= "auto" then
@@ -2818,6 +2855,8 @@ function onIpc(event, payload)
     else
       handleCommand("demo_working", { families = splitCsv(p) })
     end
+  elseif event == "demo-waiting" then
+    handleCommand("demo_working", { count = tonumber(payload) or 0, waiting = true })
   elseif event == "demo-input" then
     local p = noctalia.string.trim(tostring(payload or ""))
     if p == "" or p == "0" or p == "off" or p == "false" then
@@ -2887,6 +2926,9 @@ function onIpc(event, payload)
     else
       handleCommand("set_panel_glow", {})
     end
+  elseif event == "phone-media" then
+    player.phone(tostring(payload or ""))
+    feedPlayer()
   elseif event == "shelf-drag" then
     shelfDrag(tostring(payload or ""))
   elseif event == "shelf-converted" then
@@ -2920,6 +2962,9 @@ function onExit(_signal, _reason)
   if type(noctalia.layer) == "table" then
     noctalia.layer.hide("shelf_card")
     noctalia.layer.hide("shelf_strip")
+    noctalia.layer.hide("player")
+    noctalia.layer.hide("player_left")
+    noctalia.layer.hide("player_right")
   end
 end
 
@@ -2944,6 +2989,7 @@ noctalia.state.set("agent_finish", nil)
 noctalia.state.set("pill_capture", {})
 ensureWaveCompanion()
 ensurePillEvents()
+player.start()
 -- Configs of helpers that a crash left behind; without them those end.
 for _, name in ipairs(noctalia.listDir(dataDir) or {}) do
   if string.match(name, "^fanctl[-.]") or string.match(name, "^gpufans%-") or (string.match(name, "^shelfdrag%-") and dataDir .. "/" .. name ~= shelfDragCfgPath) then

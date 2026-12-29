@@ -6,8 +6,9 @@
 -- new in use > an agent asks > agents work > lyrics > idle. While the pointer is on the pill it shows
 -- more about the same thing. The microphone, the camera and a recording keep an icon in every text.
 --
--- A click answers a waiting agent, opens the latest notification, or opens VorsShell. A right
--- click opens the settings.
+-- A click opens the tab of the part it hits (`S.ITEMS`): the calendar for the clock, Hardware for the
+-- CPU. Elsewhere it answers a waiting agent, opens the latest notification, or opens VorsShell. A
+-- right click opens the settings.
 
 local common = require("./lib/common.luau")
 local S = require("./lib/settings.luau")
@@ -42,6 +43,7 @@ local tickMs: number = 1000
 local ENTER_MS, LEAVE_MS = 80, 150
 local onPill, onMessage = false, false -- the message panel covers the pill it grew out of
 local onMark: string? = nil -- the button of a recording or a share it is on
+local onPart: string? = nil -- the part of the text it is on, if a click on that opens something
 local onShelf = false -- on the shelf's part of the pill, which keeps the pointer to itself
 local shelfDueMs: number? = nil -- when the pointer has been there long enough to open the shelf
 local shelfQuietMs = 0 -- until then the pill moves under the pointer, so that does not count
@@ -52,12 +54,6 @@ local hovered = false
 local openedByHover = false -- the message panel, which then closes when the pointer leaves
 local askedSeq: any, blockedSeq: any = nil, nil -- the message to open; the one another panel keeps in the pill
 local heldSeq: any = nil -- the message that stays because of the pointer
-
-local function capsuleHeight(): number
-  local thickness = tonumber(noctalia.getSetting("bar.default.thickness")) or 38
-  local ratio = tonumber(noctalia.getSetting("bar.default.capsule_thickness")) or 0.92
-  return math.max(24, math.floor(thickness * ratio + 0.5))
-end
 
 -- The service ends a message and brings the next one. Ending it here first would show the clock in
 -- between, so only a message the service forgot (it was restarted) ends here.
@@ -144,9 +140,15 @@ local function trackSessions(event: string, items: { any })
   knownSessions[event] = current
 end
 
+-- Running and waiting agents are in one list, so they share its time.
 local function textVisible(event: string, now: number): boolean
   local sec = S.get("seconds_" .. event)
-  return sec == 0 or now - shownSince[event] < sec * 1000
+  return sec == 0 or now - shownSince[if event == "waiting" then "working" else event] < sec * 1000
+end
+
+-- Agents that wait count only when no agent works.
+local function activeEvent(): string
+  return if liveState.waiting then "waiting" else "working"
 end
 
 -- What the text is about right now; see lib/pill_view.luau for the fields.
@@ -173,13 +175,9 @@ local function currentText(now: number): { [string]: any }
   if inCount > 0 and (hovered or textVisible("input", now)) then
     return { event = "input", glyph = "help-circle", color = S.get("color_input"), items = displayInputItems(), count = inCount }
   end
-  if count > 0 and (hovered or textVisible("working", now)) then
-    return {
-      event = "working", glyph = "sparkles", color = visualsState.lightColor or "primary", items = displayLiveItems(), count = count,
-      waiting = liveState.waiting,
-      -- Most layouts have no status text, and without it waiting looks like working.
-      layout = if liveState.waiting then { left = { "icons" }, center = { "status" }, right = { "clock" } } else nil,
-    }
+  local active = activeEvent()
+  if count > 0 and (hovered or textVisible(active, now)) then
+    return { event = active, glyph = S.EVENT[active].glyph, color = visualsState.lightColor or "primary", items = displayLiveItems(), count = count }
   end
   local idle = pillView.idleContext()
   idle.lyric = lyricsLine()
@@ -192,7 +190,7 @@ local function lightOn(now: number): boolean
     return S.get("anim_" .. event) ~= "none"
   end
   local event = visibleEvent(now)
-  return (activeCount() > 0 and on("working"))
+  return (activeCount() > 0 and on(activeEvent()))
     or (needsInputCount() > 0 and on("input"))
     or (isFinishVisible(now) and on("finish"))
     or (event ~= nil and on(event.kind))
@@ -264,6 +262,15 @@ local function markPointer(key: string, entered: boolean)
   pointerMoved()
 end
 
+local function partPointer(id: string, entered: boolean)
+  if entered then
+    onPart = id
+  elseif onPart == id then
+    onPart = nil
+  end
+  pointerMoved()
+end
+
 local function stopCapture(item: { [string]: any })
   common.sendServiceCmd("stop_capture", { kind = item.kind, app = item.app })
 end
@@ -276,7 +283,7 @@ end
 -- How many items are parked, as a part of the pill's text, when the shelf lives in the pill.
 local function shelfPart(event: string): { [string]: any }?
   local prefs, items = shelfPrefs(), noctalia.state.get("shelf_items")
-  local brief = event ~= "idle" and event ~= "working" and event ~= "input"
+  local brief = event ~= "idle" and event ~= "working" and event ~= "waiting" and event ~= "input"
   if brief or type(items) ~= "table" or #items == 0 or prefs.showBadge == false or prefs.openOn == "off" or not common.shelfInPill(prefs) then
     return nil
   end
@@ -312,11 +319,90 @@ local function showCard(event: string)
   end
 end
 
+-- ── The card of the player ───────────────────────────────────────────────────
+
+-- The card (layer_player.luau) covers the pill and shows a copy of it. Another script draws that one, so
+-- it gets numbers for the callbacks and sends them back.
+local hereOutput = barWidget.outputName()
+local playerOpen = noctalia.state.get("player_open") == hereOutput
+local mirrorCalls: { any } = {}
+local inMirror = false -- the pointer is on the copy
+local lastPlayerMain: boolean? = nil
+local lastWidthNow: number? = nil
+local lastMirror: { [string]: any }? = nil
+
+local function mirrorOf(node: any): any
+  local copy = { type = node.type, props = {}, children = {} }
+  for name, v in pairs(node.props) do
+    if type(v) == "function" then
+      table.insert(mirrorCalls, v)
+      v = { act = #mirrorCalls }
+    end
+    copy.props[name] = v
+  end
+  for _, child in ipairs(node.children) do
+    table.insert(copy.children, mirrorOf(child))
+  end
+  return copy
+end
+
+local function sameValue(a: any, b: any): boolean
+  if a == b then
+    return true
+  elseif type(a) ~= "table" or type(b) ~= "table" then
+    return false
+  end
+  for k, v in pairs(a) do
+    if not sameValue(v, b[k]) then
+      return false
+    end
+  end
+  for k in pairs(b) do
+    if a[k] == nil then
+      return false
+    end
+  end
+  return true
+end
+
+-- Tells the player's layer how wide the pill is right now, whether the pointer on it opens the card, and
+-- while that is open what the pill looks like. Something urgent and what is in use keep the pill.
+local function showPlayer(event: string, w: number, pill: any, lit: boolean)
+  local here = hereOutput
+  local calm = event == "idle" or event == "working" or event == "waiting"
+  local on = pointerIn and not onShelf and onMark == nil and calm and #captures == 0
+  if on ~= lastPlayerMain then
+    lastPlayerMain = on
+    noctalia.state.set("player_main", { output = here, on = on })
+  end
+  if w ~= lastWidthNow then
+    lastWidthNow = w
+    noctalia.state.set("pill_width_now", w)
+  end
+  if playerOpen then
+    mirrorCalls = {}
+    local tree = mirrorOf(pill)
+    tree.props.border, tree.props.borderWidth = nil, nil -- the card has one
+    -- Omit the wave pixelStream when idle so hovering the player never connects a duplicate socket.
+    if not lit and #tree.children == 2 and tree.children[1].props.key == "wave" then
+      table.remove(tree.children, 1)
+      if tree.children[1] ~= nil then
+        tree.children[1].props.translateY = 0
+      end
+    end
+    local nextMirror = { output = here, w = w, tree = tree }
+    if not sameValue(nextMirror, lastMirror) then
+      lastMirror = nextMirror
+      noctalia.state.set("pill_mirror", nextMirror)
+    end
+  end
+end
+
 local function renderPill()
   local now = noctalia.nowMs()
   local count = activeCount()
   local inCount = needsInputCount()
-  local pillH = capsuleHeight()
+  local pillH = common.capsuleHeight()
   if pointerIn ~= hovered and now - pointerSinceMs >= (if pointerIn then ENTER_MS else LEAVE_MS) then
     hovered = pointerIn
   end
@@ -329,7 +415,7 @@ local function renderPill()
   ctx.captures = captures
   ctx.now = now
   ctx.actions, ctx.pointed = hovered or onMark ~= nil, onMark
-  ctx.onMark, ctx.onStop = markPointer, stopCapture
+  ctx.onMark, ctx.onStop, ctx.onPart = markPointer, stopCapture, partPointer
   ctx.shelf = shelfPart(ctx.event)
   if ctx.shelf == nil then
     onShelf, shelfDueMs = false, nil
@@ -347,7 +433,7 @@ local function renderPill()
     barWidget.render(ui.column({ align = "center", justify = "center", gap = 3, paddingV = 6 }, {
       ui.glyph({ name = if used ~= nil then used.glyph elseif idle then "clock" else ctx.glyph, size = 15, color = if used ~= nil then used.color else col }),
       ui.label({
-        text = if ctx.event == "input" then ("?" .. tostring(inCount)) elseif ctx.event == "working" then tostring(count) else noctalia.formatTime("{:%H:%M}"),
+        text = if ctx.event == "input" then ("?" .. tostring(inCount)) elseif ctx.event == "working" or ctx.event == "waiting" then tostring(count) else noctalia.formatTime("{:%H:%M}"),
         fontSize = 11,
         fontWeight = "semibold",
         color = col,
@@ -415,13 +501,16 @@ local function renderPill()
   }
   -- The bar capsule has no border of its own (`capsule_border_width = 0.0`), so the idle one is
   -- drawn here and goes away the moment the light takes over.
+  local lit = lightOn(now)
   local capsuleBorder = tonumber(noctalia.getSetting("widget.vorsshell.capsule_border_width")) or 0
-  if capsuleBorder <= 0 and not lightOn(now) then
+  if capsuleBorder <= 0 and not lit then
     pillProps.border = "outline_variant"
     pillProps.borderWidth = 1
   end
 
-  barWidget.render(ui.column(pillProps, layers))
+  local pill = ui.column(pillProps, layers)
+  barWidget.render(pill)
+  showPlayer(ctx.event, w, pill, lit)
 end
 
 -- ── Full message ─────────────────────────────────────────────────────────────
@@ -538,24 +627,27 @@ noctalia.state.watch("gaming_status", function(val)
   end
 end)
 
--- Toggled from this widget so that the panel grows out of the pill (the floating one does not).
-local function toggleHub()
-  local how = common.openAs()
-  if how ~= "tab" then
-    noctalia.togglePanel(common.hubPanelId(how))
-    return
-  end
-  local extraId = common.mountedExtraTabId()
+-- Panels are toggled from this widget so that they grow out of the pill (the floating one does not).
+local function toggleControlCenter(tab: string)
   if noctalia.togglePanelWithContext ~= nil then
-    noctalia.togglePanelWithContext("control-center", extraId)
+    noctalia.togglePanelWithContext("control-center", tab)
     return
   end
   -- Older shell: toggle Control Center from here so it still grows out of the pill, then switch
-  -- it to our tab in place (`panel-open` on an open panel only changes its tab).
+  -- its tab in place (`panel-open` on an open panel only changes its tab).
   local shown = noctalia.state.get("hub_embedded_open") == true
   noctalia.togglePanel("control-center")
   if not shown then
-    noctalia.runAsync({ "noctalia", "msg", "panel-open", "control-center", extraId })
+    noctalia.runAsync({ "noctalia", "msg", "panel-open", "control-center", tab })
+  end
+end
+
+local function toggleHub()
+  local how = common.openAs()
+  if how == "tab" then
+    toggleControlCenter(common.mountedExtraTabId() :: string)
+  else
+    noctalia.togglePanel(common.hubPanelId(how))
   end
 end
 
@@ -646,7 +738,7 @@ end
 pointerMoved = function()
   -- The button of a mark keeps the hover text, but does not ask for it: the pill would grow, and the
   -- button would move away from under the pointer.
-  local there = onPill or onMessage or onShelf
+  local there = onPill or onMessage or onShelf or onPart ~= nil or inMirror
   if common.shelfInPill(shelfPrefs()) and noctalia.state.get("shelf_pointer") ~= (there or onMark ~= nil) then
     noctalia.state.set("shelf_pointer", there or onMark ~= nil) -- scripts/shelf-drag then stays out of the way
   end
@@ -700,6 +792,22 @@ function onClick()
     return
   end
 
+  if finished and (finishState :: any).sticky then
+    common.sendServiceCmd("dismiss_finish")
+  end
+  local part = if onPart ~= nil then S.ITEMS[onPart] else nil
+  if part ~= nil and part.cc ~= nil then
+    toggleControlCenter(part.cc)
+    return
+  elseif part ~= nil then
+    common.requestHubTab(part.tab)
+    toggleHub()
+    return
+  elseif event ~= nil and event.kind == "connection" then
+    toggleControlCenter(if string.find(tostring(event.id), "^bluetooth/") then "bluetooth" else "network")
+    return
+  end
+
   if inCount > 0 and not finished then
     local first = displayInputItems()[1]
     if inCount == 1 and first ~= nil and first.answerable ~= true then
@@ -708,9 +816,6 @@ function onClick()
     end
   end
 
-  if finished and (finishState :: any).sticky then
-    common.sendServiceCmd("dismiss_finish")
-  end
   local hasActivity = (activeCount() > 0) or (inCount > 0) or finished
   if S.get("agent_popup_enabled") and hasActivity then
     noctalia.togglePanel(common.PLUGIN_ID .. ":menu")
@@ -726,6 +831,29 @@ function onRightClick()
   common.requestHubTab("settings")
   toggleHub()
 end
+
+-- The pointer and the clicks on the copy of the pill in the player's card.
+noctalia.state.set("pill_mirror_act", nil)
+noctalia.state.watch("pill_mirror_act", function(val)
+  if type(val) ~= "table" or val.output ~= barWidget.outputName() then
+    return
+  elseif val.act == "click" then
+    onClick()
+  elseif val.act == "over" then
+    inMirror = val.args[1] == true
+    pointerMoved()
+  elseif mirrorCalls[val.act] ~= nil then
+    mirrorCalls[val.act](val.args[1], val.args[2])
+  end
+end)
+noctalia.state.watch("player_open", function(val)
+  playerOpen = val == hereOutput
+  if not playerOpen then
+    inMirror = false
+    lastMirror = nil
+  end
+  pointerMoved()
+end)
 
 -- Boot
 S.load()

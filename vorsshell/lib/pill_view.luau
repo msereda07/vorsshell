@@ -72,15 +72,15 @@ local function statusText(ctx: { [string]: any }): string
     return if ctx.up == false then "Disconnected" else "Connected"
   elseif ctx.event == "input" then
     return if ctx.count <= 1 then "Needs input" else (tostring(ctx.count) .. " need input")
-  elseif ctx.waiting then
+  elseif ctx.event == "waiting" then
     return if ctx.count <= 1 then "Waiting" else (tostring(ctx.count) .. " waiting")
   end
   return if ctx.count <= 1 then "Working" else (tostring(ctx.count) .. " working")
 end
 
--- When the agent started, or when it asked. 0: not known.
+-- When the agent started, or for one that asks or waits, when that began. 0: not known.
 local function since(item: { [string]: any }, event: string): number
-  return tonumber(if event == "input" then (item.createdAt or item.last or item.start) else item.start) or 0
+  return tonumber(if event == "input" then (item.createdAt or item.last or item.start) elseif event == "waiting" then item.waitingSince else item.start) or 0
 end
 
 -- What is in use, in words. An app that records may also just share the screen.
@@ -207,20 +207,22 @@ local function uptime(): string
   return if sec ~= nil then common.formatDuration(sec) else ""
 end
 
--- The next appointment of this week, or the one that is going on.
+-- The next event, or the one that is going on, and how long until it starts. An all-day event that
+-- has begun does not count: it would hide the day's appointments.
 local function agenda(now: number): string
   local soon: { [string]: any }? = nil
   for _, e in ipairs(noctalia.calendarEvents() or {}) do
-    if not e.allDay and e.endMs > now and e.startMs < now + 7 * 864e5 and (soon == nil or e.startMs < (soon :: any).startMs) then
+    if e.endMs > now and not (e.allDay and e.startMs <= now) and (soon == nil or e.startMs < (soon :: any).startMs) then
       soon = e
     end
   end
   if soon == nil then
     return "Nothing planned"
   end
-  local start = soon.startMs / 1000
-  local isToday = noctalia.formatTime("{:%F}", start) == noctalia.formatTime("{:%F}")
-  return noctalia.formatTime(if isToday then "{:%H:%M}" else "{:%a %H:%M}", start) .. " " .. tostring(soon.title)
+  -- Only the largest unit: 6d, 4h, 30m.
+  local m = math.max(0, math.ceil((soon.startMs - now) / 6e4))
+  local left = if m <= 0 then "now" elseif m >= 1440 then math.floor(m / 1440) .. "d" elseif m >= 60 then math.floor(m / 60) .. "h" else m .. "m"
+  return tostring(soon.title) .. " · " .. left
 end
 
 -- Some sensors only start once they are asked for, so do that before the pointer comes. The GPU's
@@ -523,7 +525,7 @@ end
 -- (the other text's `dotsAt`), at (0 = still the other text, 1 = fully here), slot }.
 
 -- ctx: event, seq, count, items (agents), glyph, color, message, title, body, app, up, duration,
--- lyric, gaming, now, room (what the marks take from the pill's width), shelf ({ count, over, onClick,
+-- lyric, gaming, now, onPart(id, entered) (the pointer is on a part that opens something), room (what the marks take from the pill's width), shelf ({ count, over, onClick,
 -- onHover } when it is a part of the pill), and from a peek: layout, idleWidth, maxWidth, stretch (as
 -- wide as allowed).
 local function laneView(ctx: { [string]: any }, layout: { [string]: { string } }): { [string]: any }
@@ -553,8 +555,9 @@ local function laneView(ctx: { [string]: any }, layout: { [string]: { string } }
         if prev ~= nil and prev.text and piece.text then
           table.insert(row, { w = 4, sep = true, node = function(_, dx: number)
             return ui.label({ key = "pill-sep-" .. id, text = "·", fontSize = 12, color = ctx.textColor, opacity = 0.6, translateX = dx })
-          end })
+          end, id = id })
         end
+        piece.id = id
         table.insert(row, piece)
       end
     end
@@ -621,25 +624,53 @@ local function laneView(ctx: { [string]: any }, layout: { [string]: { string } }
 
   view.build = function(w: number, h: number, above: number, m: { [string]: any }): { any }
     local out = {}
-    for _, lane in ipairs(S.LANES) do
+    -- Only the topmost lane under the pointer hears of it. So the center goes first, as wide as the
+    -- pill, and the sides lie over it with no more than the room next to its text.
+    local center = rowWidth(built.center, k)
+    for _, lane in ipairs({ "center", "left", "right" }) do
       local row = built[lane]
       if #row > 0 then
-        local nodes = {}
+        local laneW = w
+        if lane ~= "center" then
+          local other = built[if lane == "left" then "right" else "left"]
+          local free = if center > 0 then (w - center - LANE_GAP) / 2
+            elseif lane == "right" and #other > 0 then 0
+            else w - (if #other > 0 then rowWidth(other, k) + pad + LANE_GAP / 2 else 0)
+          laneW = math.min(w, math.max(free, rowWidth(row, k) + pad + LANE_GAP / 2))
+        end
+        -- One box per part, as high as the pill and with half of the gaps in it, so that the pointer is
+        -- always on one of them. Without `onClick` a click still goes to the pill, right clicks too.
+        local nodes, parts = {}, nil
         for i, piece in ipairs(row) do
           local cut = if piece.wrap then piece.w * k elseif piece.flex and k < 1 then math.max(24, piece.w * k + 8) else nil
-          table.insert(nodes, piece.node(cut, if lane == "center" then side(i, #row) * m.part else 0, m.hideDots))
+          if i == 1 or row[i - 1].id ~= piece.id then
+            local id = piece.id
+            local item = S.ITEMS[id]
+            parts = {}
+            table.insert(nodes, ui.row({
+              key = "part-" .. id,
+              height = h,
+              align = "center",
+              paddingH = GAP / 2,
+              gap = GAP,
+              onHover = if ctx.onPart ~= nil and item ~= nil and (item.tab or item.cc) ~= nil then function(entered)
+                ctx.onPart(id, tostring(entered) == "true")
+              end else nil,
+            }, parts))
+          end
+          table.insert(parts, piece.node(cut, if lane == "center" then side(i, #row) * m.part else 0, m.hideDots))
         end
         table.insert(out, ui.row({
           key = "lane-" .. lane .. m.slot,
-          width = w,
+          width = laneW,
           height = h,
-          translateX = m.dx + (if lane == "left" then -m.part elseif lane == "right" then m.part else 0),
+          translateX = m.dx + (if lane == "left" then -m.part elseif lane == "right" then w - laneW + m.part else 0),
           translateY = m.dy - (above + #out * h),
           opacity = m.opacity,
           align = "center",
           justify = if lane == "left" then "start" elseif lane == "right" then "end" else "center",
-          paddingH = pad,
-          gap = GAP,
+          paddingH = pad - GAP / 2,
+          gap = 0,
         }, nodes))
       end
     end
@@ -770,8 +801,8 @@ local function textView(ctx: { [string]: any }, hovered: boolean): { [string]: a
     return normal
   end
   local fit = S.get("hover_size") == "fit"
-  local what = S.get("hover_dots")
-  if ctx.event == "working" and what ~= "off" and #ctx.items > 0 then
+  local what = if S.DOTS[ctx.event] ~= nil then S.get(S.DOTS[ctx.event]) else "off"
+  if what ~= "off" and #ctx.items > 0 then
     return spreadView(ctx, what, normal.width, fit)
   end
   local more = S.get("hover_" .. ctx.event)
@@ -809,8 +840,8 @@ end
 
 -- A critically damped spring: starts and stops softly, also when the target changes. Returns
 -- whether it still moves.
-local function spring(s: { [string]: number }, target: number, ms: number): boolean
-  local w = 6.6 / S.get("transition_ms")
+function V.spring(s: { [string]: number }, target: number, ms: number, durationMs: number?): boolean
+  local w = 6.6 / (durationMs or S.get("transition_ms"))
   local off = s.at - target
   local push = (s.speed + w * off) * ms
   local fade = math.exp(-w * ms)
@@ -874,9 +905,9 @@ function V.swapper()
       old = nil
     end
 
-    local grows = spring(size, (cur :: any).width, ms)
+    local grows = V.spring(size, (cur :: any).width, ms)
     for where, s in pairs(sides) do
-      grows = spring(s, wants[where].width, ms) or grows
+      grows = V.spring(s, wants[where].width, ms) or grows
     end
     target = (cur :: any).width + wants.left.width + wants.right.width
     moving = old ~= nil or grows or view.key ~= (cur :: any).key

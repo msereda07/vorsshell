@@ -220,6 +220,13 @@ function M.convertFormats(item: { [string]: any }): { string }
   return if formats ~= nil and noctalia.commandExists("ffmpeg") then formats else {}
 end
 
+-- How high the pill is.
+function M.capsuleHeight(): number
+  local thickness = tonumber(noctalia.getSetting("bar.default.thickness")) or 38
+  local ratio = tonumber(noctalia.getSetting("bar.default.capsule_thickness")) or 0.92
+  return math.max(24, math.floor(thickness * ratio + 0.5))
+end
+
 function M.sendServiceCmd(action: string, args: { [string]: any }?)
   local prev = noctalia.state.get("service_cmd")
   local seq = (if type(prev) == "table" and type(prev.seq) == "number" then prev.seq else 0) + 1

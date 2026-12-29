@@ -12,11 +12,13 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - `vorsshell/panel_menu.luau` — optional quick popup on pill click while an agent is working/waiting/done (`agent_popup_enabled`, off by default; `menu_glow`); when it is off the glow goes around the hub or the whole Control Center (`panel_glow`).
 - `vorsshell/layer_shelf_{strip,card}.luau` — `[[layer]]` edge strip and the shelf card it opens. `vorsshell/panel_shelf.luau` — the shelf out of the pill (entries `shelf_s/m/l`, one per height). Both only wrap `lib/shelf_view.luau`; see "Shelf".
 - `vorsshell/layer_captures.luau` — `[[layer]]` below the pill that lists what is in use while the pointer is on it; see "Microphone, camera, screen".
+- `vorsshell/lib/player.luau`, `vorsshell/layer_player.luau`, `vorsshell/layer_player_{left,right}.luau` — what plays, in a pill on each side of the main one, and the card they gather into; see "Player".
 - `vorsshell/panel_{agents,system,utilities,tools}.luau` — optional standalone individual tab panels.
-- `vorsshell/lib/{common,settings,pill_view,ui_helpers,shelf_view,question_card,tab_agents,tab_settings,tab_system,tab_gaming,tab_utilities,tab_shelf,tab_tools,tab_docker}.luau` — shared modules. `tab_utilities` takes a `section` (one tool) or nil (all); `tab_tools` is only Ports.
+- `vorsshell/lib/{common,settings,pill_view,player,ui_helpers,shelf_view,question_card,tab_agents,tab_settings,tab_system,tab_gaming,tab_utilities,tab_shelf,tab_tools,tab_docker}.luau` — shared modules. `tab_utilities` takes a `section` (one tool) or nil (all); `tab_tools` is only Ports.
 - `vorsshell/shortcut_gaming.luau` — Gaming Mode Control Center tile.
-- `vorsshell/scripts/` — `agent-usage.py`, `pill_wave.c`, `pill-wave.py`, `sys-fanctl`, `sys-gaming`, `sys-gcc`, `tool-sys`, `sys-docker` (see "Docker"), `pill-tool` (notification/connection events, microphone/camera/recording use, stopping a recording or a screen share, answering T3 questions, focusing agent windows), `shelf-tool`, `shelf-drag` (notices files dragged to the shelf, see "Shelf"), `shelf-sync` (paired-device sync: mTLS + 6-digit code, off by default, TCP 47850 / UDP 47851; no external binaries, the shell's PATH has no `openssl`).
+- `vorsshell/scripts/` — `agent-usage.py`, `pill_wave.c`, `pill-wave.py`, `sys-fanctl`, `sys-gaming`, `sys-gcc`, `tool-sys`, `sys-docker` (see "Docker"), `pill-tool` (notification/connection events, microphone/camera/recording use, stopping a recording or a screen share, answering T3 questions, focusing agent windows, the buttons of the phone's player), `shelf-tool`, `shelf-drag` (notices files dragged to the shelf, see "Shelf"), `shelf-sync` (paired-device sync: mTLS + 6-digit code, off by default, TCP 47850 / UDP 47851; no external binaries, the shell's PATH has no `openssl`).
 - `vorsshell/resources/agent-prices.json` — model pricing table.
+- `assets/` — logo and pictures for `README.md`. They were recorded in a headless Umbriel with made-up data; never use shots of the real desktop, they show private projects.
 - `tests/` — `test_fanctl.py`, `test_gaming.py`, `test_gcc.py`, `test_shelf_sync.py`, `test_pill.py`, `test_docker.py`, `test_shelf_drag.py` (a real drag in a headless Umbriel), `test_ui.py` (renders every entry on a fake host).
 
 ## Settings
@@ -24,11 +26,12 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - Never write Noctalia's config (`noctalia msg config-set`, manifest `[[setting]]`): Noctalia then reloads the plugin's panels and the open panel closes.
 - "Look" settings (animations, colors, text, seconds) are saved per style under `styles.<id>`; the rest is top level. Only values that differ from the style's defaults are saved.
 - Styles are in `S.STYLES` (Google, Google old, Apple, Minimal, Custom). `anims` is what the style's pickers offer, `set` its defaults. Every default text layout must also be in `S.LAYOUTS`; the UI test checks that.
-- Per event (`S.EVENTS`: idle, working, input, finish, notification, connection, capture) the keys are `anim_`, `text_`, `color_`, `seconds_`, `speed_` and `strength_<event>`. Only `capture` has no `color_capture`: its colors are per thing in use (`S.CAPTURES`: `color_screen`, `color_camera`, `color_mic`), and a pill event names its color in `colorKey`. `seconds_` 0 means "until it is over".
+- Per event (`S.EVENTS`: idle, working, waiting, input, finish, notification, connection, capture) the keys are `anim_`, `text_`, `color_`, `seconds_`, `speed_` and `strength_<event>`. `working` and `waiting` have no color of their own, they use the agents' (`color_source`). `capture` has no `color_capture` either: its colors are per thing in use (`S.CAPTURES`: `color_screen`, `color_camera`, `color_mic`), and a pill event names its color in `colorKey`. `seconds_` 0 means "until it is over".
+- `like` in a `def` names another setting whose value counts until this one is set. The tuning of `waiting` follows `working` that way.
 - A new setting: add a `def` to the right list in `lib/settings.luau` (`S.BEHAVIOR` for the pill, `S.PAGES` for the rest); the Settings tab draws it. A setting per event goes in a column of `eventRow` in `lib/tab_settings.luau`.
 - The Settings tab has one level: pages (Pill, Agents, ...), then cards. No sub-pages, tabs or "more" sections. The Pill page is: open as, style, animations, then the cards Default, Hover, In use (the marks) and Behavior, with one row per event. The parts of a text and the tuning of a light open under their row, one row at a time.
 - The first start imports values from the old Noctalia config (`MOVED` and `S.load`).
-- Hover text: `hover_<event>` holds its lanes (same editor and parts as `text_<event>`), `S.HOVER_LAYOUTS` its ready-made ones, the first being the default. `hover_dots` other than `off` replaces it for working agents. An empty layout means the pill does not change on hover.
+- Hover text: `hover_<event>` holds its lanes (same editor and parts as `text_<event>`), `S.HOVER_LAYOUTS` its ready-made ones, the first being the default. `hover_dots` other than `off` replaces it for working agents, `hover_dots_waiting` for waiting ones (`S.DOTS`). An empty layout means the pill does not change on hover.
 - `hover_size` is how the pill grows: `fit` (not at all), `expand` (sideways) or `full` (sideways, and a message opens completely). Only messages open in full.
 - A new animation: add it to `pill_wave.c`, to `ANIM_OPTIONS` in `lib/common.luau` (same number) and to the styles that should offer it.
 
@@ -66,9 +69,10 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 
 ## Agents
 - The fast and the full scan of `agent-usage.py` must return the same agents in the same order, or the pill flips between them. `test_t3_agents` in `tests/test_pill.py` checks both.
+- Both read a log with `scan_file`, which goes on where it stopped (the fast one keeps its place in `agent-live.json.gz`). Never judge a turn by the end of a log: SolidCraft's agent gets screenshots, and one such line is megabytes (`test_big_log_lines`).
 - T3 Code's database is the only source for its agents. Claude marks T3's log lines with `"entrypoint":"t3-code"` (also in the copies it makes to compact a chat); for other providers the native session id is in `provider_threads`. Never match by project name: T3 works in worktrees with other folder names.
 - Follow T3's own sidebar. `waiting` on a live item means "Waiting" there: the run ended but a subagent or awaited command goes on, or it only waits for another thread. A command with `needsUserAction` counts as needs input. Runs with `idleCompaction` are hidden.
-- Waiting agents are last in `agents_live.items` and count only when no agent works; the light is then a still outline.
+- Waiting agents are last in `agents_live.items` and count only when no agent works; the pill event is then `waiting` instead of `working` (its light is a still outline by default). `waitingSince` is when the run ended or called the other thread; the part `elapsed` shows it as "Wait time".
 
 ## Opening panels from the pill
 - "Open VorsShell as" (`open_as`): `tab` opens Control Center on the VorsShell tab, so Noctalia's sidebar comes first and the VorsShell rail second (without a mounted tab it opens the standalone hub); `pill` opens the standalone hub; `float` opens the same panel in the middle of the screen, where the pill stays visible. A right click on the pill opens the Settings tab.
@@ -94,7 +98,9 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - Only the topmost input area under the pointer gets `onHover`. `ui.pixelStream`, `ui.scroll` and its scroll bar are input areas without one, so in the message panel something with `onHover` lies over each of them. A spot that reports nothing closes the message.
 
 ## Pill content
-- Priority in `island.luau`: message > needs input > working > lyrics > idle clock.
+- Priority in `island.luau`: message > needs input > working or waiting > lyrics > idle clock.
+- A click opens the tab of the part it hits: `tab` (VorsShell) or `cc` (Control Center) in `S.ITEMS`. The part only reports the pointer (`onHover` → `partPointer`) and has no `onClick`, so left and right clicks still reach the pill's own `onClick`/`onRightClick`.
+- The host gives the pointer to the topmost node there, even one without a callback. So a lane must not lie over another lane's text: the center lane is first and as wide as the pill, the sides get only the room next to it (`view.build` in `laneView`).
 - Messages (finished, notification, connection, capture) take turns; "Messages" in `service.luau` alone decides which one shows. Start one with `addMessage`, end one with `dismissMessage` or `dropMessages`, never by writing `agent_finish` or `pill_event`.
 - Each message has at least `min_seconds`, then the next one takes its place. One that stays until it is clicked (`seconds_` 0, `sticky`) steps aside and comes back after the others. Previews (`test`, `now`) do not wait.
 - The service ends a message, not the island (`LATE_MS` is only for a service that is gone), or the clock shows for a moment between two.
@@ -102,6 +108,17 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
 - The wave companion has one shared pulse: `writeWaveState` picks the finish or event color/animation. An animation is sent as `number:strength:speed`.
 - The island sets state `pill_width`, because the companion draws dots and bars for a known width.
 - Only one panel can be open, so a full message stays a line in the pill while the user has a panel open.
+
+## Player
+- `P.feed()` in `lib/player.luau` runs in the service. It reads Noctalia's player and the phone's, chooses one, and publishes state `player` (only on news: scripts count the position on with `P.position`) and `player_lyrics`. The service shows the layer `player` only while there is a track.
+- `layer_player.luau` draws both side pills and the card in one layer that lets clicks through until the card is open. The layers `player_left` and `player_right` are invisible, have no module requires, and only report the pointer. They are placed once nothing moves, so a movement that never ends also breaks the hover. The card has a pin button (`key = "pin"`) that keeps it open and shrinks the `player` layer to the exact card bounds (hiding `player_left`/`player_right`) so clicks outside pass through to underlying windows; messages/shelf temporarily step it aside and playback ending unpins it.
+- Keep `fontSize`, glyph `size`, `maxWidth`, and `ui.image` dimensions fixed across animations in `layer_player.luau` (scale the cover with `scaleX`/`scaleY` and crossfade fixed pill/card labels) so Noctalia's Pango/Cairo/texture caches hit every frame; drive frame ticks only while springs move, not during hover dwell/leave timers.
+- The card covers the main pill and shows a copy of it: while state `player_open` names its monitor, the island publishes `pill_mirror` (the nodes, with numbers for the callbacks; omitting `ui.pixelStream` while idle so hovering never connects a duplicate wave socket) and gets the clicks and the pointer back through `pill_mirror_act`. A right click does not reach the copy, only `ui.button` and `ui.pixelStream` can take one.
+- The main pill opens the card only while it is calm (`showPlayer` in `island.luau`): a message, a question and the marks of what is in use keep their own hover. The card stays closed over an open panel.
+- The host calls a slider's `onChange` also for a value that the script itself has set. Use `slider()` in `layer_player.luau`, which ignores those, or closing the card sets the old volume again.
+- The host cannot measure text for a script, so `P.width` has the widths of the bar's font. Another font only makes the pills a bit too wide or cuts the text.
+- Lyrics come from lrclib.net, matched by length. What a browser plays is looked up only when it looks like a song (`P.song`), so that the titles of other videos stay here.
+- The phone's player comes from the TwinDesk plugin "Audio sync" through the IPC event `phone-media`: `{app, title, artist, album, playing, position, duration, art, here, speakers, speaker, volume}`, times in milliseconds, `{}` when it is over. `here` means that its sound comes out of this computer, and only tracks with `here = true` are displayed. The buttons go back with `pill-tool phone <json>` over its socket.
 
 ## Microphone, camera, screen
 - `pill-tool events` sends everything in use as one list (`{"t":"capture","items":[...]}`) each time it changes. The service filters it into state `pill_capture` and starts a `capture` event for what is new.
@@ -129,9 +146,11 @@ VorsShell is a native **Noctalia v5** Luau plugin (`id = "msereda07/vorsshell"`,
   - `noctalia msg plugin msereda07/vorsshell:service all demo-working 3`
   - `noctalia msg plugin msereda07/vorsshell:service all preview-color-mode splits`
   - `noctalia msg plugin msereda07/vorsshell:service all preview-anim wave_around`
+  - `noctalia msg plugin msereda07/vorsshell:service all demo-waiting 1`
   - `noctalia msg plugin msereda07/vorsshell:service all demo-input VorsShell`
   - `noctalia msg plugin msereda07/vorsshell:service all test-done "VorsShell"`
   - `noctalia msg plugin msereda07/vorsshell:service all test-capture mic` (or `camera`, `screen`; until `clear-previews`)
+  - `noctalia msg plugin msereda07/vorsshell:service all phone-media '{"title":"Song","artist":"Band","playing":true,"duration":200000,"position":0,"here":true}'` (until `phone-media '{}'`)
   - `noctalia msg plugin msereda07/vorsshell:service all clear-previews`
   - `noctalia msg plugin msereda07/vorsshell:service all shelf-toggle`
   - `noctalia msg panel-toggle control-center vorsshell`

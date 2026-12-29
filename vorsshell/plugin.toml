@@ -190,6 +190,44 @@ exclusive_zone = 0
 keyboard = "none"
 output = "focused"
 
+# What plays, on both sides of the pill and as a card. The size is also in layer_player.luau.
+[[layer]]
+id = "player"
+entry = "layer_player.luau"
+layer = "top"
+anchors = ["top"]
+width = 1240
+height = 340
+exclusive_zone = -1
+keyboard = "none"
+click_through = true
+output = "all"
+visible = false
+
+[[layer]]
+id = "player_left"
+entry = "layer_player_left.luau"
+layer = "top"
+anchors = ["top", "left"]
+width = 100
+height = 35
+exclusive_zone = -1
+keyboard = "none"
+output = "all"
+visible = false
+
+[[layer]]
+id = "player_right"
+entry = "layer_player_right.luau"
+layer = "top"
+anchors = ["top", "left"]
+width = 100
+height = 35
+exclusive_zone = -1
+keyboard = "none"
+output = "all"
+visible = false
+
 [[layer]]
 id = "shelf_strip"
 entry = "layer_shelf_strip.luau"
