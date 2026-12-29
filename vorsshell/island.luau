@@ -55,12 +55,6 @@ local openedByHover = false -- the message panel, which then closes when the poi
 local askedSeq: any, blockedSeq: any = nil, nil -- the message to open; the one another panel keeps in the pill
 local heldSeq: any = nil -- the message that stays because of the pointer
 
-local function capsuleHeight(): number
-  local thickness = tonumber(noctalia.getSetting("bar.default.thickness")) or 38
-  local ratio = tonumber(noctalia.getSetting("bar.default.capsule_thickness")) or 0.92
-  return math.max(24, math.floor(thickness * ratio + 0.5))
-end
-
 -- The service ends a message and brings the next one. Ending it here first would show the clock in
 -- between, so only a message the service forgot (it was restarted) ends here.
 local LATE_MS = 2000
@@ -325,11 +319,90 @@ local function showCard(event: string)
   end
 end
 
+-- ── The card of the player ───────────────────────────────────────────────────
+
+-- The card (layer_player.luau) covers the pill and shows a copy of it. Another script draws that one, so
+-- it gets numbers for the callbacks and sends them back.
+local hereOutput = barWidget.outputName()
+local playerOpen = noctalia.state.get("player_open") == hereOutput
+local mirrorCalls: { any } = {}
+local inMirror = false -- the pointer is on the copy
+local lastPlayerMain: boolean? = nil
+local lastWidthNow: number? = nil
+local lastMirror: { [string]: any }? = nil
+
+local function mirrorOf(node: any): any
+  local copy = { type = node.type, props = {}, children = {} }
+  for name, v in pairs(node.props) do
+    if type(v) == "function" then
+      table.insert(mirrorCalls, v)
+      v = { act = #mirrorCalls }
+    end
+    copy.props[name] = v
+  end
+  for _, child in ipairs(node.children) do
+    table.insert(copy.children, mirrorOf(child))
+  end
+  return copy
+end
+
+local function sameValue(a: any, b: any): boolean
+  if a == b then
+    return true
+  elseif type(a) ~= "table" or type(b) ~= "table" then
+    return false
+  end
+  for k, v in pairs(a) do
+    if not sameValue(v, b[k]) then
+      return false
+    end
+  end
+  for k in pairs(b) do
+    if a[k] == nil then
+      return false
+    end
+  end
+  return true
+end
+
+-- Tells the player's layer how wide the pill is right now, whether the pointer on it opens the card, and
+-- while that is open what the pill looks like. Something urgent and what is in use keep the pill.
+local function showPlayer(event: string, w: number, pill: any, lit: boolean)
+  local here = hereOutput
+  local calm = event == "idle" or event == "working" or event == "waiting"
+  local on = pointerIn and not onShelf and onMark == nil and calm and #captures == 0
+  if on ~= lastPlayerMain then
+    lastPlayerMain = on
+    noctalia.state.set("player_main", { output = here, on = on })
+  end
+  if w ~= lastWidthNow then
+    lastWidthNow = w
+    noctalia.state.set("pill_width_now", w)
+  end
+  if playerOpen then
+    mirrorCalls = {}
+    local tree = mirrorOf(pill)
+    tree.props.border, tree.props.borderWidth = nil, nil -- the card has one
+    -- Omit the wave pixelStream when idle so hovering the player never connects a duplicate socket.
+    if not lit and #tree.children == 2 and tree.children[1].props.key == "wave" then
+      table.remove(tree.children, 1)
+      if tree.children[1] ~= nil then
+        tree.children[1].props.translateY = 0
+      end
+    end
+    local nextMirror = { output = here, w = w, tree = tree }
+    if not sameValue(nextMirror, lastMirror) then
+      lastMirror = nextMirror
+      noctalia.state.set("pill_mirror", nextMirror)
+    end
+  end
+end
+
 local function renderPill()
   local now = noctalia.nowMs()
   local count = activeCount()
   local inCount = needsInputCount()
-  local pillH = capsuleHeight()
+  local pillH = common.capsuleHeight()
   if pointerIn ~= hovered and now - pointerSinceMs >= (if pointerIn then ENTER_MS else LEAVE_MS) then
     hovered = pointerIn
   end
@@ -428,13 +501,16 @@ local function renderPill()
   }
   -- The bar capsule has no border of its own (`capsule_border_width = 0.0`), so the idle one is
   -- drawn here and goes away the moment the light takes over.
+  local lit = lightOn(now)
   local capsuleBorder = tonumber(noctalia.getSetting("widget.vorsshell.capsule_border_width")) or 0
-  if capsuleBorder <= 0 and not lightOn(now) then
+  if capsuleBorder <= 0 and not lit then
     pillProps.border = "outline_variant"
     pillProps.borderWidth = 1
   end
 
-  barWidget.render(ui.column(pillProps, layers))
+  local pill = ui.column(pillProps, layers)
+  barWidget.render(pill)
+  showPlayer(ctx.event, w, pill, lit)
 end
 
 -- ── Full message ─────────────────────────────────────────────────────────────
@@ -662,7 +738,7 @@ end
 pointerMoved = function()
   -- The button of a mark keeps the hover text, but does not ask for it: the pill would grow, and the
   -- button would move away from under the pointer.
-  local there = onPill or onMessage or onShelf or onPart ~= nil
+  local there = onPill or onMessage or onShelf or onPart ~= nil or inMirror
   if common.shelfInPill(shelfPrefs()) and noctalia.state.get("shelf_pointer") ~= (there or onMark ~= nil) then
     noctalia.state.set("shelf_pointer", there or onMark ~= nil) -- scripts/shelf-drag then stays out of the way
   end
@@ -755,6 +831,29 @@ function onRightClick()
   common.requestHubTab("settings")
   toggleHub()
 end
+
+-- The pointer and the clicks on the copy of the pill in the player's card.
+noctalia.state.set("pill_mirror_act", nil)
+noctalia.state.watch("pill_mirror_act", function(val)
+  if type(val) ~= "table" or val.output ~= barWidget.outputName() then
+    return
+  elseif val.act == "click" then
+    onClick()
+  elseif val.act == "over" then
+    inMirror = val.args[1] == true
+    pointerMoved()
+  elseif mirrorCalls[val.act] ~= nil then
+    mirrorCalls[val.act](val.args[1], val.args[2])
+  end
+end)
+noctalia.state.watch("player_open", function(val)
+  playerOpen = val == hereOutput
+  if not playerOpen then
+    inMirror = false
+    lastMirror = nil
+  end
+  pointerMoved()
+end)
 
 -- Boot
 S.load()

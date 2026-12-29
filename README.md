@@ -36,6 +36,12 @@ A long one can also grow out of the pill, and it stays open while you read it.
 
 <img src="assets/pill/message.webp" alt="A message grows out of the pill until all of its text is visible" width="675">
 
+### Music
+
+The track stands left of the pill, and the line that is sung on the right. Point at any of them and they gather into a card with the controls, the lyrics and the volume.
+
+It shows what plays on the computer. With TwinDesk and its Audio sync plugin it also shows what plays on your phone.
+
 ### Pick a style
 
 Each style has its own animations and texts, and keeps the changes you make to it.
@@ -228,6 +234,8 @@ For key bindings and scripts, every command starts with `noctalia msg plugin mse
 ## Privacy
 
 VorsShell reads your agents' logs on your computer to see what they are doing and what they cost. It does not send them anywhere. Syncing the shelf between computers is off until you turn it on; it then talks directly to the computers you paired with a 6-digit code, over an encrypted connection.
+
+For synced lyrics, the artist and the title of a song go to [lrclib.net](https://lrclib.net). From a browser, only titles that look like a song do. *Synced lyrics* in the settings turns this off.
 
 ## Development
 

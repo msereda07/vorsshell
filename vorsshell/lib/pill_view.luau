@@ -840,8 +840,8 @@ end
 
 -- A critically damped spring: starts and stops softly, also when the target changes. Returns
 -- whether it still moves.
-local function spring(s: { [string]: number }, target: number, ms: number): boolean
-  local w = 6.6 / S.get("transition_ms")
+function V.spring(s: { [string]: number }, target: number, ms: number, durationMs: number?): boolean
+  local w = 6.6 / (durationMs or S.get("transition_ms"))
   local off = s.at - target
   local push = (s.speed + w * off) * ms
   local fade = math.exp(-w * ms)
@@ -905,9 +905,9 @@ function V.swapper()
       old = nil
     end
 
-    local grows = spring(size, (cur :: any).width, ms)
+    local grows = V.spring(size, (cur :: any).width, ms)
     for where, s in pairs(sides) do
-      grows = spring(s, wants[where].width, ms) or grows
+      grows = V.spring(s, wants[where].width, ms) or grows
     end
     target = (cur :: any).width + wants.left.width + wants.right.width
     moving = old ~= nil or grows or view.key ~= (cur :: any).key

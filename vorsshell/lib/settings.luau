@@ -461,6 +461,10 @@ S.BEHAVIOR = {
   { title = "Movement", rows = { DEFS.transition, DEFS.transition_ms } },
   { title = "How long the text stays", rows = { DEFS.seconds_working, DEFS.seconds_waiting, DEFS.seconds_input, DEFS.seconds_finish, DEFS.seconds_notification, DEFS.seconds_connection, DEFS.seconds_capture, DEFS.min_seconds } },
   { title = "Size and clock", rows = { DEFS.idle_width, DEFS.max_width, DEFS.clock_format, DEFS.date_format, DEFS.panel_glow } },
+  { title = "Player", rows = {
+    def({ key = "player", t = "bool", default = true, label = "Show what plays", hint = "A pill left of this one with the title and the artist, a card with the controls when you point at it" }),
+    def({ key = "player_lyrics", t = "bool", default = true, label = "Synced lyrics", hint = "The line that is sung, in a pill on the right. Artist and title go to lrclib.net to find them", when = "player" }),
+  } },
   { title = "What it reacts to", rows = {
     def({ key = "finish_min_seconds", t = "int", default = 15, min = 0, max = 600, step = 5, unit = "s", label = "Shortest run to report", hint = "Agents that finish sooner do so silently" }),
     def({ key = "notify_on_finish", t = "bool", default = false, label = "Notify when an agent is done", hint = "Also send a normal desktop notification" }),

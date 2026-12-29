@@ -14,6 +14,7 @@
 
 local common = require("./lib/common.luau")
 local S = require("./lib/settings.luau")
+local player = require("./lib/player.luau")
 
 local pluginDir = noctalia.pluginDir() or "."
 local dataDir = noctalia.pluginDataDir() or "/tmp/vorsshell"
@@ -349,6 +350,7 @@ end
 
 local MAX_WAITING = 5
 local UPDATE_MS = 1000
+local PLAYER_MS = 500 -- while something plays
 local waiting: { any } = {} -- not shown yet, the oldest first
 local kept: { any } = {} -- stepped aside, the newest last
 local quietUntilMs = 0 -- a click leaves the pill empty for a moment, and a panel the time to close
@@ -361,8 +363,9 @@ local function push(list: { any }, msg: { [string]: any })
 end
 
 local pace = UPDATE_MS
+local playing = false -- a player, here or on the phone
 local function setPace()
-  local ms = if #waiting > 0 or (message ~= nil and not message.sticky) then 200 else UPDATE_MS
+  local ms = if #waiting > 0 or (message ~= nil and not message.sticky) then 200 elseif playing then PLAYER_MS else UPDATE_MS
   if ms ~= pace then
     pace = ms
     noctalia.setUpdateInterval(ms)
@@ -498,6 +501,32 @@ local function holdMessage(on: boolean)
     msg.expiresAtMs = math.max(msg.dueMs, msg.heldUntilMs)
     msg.seconds = (msg.expiresAtMs - msg.startedAtMs) / 1000 -- the light stays as long
     publishMessage()
+  end
+end
+
+-- ── The player ───────────────────────────────────────────────────────────────
+
+-- The layer that draws it is only there while there is something to draw, and a moment longer.
+local playerLayer = false
+local playerSeenMs = 0
+
+local function feedPlayer()
+  local now = noctalia.nowMs()
+  playing = player.feed(now)
+  setPace()
+  if type(noctalia.layer) ~= "table" then
+    return
+  elseif noctalia.state.get("player") ~= nil then
+    playerSeenMs = now
+    if not playerLayer and (tonumber(noctalia.state.get("pill_width")) or 0) > 0 then
+      playerLayer = true
+      noctalia.layer.show("player")
+    end
+  elseif playerLayer and now - playerSeenMs > 2000 then
+    playerLayer = false
+    for _, id in ipairs({ "player", "player_left", "player_right" }) do
+      noctalia.layer.hide(id)
+    end
   end
 end
 
@@ -2687,6 +2716,8 @@ handleCommand = function(action: string, args: { [string]: any })
         noctalia.notifyError("Shelf Pairing", tostring(r.error))
       end
     end)
+  elseif action == "player" then
+    player.act(args, feedPlayer)
   elseif action == "shelf_sync_confirm" then
     sendShelfSyncCtl({ cmd = "pair_confirm", token = args.token })
   elseif action == "shelf_sync_reject" then
@@ -2721,6 +2752,7 @@ function update()
   local cfg = readCfg()
 
   nextMessage()
+  feedPlayer()
 
   if keepAwakeActive and keepAwakeUntilMs > 0 and now >= keepAwakeUntilMs then
     stopKeepAwake()
@@ -2752,6 +2784,7 @@ local function applySettings()
   publishGamingStatus()
   publishLiveAndInput(cfg)
   publishCaptures()
+  feedPlayer()
   writeWaveState()
   ensurePillEvents()
   if cfg.fanProfileDefault ~= fanProfile and fanProfile == "auto" and cfg.fanProfileDefault ~= "auto" then
@@ -2893,6 +2926,9 @@ function onIpc(event, payload)
     else
       handleCommand("set_panel_glow", {})
     end
+  elseif event == "phone-media" then
+    player.phone(tostring(payload or ""))
+    feedPlayer()
   elseif event == "shelf-drag" then
     shelfDrag(tostring(payload or ""))
   elseif event == "shelf-converted" then
@@ -2926,6 +2962,9 @@ function onExit(_signal, _reason)
   if type(noctalia.layer) == "table" then
     noctalia.layer.hide("shelf_card")
     noctalia.layer.hide("shelf_strip")
+    noctalia.layer.hide("player")
+    noctalia.layer.hide("player_left")
+    noctalia.layer.hide("player_right")
   end
 end
 
@@ -2950,6 +2989,7 @@ noctalia.state.set("agent_finish", nil)
 noctalia.state.set("pill_capture", {})
 ensureWaveCompanion()
 ensurePillEvents()
+player.start()
 -- Configs of helpers that a crash left behind; without them those end.
 for _, name in ipairs(noctalia.listDir(dataDir) or {}) do
   if string.match(name, "^fanctl[-.]") or string.match(name, "^gpufans%-") or (string.match(name, "^shelfdrag%-") and dataDir .. "/" .. name ~= shelfDragCfgPath) then
